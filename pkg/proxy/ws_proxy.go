@@ -37,6 +37,18 @@ func WithWSDialRetry(retry DialRetry) WSProxyOption {
 	}
 }
 
+// WithDialErrorHandler registers a callback invoked when the upstream
+// WebSocket dial fails terminally, before the proxy writes its error
+// response. It lets callers converge the resources allocated for the
+// failed creation (for example by deleting the temporary Browser). The
+// callback must not block indefinitely; the proxy does not recover from a
+// panic raised inside it.
+func WithDialErrorHandler(handler func()) WSProxyOption {
+	return func(p *WSProxy) {
+		p.onDialError = handler
+	}
+}
+
 type WSProxy struct {
 	Upgrader websocket.Upgrader
 	Dialer   websocket.Dialer
@@ -44,9 +56,10 @@ type WSProxy struct {
 
 	dialRetry DialRetry
 
-	onConnect func()
-	onMessage func()
-	onClose   func()
+	onConnect   func()
+	onMessage   func()
+	onClose     func()
+	onDialError func()
 }
 
 func NewWebSocketReverseProxy(resolver TargetResolver, opts ...WSProxyOption) *WSProxy {
@@ -113,6 +126,9 @@ func (p *WSProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			log.Error().Err(err).
 				Str("target", targetURL.String()).
 				Msg("upstream websocket dial failed")
+		}
+		if p.onDialError != nil {
+			p.onDialError()
 		}
 		http.Error(w, "upstream dial failed", http.StatusBadGateway)
 		return

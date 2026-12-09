@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -206,6 +207,9 @@ func TestWatchKubernetesStyleRotation(t *testing.T) {
 	// mountDir/
 	//   ..data/auth.json   <- actual file
 	//   auth.json          -> ..data/auth.json (symlink)
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires SeCreateSymbolicLinkPrivilege or Windows Developer Mode")
+	}
 	mountDir := t.TempDir()
 	dataDir := filepath.Join(mountDir, "..data")
 	if err := os.Mkdir(dataDir, 0o755); err != nil {

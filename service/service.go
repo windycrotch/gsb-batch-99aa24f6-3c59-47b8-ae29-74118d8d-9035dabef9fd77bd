@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	browserv1 "github.com/alcounit/browser-controller/apis/browser/v1"
@@ -53,6 +54,7 @@ const (
 type Service struct {
 	client browserclient.Client
 	config ServiceConfig
+	reaper *BrowserReaper
 }
 
 type ServiceConfig struct {
@@ -60,6 +62,7 @@ type ServiceConfig struct {
 	SidecarPort          string
 	BrowserStartTimeout  time.Duration
 	SessionCreateTimeout time.Duration
+	CleanupTimeout       time.Duration
 }
 
 type errorKind int
@@ -87,6 +90,30 @@ func NewService(client browserclient.Client, config ServiceConfig) *Service {
 	return &Service{
 		client: client,
 		config: config,
+		reaper: NewBrowserReaper(client, config.CleanupTimeout),
+	}
+}
+
+// reapBrowser removes the single Browser resource allocated for a creation
+// attempt that failed to converge. The resource name is the per-request UUID
+// generated in createBrowser, so this never targets another session's
+// resource. The reaper detaches from the request context internally, meaning
+// client cancellation cannot prevent the reclaim.
+func (s *Service) reapBrowser(parent context.Context, log zerolog.Logger, name string) {
+	s.reaper.Reap(parent, s.config.Namespace, name, log)
+}
+
+// newSessionReclaim returns an idempotent reclaim trigger bound to one
+// created Browser. The sync.Once guarantees that even if several failure
+// hooks fire for the same creation attempt, the resource is deleted at most
+// once through the request lifecycle; the reaper itself additionally treats
+// a repeated DELETE / 404 as a no-op.
+func (s *Service) newSessionReclaim(req *http.Request, log zerolog.Logger, name string) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.reapBrowser(req.Context(), log, name)
+		})
 	}
 }
 
@@ -169,6 +196,8 @@ func (s *Service) WebDriverNewSession(rw http.ResponseWriter, req *http.Request)
 			Msg("session create request modified")
 	}
 
+	reclaim := s.newSessionReclaim(req, log, startedBrowser.Hostname)
+
 	rp := proxy.NewHTTPReverseProxy(
 		proxy.WithHTTPDialRetry(proxy.DialRetry{
 			Timeout:     s.config.SessionCreateTimeout,
@@ -176,7 +205,10 @@ func (s *Service) WebDriverNewSession(rw http.ResponseWriter, req *http.Request)
 			MaxInterval: defaultRetryMaxDelay,
 		}),
 		proxy.WithRequestModifier(reqModifier),
-		proxy.WithErrorHandler(createSessionProxyErrorHandler(log, startedBrowser.PodIP)),
+		proxy.WithErrorHandler(func(w http.ResponseWriter, r *http.Request, err error) {
+			reclaim()
+			createSessionProxyErrorHandler(log, startedBrowser.PodIP)(w, r, err)
+		}),
 	)
 	rp.ServeHTTP(rw, req)
 }
@@ -309,12 +341,15 @@ func (s *Service) PlaywrightConnect(rw http.ResponseWriter, req *http.Request) {
 			Str("hostname", startedBrowser.Hostname)).
 		Msg("proxying playwright request")
 
+	reclaim := s.newSessionReclaim(req, log, startedBrowser.Hostname)
+
 	rp := proxy.NewWebSocketReverseProxy(resolver,
 		proxy.WithWSDialRetry(proxy.DialRetry{
 			Timeout:     s.config.SessionCreateTimeout,
 			Interval:    defaultRetryInitialDelay,
 			MaxInterval: defaultRetryMaxDelay,
 		}),
+		proxy.WithDialErrorHandler(reclaim),
 	)
 	rp.ServeHTTP(rw, req)
 }
@@ -353,12 +388,14 @@ func (s *Service) DevToolsConnect(rw http.ResponseWriter, req *http.Request) {
 			Str("hostname", startedBrowser.Hostname)).
 		Msg("proxying devtools request")
 
+	reclaim := s.newSessionReclaim(req, log, startedBrowser.Hostname)
+
 	s.proxyDevtools(rw, req, devtoolsPathPrefix, startedBrowser.PodIP, startedBrowser.SessionUUID.String(),
 		chi.URLParam(req, "*"), browserQuery(req.URL), proxy.DialRetry{
 			Timeout:     s.config.SessionCreateTimeout,
 			Interval:    defaultRetryInitialDelay,
 			MaxInterval: defaultRetryMaxDelay,
-		})
+		}, reclaim)
 }
 
 func (s *Service) DevToolsAttach(rw http.ResponseWriter, req *http.Request) {
@@ -384,10 +421,10 @@ func (s *Service) DevToolsAttach(rw http.ResponseWriter, req *http.Request) {
 		Logger()
 
 	s.proxyDevtools(rw, req.WithContext(logctx.IntoContext(req.Context(), log)), devtoolsSessionPrefix, podIp.String(), sessionId,
-		chi.URLParam(req, "*"), req.URL.RawQuery, proxy.DialRetry{})
+		chi.URLParam(req, "*"), req.URL.RawQuery, proxy.DialRetry{}, nil)
 }
 
-func (s *Service) proxyDevtools(rw http.ResponseWriter, req *http.Request, prefix, podIP, sessionId, tail, rawQuery string, retry proxy.DialRetry) {
+func (s *Service) proxyDevtools(rw http.ResponseWriter, req *http.Request, prefix, podIP, sessionId, tail, rawQuery string, retry proxy.DialRetry, onCreationFailure func()) {
 	log := logctx.FromContext(req.Context())
 
 	sessionPath := path.Join(prefix, sessionId)
@@ -413,7 +450,10 @@ func (s *Service) proxyDevtools(rw http.ResponseWriter, req *http.Request, prefi
 
 		log.Info().Msg("proxying devtools websocket request")
 
-		rp := proxy.NewWebSocketReverseProxy(resolver, proxy.WithWSDialRetry(retry))
+		rp := proxy.NewWebSocketReverseProxy(resolver,
+			proxy.WithWSDialRetry(retry),
+			proxy.WithDialErrorHandler(onCreationFailure),
+		)
 		rp.ServeHTTP(rw, req)
 		return
 	}
@@ -433,7 +473,12 @@ func (s *Service) proxyDevtools(rw http.ResponseWriter, req *http.Request, prefi
 	rp := proxy.NewHTTPReverseProxy(
 		proxy.WithHTTPDialRetry(retry),
 		proxy.WithRequestModifier(reqModifier),
-		proxy.WithErrorHandler(routeHTTPProxyErrorHandler(log, sessionId)),
+		proxy.WithErrorHandler(func(w http.ResponseWriter, r *http.Request, err error) {
+			if onCreationFailure != nil {
+				onCreationFailure()
+			}
+			routeHTTPProxyErrorHandler(log, sessionId)(w, r, err)
+		}),
 	)
 	rp.ServeHTTP(rw, req)
 }
@@ -565,6 +610,8 @@ func (s *Service) MCPServe(rw http.ResponseWriter, req *http.Request) {
 			r.ContentLength = int64(len(body))
 		}
 
+		reclaim := s.newSessionReclaim(req, log, startedBrowser.Hostname)
+
 		rp := proxy.NewHTTPReverseProxy(
 			proxy.WithHTTPDialRetry(proxy.DialRetry{
 				Timeout:     s.config.SessionCreateTimeout,
@@ -572,7 +619,10 @@ func (s *Service) MCPServe(rw http.ResponseWriter, req *http.Request) {
 				MaxInterval: defaultRetryMaxDelay,
 			}),
 			proxy.WithRequestModifier(reqModifier),
-			proxy.WithErrorHandler(mcpInitProxyErrorHandler(log, startedBrowser.PodIP)),
+			proxy.WithErrorHandler(func(w http.ResponseWriter, r *http.Request, err error) {
+				reclaim()
+				mcpInitProxyErrorHandler(log, startedBrowser.PodIP)(w, r, err)
+			}),
 		)
 		rp.ServeHTTP(rw, req)
 		return
@@ -672,6 +722,12 @@ func (s *Service) createBrowser(rw http.ResponseWriter, req *http.Request, cfg s
 
 	podIP, waitErr := s.createBrowserAndWait(ctx, log, template)
 	if waitErr != nil {
+		// The Browser CR carries this request's unique generated name and
+		// Create may already have applied it (or may have failed ambiguously).
+		// Reclaim that exact resource so timeout, cancellation, Failed phase
+		// and stream errors all converge; the delete is idempotent and uses a
+		// detached context so a canceled request cannot skip cleanup.
+		s.reapBrowser(req.Context(), log, template.GetName())
 		writeError(rw, cfg.SessionType, waitErr)
 		return started{}, false
 	}
@@ -679,6 +735,7 @@ func (s *Service) createBrowser(rw http.ResponseWriter, req *http.Request, cfg s
 	podIp := net.ParseIP(podIP)
 	if podIp == nil {
 		log.Err(fmt.Errorf("invalid pod IP: %s", podIP)).Msg("failed to parse pod IP")
+		s.reapBrowser(req.Context(), log, template.GetName())
 		http.Error(rw, "failed to get browser IP", http.StatusInternalServerError)
 		return started{}, false
 	}
@@ -686,6 +743,7 @@ func (s *Service) createBrowser(rw http.ResponseWriter, req *http.Request, cfg s
 	sessionUUID, err := ipuuid.IPToUUID(podIp)
 	if err != nil {
 		log.Err(err).Str("podIP", podIP).Msg("failed to convert IP to UUID")
+		s.reapBrowser(req.Context(), log, template.GetName())
 		http.Error(rw, "failed to convert IP to UUID", http.StatusInternalServerError)
 		return started{}, false
 	}

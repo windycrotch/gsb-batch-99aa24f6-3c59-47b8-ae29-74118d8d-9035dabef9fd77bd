@@ -216,8 +216,25 @@ selenosis is configured via environment variables:
 | `PROXY_PORT` | `4445` | Sidecar port inside the browser pod. |
 | `NAMESPACE` | `selenosis` | Namespace where `Browser` resources are created. |
 | `BROWSER_STARTUP_TIMEOUT` | `3m` | Maximum time for a `Browser` resource to become ready. |
+| `SESSION_CREATE_TIMEOUT` | `3m` | Maximum time for the gateway to establish the session-create connection to the ready sidecar, including dial retries. |
+| `BROWSER_CLEANUP_TIMEOUT` | `5s` | Bounded budget for deleting the temporary `Browser` resource after a creation failure, start timeout or client cancellation. Deletion is retried with backoff until the budget elapses. |
 | `BASIC_AUTH_FILE` | | Path to a JSON file with the list of Basic Auth users. |
 | `LOG_LEVEL` | `info` | Log level (`trace`, `debug`, `info`, `warn`, `error`). Per-request proxy lines are logged at `debug`. |
+
+### Session creation lifecycle and cleanup
+
+Every creation request generates a unique `Browser` CR name (a UUID) and watches
+only that resource's events. If creation fails, the readiness deadline
+expires, the browser reports `Failed`, the event stream breaks, or the client
+disconnects, the gateway reclaims **that exact named resource** before
+returning the error. Cleanup uses a context detached from the request (so a
+cancelled client or an expired wait deadline cannot abort the delete), runs
+with the bounded `BROWSER_CLEANUP_TIMEOUT` budget and retries transient API
+errors. Deletion is idempotent: a repeated reclaim or a `404` for an
+already-removed resource is a no-op. Because each request deletes only its own
+UUID-named CR, concurrent creations can never reclaim another session's
+resource, and a successful session's `Browser` is left untouched for the
+lifetime of the session.
 
 Basic Authentication is optional and off by default; point `BASIC_AUTH_FILE` at a JSON
 list of users (delivered via a Kubernetes Secret) to require credentials on every
