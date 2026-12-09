@@ -2,7 +2,10 @@ module twitter_clone
 
 go 1.24.5
 
-require github.com/jackc/pgconn v1.14.3
+require (
+	github.com/jackc/pgconn v1.14.3
+	github.com/redis/go-redis/v9 v9.13.0
+)
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
@@ -18,7 +21,6 @@ require (
 	github.com/minio/crc64nvme v1.0.2 // indirect
 	github.com/minio/md5-simd v1.1.2 // indirect
 	github.com/philhofer/fwd v1.2.0 // indirect
-	github.com/redis/go-redis/v9 v9.13.0 // indirect
 	github.com/rogpeppe/go-internal v1.12.0 // indirect
 	github.com/rs/xid v1.6.0 // indirect
 	github.com/tinylib/msgp v1.3.0 // indirect

@@ -2,13 +2,9 @@ package tweetbookmark
 
 import (
 	"context"
-	"encoding/base64"
-	"errors"
-	"fmt"
-	"strconv"
-	"strings"
 	"time"
 
+	"twitter_clone/internal/modules/tweet/countsync"
 	tweetdtos "twitter_clone/internal/modules/tweet/dto"
 	"twitter_clone/internal/pkg/apperror"
 
@@ -30,92 +26,74 @@ func NewBookMarkRepository(db *pgxpool.Pool) *BookmarkRepository {
 	return &BookmarkRepository{db: db}
 }
 
+const bookmarkTxTimeout = 10 * time.Second
+
+// AddBookmark creates the (user, tweet) bookmark if absent. The primary key
+// (user_id, tweet_id) plus ON CONFLICT DO NOTHING makes concurrent and
+// repeated submissions idempotent: a duplicate never inserts a second row
+// and the counter is reconciled to the exact record count in the same
+// transaction, so bookmark_count can never grow on a repeated submit.
 func (r *BookmarkRepository) AddBookmark(userID, tweetID int64) *apperror.AppError {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+	return countsync.WithTransaction(context.Background(), r.db, bookmarkTxTimeout, "bookmark.add",
+		func(ctx context.Context, tx pgx.Tx) *apperror.AppError {
+			if appErr := countsync.LockTweetForUpdate(ctx, tx, tweetID); appErr != nil {
+				return appErr
+			}
 
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return apperror.DB("bookmark.begin", err)
-	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO tweet_bookmarks (user_id, tweet_id)
+				VALUES ($1, $2)
+				ON CONFLICT (user_id, tweet_id) DO NOTHING`,
+				userID, tweetID,
+			); err != nil {
+				return apperror.DB("bookmark.add: insert bookmark", err)
+			}
 
-	// check for exist tweeter ?
-	const checkTweet = `SELECT 1 FROM tweets WHERE id=$1`
-	var d int
-	if err := tx.QueryRow(ctx, checkTweet, tweetID).Scan(&d); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return apperror.NotFound("tweet not found", err)
-		}
-		return apperror.DB("bookmark.check_tweet", err)
-	}
-
-	const ins = `
-		INSERT INTO tweet_bookmarks (user_id, tweet_id)
-		VALUES ($1,$2)
-		ON CONFLICT (user_id, tweet_id) DO NOTHING;
-	`
-	tag, err := tx.Exec(ctx, ins, userID, tweetID)
-	if err != nil {
-		return apperror.DB("bookmark.insert", err)
-	}
-
-	// incerment book mark count in tweet
-	if tag.RowsAffected() > 0 {
-		if _, err := tx.Exec(ctx, `UPDATE tweets SET bookmark_count=bookmark_count+1 WHERE id=$1`, tweetID); err != nil {
-			return apperror.DB("bookmark.bump_count", err)
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return apperror.DB("bookmark.commit", err)
-	}
-	return nil
+			return countsync.ReconcileCounts(ctx, tx, tweetID, "bookmark.add")
+		})
 }
 
+// RemoveBookmark deletes the bookmark. Deleting an absent bookmark is a
+// successful idempotent no-op (repeated cancel after the first success
+// returns the same business result); the counter is reconciled in the same
+// transaction. Any failure rolls the whole transaction back.
 func (r *BookmarkRepository) RemoveBookmark(userID, tweetID int64) *apperror.AppError {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+	return countsync.WithTransaction(context.Background(), r.db, bookmarkTxTimeout, "bookmark.remove",
+		func(ctx context.Context, tx pgx.Tx) *apperror.AppError {
+			if appErr := countsync.LockTweetForUpdate(ctx, tx, tweetID); appErr != nil {
+				return appErr
+			}
 
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return apperror.DB("unbookmark.begin", err)
-	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
+			if _, err := tx.Exec(ctx,
+				`DELETE FROM tweet_bookmarks WHERE user_id = $1 AND tweet_id = $2`,
+				userID, tweetID,
+			); err != nil {
+				return apperror.DB("bookmark.remove: delete bookmark", err)
+			}
 
-	const del = `DELETE FROM tweet_bookmarks WHERE user_id=$1 AND tweet_id=$2`
-	tag, err := tx.Exec(ctx, del, userID, tweetID)
-	if err != nil {
-		return apperror.DB("unbookmark.delete", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return apperror.NotFound("bookmark not found", nil)
-	}
-
-	if _, err := tx.Exec(ctx, `UPDATE tweets SET bookmark_count=GREATEST(bookmark_count-1,0) WHERE id=$1`, tweetID); err != nil {
-		return apperror.DB("unbookmark.dec_count", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return apperror.DB("unbookmark.commit", err)
-	}
-	return nil
+			return countsync.ReconcileCounts(ctx, tx, tweetID, "bookmark.remove")
+		})
 }
 
+// ListBookmarks returns one page of the user's bookmarks ordered by the
+// stable total key (b.created_at DESC, b.tweet_id DESC). The optional
+// after* keys are the last key of the previous page; the strict row
+// comparison is a pure keyset seek, so paging is immune to OFFSET-style
+// drift: rows inserted during paging sort at the newest end (already-passed
+// pages) and deletions never shift the remaining keys. The composite index
+// idx_tweet_bookmarks_user_time (user_id, created_at DESC, tweet_id DESC)
+// supports the seek and the backward scan directly.
 func (r *BookmarkRepository) ListBookmarks(userID int64, limit int, afterCreatedAt *time.Time, afterTweetID *int64) ([]tweetdtos.BookmarkTweet, *time.Time, *int64, *apperror.AppError) {
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// keyset: (b.created_at DESC, b.tweet_id DESC)
-	const base = `
+	// Tags are aggregated in a correlated subquery over only the page rows,
+	// avoiding a full GROUP BY over all of the user's bookmarks.
+	const selectColumns = `
 SELECT
   t.id,
   t.content,
@@ -127,37 +105,37 @@ SELECT
   t.created_at,
   u.username,
   u.avatar_url,
-  COALESCE(ARRAY_AGG(DISTINCT tg.name) FILTER (WHERE tg.name IS NOT NULL), '{}') AS tags,
+  COALESCE((
+      SELECT ARRAY_AGG(tg.name)
+      FROM tweet_tags tt
+      JOIN tags tg ON tg.id = tt.tag_id
+      WHERE tt.tweet_id = t.id
+  ), '{}') AS tags,
   b.created_at AS b_created_at
 FROM tweet_bookmarks b
 JOIN tweets t ON t.id = b.tweet_id
-JOIN users u  ON u.id = t.user_id
-LEFT JOIN tweet_tags tt ON tt.tweet_id = t.id
-LEFT JOIN tags tg       ON tg.id       = tt.tag_id
+JOIN users  u ON u.id = t.user_id
 WHERE b.user_id = $1
 `
 
-	var rows pgx.Rows
-	var err error
-
+	var query string
+	var args []any
 	if afterCreatedAt != nil && afterTweetID != nil {
-		const q = base + `
+		query = selectColumns + `
   AND (b.created_at, b.tweet_id) < ($2, $3)
-GROUP BY t.id, u.username, u.avatar_url, b_created_at
-ORDER BY b_created_at DESC, t.id DESC
-LIMIT $4;
-`
-		rows, err = r.db.Query(ctx, q, userID, *afterCreatedAt, *afterTweetID, limit)
+ORDER BY b.created_at DESC, b.tweet_id DESC
+LIMIT $4`
+		args = []any{userID, *afterCreatedAt, *afterTweetID, limit}
 	} else {
-		const q = base + `
-GROUP BY t.id, u.username, u.avatar_url, b_created_at
-ORDER BY b_created_at DESC, t.id DESC
-LIMIT $2;
-`
-		rows, err = r.db.Query(ctx, q, userID, limit)
+		query = selectColumns + `
+ORDER BY b.created_at DESC, b.tweet_id DESC
+LIMIT $2`
+		args = []any{userID, limit}
 	}
+
+	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
-		return nil, nil, nil, apperror.DB("bookmarks.list.query", err)
+		return nil, nil, nil, apperror.DB("bookmarks.list: query", err)
 	}
 	defer rows.Close()
 
@@ -167,9 +145,9 @@ LIMIT $2;
 
 	for rows.Next() {
 		var it tweetdtos.BookmarkTweet
-		var tCreatedAt time.Time
+		var tweetCreatedAt time.Time
 		var tags []string
-		var bCreatedAt time.Time
+		var bookmarkCreatedAt time.Time
 
 		if err := rows.Scan(
 			&it.ID,
@@ -179,52 +157,27 @@ LIMIT $2;
 			&it.ReplyCount,
 			&it.BookMarkCount,
 			&it.ImageURL,
-			&tCreatedAt,
+			&tweetCreatedAt,
 			&it.AuthorUsername,
 			&it.AuthorAvatar,
 			&tags,
-			&bCreatedAt,
+			&bookmarkCreatedAt,
 		); err != nil {
-			return nil, nil, nil, apperror.DB("bookmarks.list.scan", err)
+			return nil, nil, nil, apperror.DB("bookmarks.list: scan", err)
 		}
 
-		it.CreatedAt = tCreatedAt.Format(time.RFC3339)
+		it.CreatedAt = tweetCreatedAt.Format(time.RFC3339)
 		it.Tags = tags
 		list = append(list, it)
 
-		lastCreatedAt = &bCreatedAt
+		// The rows arrive in key order; the final row is the page cursor.
+		lastCreatedAt = &bookmarkCreatedAt
 		lastID := it.ID
 		lastTweetID = &lastID
 	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, apperror.DB("bookmarks.list: rows", err)
+	}
 
 	return list, lastCreatedAt, lastTweetID, nil
-}
-
-func EncodeCursor(ts time.Time, id int64) string {
-	raw := fmt.Sprintf("%d|%d", ts.UnixNano(), id)
-	return base64.StdEncoding.EncodeToString([]byte(raw))
-}
-
-func DecodeCursor(cur string) (*time.Time, *int64, error) {
-	if cur == "" {
-		return nil, nil, nil
-	}
-	b, err := base64.StdEncoding.DecodeString(cur)
-	if err != nil {
-		return nil, nil, err
-	}
-	parts := strings.Split(string(b), "|")
-	if len(parts) != 2 {
-		return nil, nil, fmt.Errorf("invalid cursor")
-	}
-	ns, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
-		return nil, nil, err
-	}
-	id, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil {
-		return nil, nil, err
-	}
-	t := time.Unix(0, ns).UTC()
-	return &t, &id, nil
 }

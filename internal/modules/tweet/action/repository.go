@@ -2,10 +2,10 @@ package tweetaction
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"log/slog"
 	"time"
+
+	"twitter_clone/internal/modules/tweet/countsync"
 	"twitter_clone/internal/pkg/apperror"
 
 	"github.com/jackc/pgx/v5"
@@ -22,133 +22,98 @@ type UserActionRepository struct {
 }
 
 func NewUserActionRepository(db *pgxpool.Pool) *UserActionRepository {
-	return &UserActionRepository{db}
+	return &UserActionRepository{db: db}
 }
 
-// Like or Dislike a tweet
+// interactionTxTimeout bounds a single interaction transaction. Under the
+// 50-user same-tweet burst the per-tweet row lock serializes transactions;
+// 10s is far above the normal few-millisecond execution while still failing
+// fast on a dead database.
+const interactionTxTimeout = 10 * time.Second
+
+// React records the user's reaction (like when isLike=true, dislike when
+// false) to a tweet.
+//
+// The operation is idempotent for the same (user, tweet, isLike) triple:
+// repeating the identical request performs no relation mutation and returns
+// success, exactly like the first successful call. Switching between like and
+// dislike updates the single tweet_likes row (the primary key is
+// (tweet_id, user_id)) and the counters are recomputed from the relation
+// table in the same transaction, so like_count + dislike_count always equals
+// the number of effective reaction rows and neither counter can go negative.
 func (r *UserActionRepository) React(userID, tweetID int64, isLike bool) *apperror.AppError {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return apperror.DB("failed to start transaction", err)
-	}
-	defer tx.Rollback(ctx)
-
-	// check for exist tweet
-	{
-		const checkTweet = `SELECT 1 FROM tweets WHERE id=$1`
-		var dummy int
-		if err := tx.QueryRow(ctx, checkTweet, tweetID).Scan(&dummy); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				slog.Warn("react.tweet_not_found", "tweetID", tweetID)
-				return apperror.NotFound("tweet not found", err)
+	return countsync.WithTransaction(context.Background(), r.db, interactionTxTimeout, "react",
+		func(ctx context.Context, tx pgx.Tx) *apperror.AppError {
+			// Serialize every interaction on this tweet and verify the tweet.
+			if appErr := countsync.LockTweetForUpdate(ctx, tx, tweetID); appErr != nil {
+				return appErr
 			}
-			return apperror.DB("failed to check tweet", err)
-		}
-	}
 
-	// check old user reaction
-	const check = `SELECT is_like FROM tweet_likes WHERE user_id=$1 AND tweet_id=$2`
-	var prev sql.NullBool
-	err = tx.QueryRow(ctx, check, userID, tweetID).Scan(&prev)
-	slog.Debug("react.check_like", "userID", userID, "tweetID", tweetID, "err", err)
+			// Lock the user's existing reaction row (if any). The tweet lock
+			// already serializes same-tweet writers; this makes the state
+			// transition explicit and safe against any future writer.
+			var prevIsLike bool
+			err := tx.QueryRow(ctx,
+				`SELECT is_like FROM tweet_likes WHERE tweet_id = $1 AND user_id = $2 FOR UPDATE`,
+				tweetID, userID,
+			).Scan(&prevIsLike)
 
-	switch {
-	case err == nil:
-		if prev.Valid && prev.Bool == isLike {
-			return apperror.Validation("already reacted with same type", nil, nil)
-		}
+			switch {
+			case err == nil:
+				if prevIsLike != isLike {
+					// Switch like <-> dislike: update the single reaction row.
+					if _, execErr := tx.Exec(ctx,
+						`UPDATE tweet_likes SET is_like = $3, created_at = NOW()
+						 WHERE tweet_id = $1 AND user_id = $2`,
+						tweetID, userID, isLike,
+					); execErr != nil {
+						return apperror.DB("react: update reaction", execErr)
+					}
+				}
+				// Same state: idempotent repeat — no relation change.
 
-		const updateReaction = `UPDATE tweet_likes SET is_like=$1, created_at=NOW() WHERE user_id=$2 AND tweet_id=$3`
-		if _, err := tx.Exec(ctx, updateReaction, isLike, userID, tweetID); err != nil {
-			return apperror.DB("failed to update reaction", err)
-		}
+			case errors.Is(err, pgx.ErrNoRows):
+				// First reaction from this user. The (tweet_id, user_id)
+				// primary key is the database-level guarantee against duplicate
+				// rows even under concurrent retries.
+				if _, execErr := tx.Exec(ctx,
+					`INSERT INTO tweet_likes (tweet_id, user_id, is_like, created_at)
+					 VALUES ($1, $2, $3, NOW())`,
+					tweetID, userID, isLike,
+				); execErr != nil {
+					return apperror.DB("react: insert reaction", execErr)
+				}
 
-		if isLike {
-			// dislike -> like
-			_, err := tx.Exec(ctx, `UPDATE tweets SET like_count=like_count+1, dislike_count=GREATEST(dislike_count-1,0) WHERE id=$1`, tweetID)
-			if err != nil {
-				return apperror.DB("failed to update counts", err)
+			default:
+				return apperror.DB("react: query existing reaction", err)
 			}
-		} else {
-			// like -> dislike
-			_, err := tx.Exec(ctx, `UPDATE tweets SET like_count=GREATEST(like_count-1,0), dislike_count=dislike_count+1 WHERE id=$1`, tweetID)
-			if err != nil {
-				return apperror.DB("failed to update counts", err)
-			}
-		}
 
-	case errors.Is(err, pgx.ErrNoRows):
-		// if dont have old reaction → INSERT -> new reaction
-		const insert = `INSERT INTO tweet_likes (user_id, tweet_id, is_like, created_at) VALUES ($1,$2,$3,NOW())`
-		if _, err := tx.Exec(ctx, insert, userID, tweetID, isLike); err != nil {
-			return apperror.DB("failed to insert reaction", err)
-		}
-
-		if isLike {
-			_, err := tx.Exec(ctx, `UPDATE tweets SET like_count=like_count+1 WHERE id=$1`, tweetID)
-			if err != nil {
-				return apperror.DB("failed to update like_count", err)
-			}
-		} else {
-			_, err := tx.Exec(ctx, `UPDATE tweets SET dislike_count=dislike_count+1 WHERE id=$1`, tweetID)
-			if err != nil {
-				return apperror.DB("failed to update dislike_count", err)
-			}
-		}
-
-	default:
-		return apperror.DB("failed to check reaction", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return apperror.DB("failed to commit transaction", err)
-	}
-	return nil
+			// Authoritative counters: exact counts of effective records.
+			return countsync.ReconcileCounts(ctx, tx, tweetID, "react")
+		})
 }
 
-// (unlike / undislike)
+// RemoveReaction deletes the user's like/dislike reaction to a tweet.
+//
+// Cancelling a reaction is idempotent: if the user has no reaction (either
+// because they never reacted or because a previous cancel already removed
+// it), the call still commits successfully and the counters are
+// reconciled. A failed transaction rolls back completely; a retried call
+// therefore has the same effect as one successful execution.
 func (r *UserActionRepository) RemoveReaction(userID, tweetID int64) *apperror.AppError {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+	return countsync.WithTransaction(context.Background(), r.db, interactionTxTimeout, "remove_reaction",
+		func(ctx context.Context, tx pgx.Tx) *apperror.AppError {
+			if appErr := countsync.LockTweetForUpdate(ctx, tx, tweetID); appErr != nil {
+				return appErr
+			}
 
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return apperror.DB("failed to start transaction", err)
-	}
-	defer tx.Rollback(ctx)
+			if _, err := tx.Exec(ctx,
+				`DELETE FROM tweet_likes WHERE tweet_id = $1 AND user_id = $2`,
+				tweetID, userID,
+			); err != nil {
+				return apperror.DB("remove_reaction: delete reaction", err)
+			}
 
-	const check = `SELECT is_like FROM tweet_likes WHERE user_id=$1 AND tweet_id=$2`
-	var isLike bool
-	err = tx.QueryRow(ctx, check, userID, tweetID).Scan(&isLike)
-	if errors.Is(err, pgx.ErrNoRows) {
-		slog.Warn("remove.not_found", "userID", userID, "tweetID", tweetID)
-		return apperror.NotFound("reaction not found", err)
-	} else if err != nil {
-		return apperror.DB("failed to check reaction", err)
-	}
-
-	const del = `DELETE FROM tweet_likes WHERE user_id=$1 AND tweet_id=$2`
-	if _, err := tx.Exec(ctx, del, userID, tweetID); err != nil {
-		return apperror.DB("failed to delete reaction", err)
-	}
-
-	if isLike {
-		_, err := tx.Exec(ctx, `UPDATE tweets SET like_count=GREATEST(like_count-1,0) WHERE id=$1`, tweetID)
-		if err != nil {
-			return apperror.DB("failed to update like_count", err)
-		}
-	} else {
-		_, err := tx.Exec(ctx, `UPDATE tweets SET dislike_count=GREATEST(dislike_count-1,0) WHERE id=$1`, tweetID)
-		if err != nil {
-			return apperror.DB("failed to update dislike_count", err)
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return apperror.DB("failed to commit transaction", err)
-	}
-	return nil
+			return countsync.ReconcileCounts(ctx, tx, tweetID, "remove_reaction")
+		})
 }
