@@ -10,10 +10,15 @@ import (
 )
 
 func macroListener() {
+	reader := bufio.NewReader(os.Stdin)
 	for {
-		reader := bufio.NewReader(os.Stdin)
 		fmt.Print("[Gopher] Command: ")
-		text, _ := reader.ReadString('\n')
+		text, readErr := reader.ReadString('\n')
+		if readErr != nil {
+			// stdin is closed or unusable (e.g. running under a test supervisor or without a
+			// terminal). Stop listening instead of spinning on a permanent EOF/error.
+			return
+		}
 		text = strings.TrimSpace(text)
 		stop := handleMacro(text)
 		if stop {

@@ -18,11 +18,11 @@ const (
 // SetStartCallback sets the callback that triggers when the server first starts up. The
 // function passed must have the same parameter types as the following example:
 //
-//    func serverStarted(){
-//	     //code...
-//	 }
+//	   func serverStarted(){
+//		     //code...
+//		 }
 func SetStartCallback(cb interface{}) error {
-	if serverStarted {
+	if lifecycleStarted() {
 		return errors.New(ErrorServerRunning)
 	} else if callback, ok := cb.(func()); ok {
 		startCallback = callback
@@ -35,11 +35,11 @@ func SetStartCallback(cb interface{}) error {
 // SetPauseCallback sets the callback that triggers when the server is paused. The
 // function passed must have the same parameter types as the following example:
 //
-//    func serverPaused(){
-//	     //code...
-//	 }
+//	   func serverPaused(){
+//		     //code...
+//		 }
 func SetPauseCallback(cb interface{}) error {
-	if serverStarted {
+	if lifecycleStarted() {
 		return errors.New(ErrorServerRunning)
 	} else if callback, ok := cb.(func()); ok {
 		pauseCallback = callback
@@ -52,11 +52,11 @@ func SetPauseCallback(cb interface{}) error {
 // SetResumeCallback sets the callback that triggers when the server is resumed after being paused. The
 // function passed must have the same parameter types as the following example:
 //
-//    func serverResumed(){
-//	     //code...
-//	 }
+//	   func serverResumed(){
+//		     //code...
+//		 }
 func SetResumeCallback(cb interface{}) error {
-	if serverStarted {
+	if lifecycleStarted() {
 		return errors.New(ErrorServerRunning)
 	} else if callback, ok := cb.(func()); ok {
 		resumeCallback = callback
@@ -69,11 +69,11 @@ func SetResumeCallback(cb interface{}) error {
 // SetShutDownCallback sets the callback that triggers when the server is shut down. The
 // function passed must have the same parameter types as the following example:
 //
-//    func serverStopped(){
-//	     //code...
-//	 }
+//	   func serverStopped(){
+//		     //code...
+//		 }
 func SetShutDownCallback(cb interface{}) error {
-	if serverStarted {
+	if lifecycleStarted() {
 		return errors.New(ErrorServerRunning)
 	} else if callback, ok := cb.(func()); ok {
 		stopCallback = callback
@@ -86,14 +86,14 @@ func SetShutDownCallback(cb interface{}) error {
 // SetClientConnectCallback sets the callback that triggers when a client connects to the server. The
 // function passed must have the same parameter types as the following example:
 //
-//    func clientConnected(writer *http.ResponseWriter, request *http.Request) bool {
-//	     //code...
-//	 }
+//	   func clientConnected(writer *http.ResponseWriter, request *http.Request) bool {
+//		     //code...
+//		 }
 //
 // The function returns a boolean. If false is returned, the client will receive an HTTP error `http.StatusForbidden` and
 // will be rejected from the server. This can be used to, for instance, make a black/white list or implement client sessions.
 func SetClientConnectCallback(cb interface{}) error {
-	if serverStarted {
+	if lifecycleStarted() {
 		return errors.New(ErrorServerRunning)
 	} else if callback, ok := cb.(func(*http.ResponseWriter, *http.Request) bool); ok {
 		clientConnectCallback = callback
@@ -105,9 +105,9 @@ func SetClientConnectCallback(cb interface{}) error {
 // SetLoginCallback sets the callback that triggers when a client logs in as a User. The
 // function passed must have the same parameter types as the following example:
 //
-//    func clientLoggedIn(userName string, databaseID int, receivedColumns map[string]interface{}, clientColumns map[string]interface{}) bool {
-//	     //code...
-//	 }
+//	   func clientLoggedIn(userName string, databaseID int, receivedColumns map[string]interface{}, clientColumns map[string]interface{}) bool {
+//		     //code...
+//		 }
 //
 // `userName` is the name of the User logging in, `databaseID` is the index of the User on the database, `receivedColumns` are the custom `AccountInfoColumn` (keys) and their values
 // received from the database, and `clientColumns` have the same keys as the `receivedColumns`, but are the input from the client.
@@ -119,7 +119,7 @@ func SetClientConnectCallback(cb interface{}) error {
 // You can compare the `receivedColumns` and `clientColumns` to, for instance, compare the key 'email' to make sure the
 // client also provided the right email address for that account on the database.
 func SetLoginCallback(cb interface{}) error {
-	if serverStarted {
+	if lifecycleStarted() {
 		return errors.New(ErrorServerRunning)
 	} else if callback, ok := cb.(func(string, int, map[string]interface{}, map[string]interface{}) bool); ok {
 		if (*settings).EnableSqlFeatures {
@@ -135,13 +135,13 @@ func SetLoginCallback(cb interface{}) error {
 // SetLogoutCallback sets the callback that triggers when a client logs out from a User. The
 // function passed must have the same parameter types as the following example:
 //
-//    func clientLoggedOut(userName string, databaseID int) {
-//	     //code...
-//	 }
+//	   func clientLoggedOut(userName string, databaseID int) {
+//		     //code...
+//		 }
 //
 // `userName` is the name of the User logging in, `databaseID` is the index of the User on the database.
 func SetLogoutCallback(cb interface{}) error {
-	if serverStarted {
+	if lifecycleStarted() {
 		return errors.New(ErrorServerRunning)
 	} else if callback, ok := cb.(func(string, int)); ok {
 		core.LogoutCallback = callback
@@ -153,9 +153,9 @@ func SetLogoutCallback(cb interface{}) error {
 // SetSignupCallback sets the callback that triggers when a client makes an account. The
 // function passed must have the same parameter types as the following example:
 //
-//    func clientSignedUp(userName string, clientColumns map[string]interface{}) bool {
-//	     //code...
-//	 }
+//	   func clientSignedUp(userName string, clientColumns map[string]interface{}) bool {
+//		     //code...
+//		 }
 //
 // `userName` is the name of the User logging in, `clientColumns` is the input from the client for setting
 // custom `AccountInfoColumn`s on the database.
@@ -163,7 +163,7 @@ func SetLogoutCallback(cb interface{}) error {
 // The function returns a boolean. If false is returned, the client will receive a `helpers.ErrorActionDenied` (1052) error and will be
 // denied from signing up. This can be used to, for instance, deny user names or `AccountInfoColumn`s with profanity.
 func SetSignupCallback(cb interface{}) error {
-	if serverStarted {
+	if lifecycleStarted() {
 		return errors.New(ErrorServerRunning)
 	} else if callback, ok := cb.(func(string, map[string]interface{}) bool); ok {
 		database.SignUpCallback = callback
@@ -175,9 +175,9 @@ func SetSignupCallback(cb interface{}) error {
 // SetDeleteAccountCallback sets the callback that triggers when a client deletes their account. The
 // function passed must have the same parameter types as the following example:
 //
-//    func clientDeletedAccount(userName string, databaseID int, receivedColumns map[string]interface{}, clientColumns map[string]interface{}) bool {
-//	     //code...
-//	 }
+//	   func clientDeletedAccount(userName string, databaseID int, receivedColumns map[string]interface{}, clientColumns map[string]interface{}) bool {
+//		     //code...
+//		 }
 //
 // `userName` is the name of the User deleting their account, `databaseID` is the index of the User on the database, `receivedColumns` are the custom `AccountInfoColumn` (keys) and their values
 // received from the database, and `clientColumns` have the same keys as the `receivedColumns`, but are the input from the client.
@@ -189,7 +189,7 @@ func SetSignupCallback(cb interface{}) error {
 // You can compare the `receivedColumns` and `clientColumns` to, for instance, compare the keys named 'email' to make sure the
 // client also provided the right email address for that account on the database.
 func SetDeleteAccountCallback(cb interface{}) error {
-	if serverStarted {
+	if lifecycleStarted() {
 		return errors.New(ErrorServerRunning)
 	} else if callback, ok := cb.(func(string, int, map[string]interface{}, map[string]interface{}) bool); ok {
 		database.DeleteAccountCallback = callback
@@ -201,9 +201,9 @@ func SetDeleteAccountCallback(cb interface{}) error {
 // SetAccountInfoChangeCallback sets the callback that triggers when a client changes an `AccountInfoColumn`. The
 // function passed must have the same parameter types as the following example:
 //
-//    func clientChangedAccountInfo(userName string, databaseID int, receivedColumns map[string]interface{}, clientColumns map[string]interface{}) bool {
-//	     //code...
-//	 }
+//	   func clientChangedAccountInfo(userName string, databaseID int, receivedColumns map[string]interface{}, clientColumns map[string]interface{}) bool {
+//		     //code...
+//		 }
 //
 // `userName` is the name of the User changing info, `databaseID` is the index of the User on the database, `receivedColumns` are the custom `AccountInfoColumn` (keys) and their values
 // received from the database, and `clientColumns` have the same keys as the `receivedColumns`, but are the input from the client.
@@ -215,7 +215,7 @@ func SetDeleteAccountCallback(cb interface{}) error {
 // You can compare the `receivedColumns` and `clientColumns` to, for instance, compare the keys named 'email' to make sure the
 // client also provided the right email address for that account on the database.
 func SetAccountInfoChangeCallback(cb interface{}) error {
-	if serverStarted {
+	if lifecycleStarted() {
 		return errors.New(ErrorServerRunning)
 	} else if callback, ok := cb.(func(string, int, map[string]interface{}, map[string]interface{}) bool); ok {
 		database.AccountInfoChangeCallback = callback
@@ -227,9 +227,9 @@ func SetAccountInfoChangeCallback(cb interface{}) error {
 // SetPasswordChangeCallback sets the callback that triggers when a client changes their password. The
 // function passed must have the same parameter types as the following example:
 //
-//    func clientChangedPassword(userName string, databaseID int, receivedColumns map[string]interface{}, clientColumns map[string]interface{}) bool {
-//	     //code...
-//	 }
+//	   func clientChangedPassword(userName string, databaseID int, receivedColumns map[string]interface{}, clientColumns map[string]interface{}) bool {
+//		     //code...
+//		 }
 //
 // `userName` is the name of the User changing their password, `databaseID` is the index of the User on the database, `receivedColumns` are the custom `AccountInfoColumn` (keys) and their values
 // received from the database, and `clientColumns` have the same keys as the `receivedColumns`, but are the input from the client.
@@ -241,7 +241,7 @@ func SetAccountInfoChangeCallback(cb interface{}) error {
 // You can compare the `receivedColumns` and `clientColumns` to, for instance, compare the keys named 'email' to make sure the
 // client also provided the right email address for that account on the database.
 func SetPasswordChangeCallback(cb interface{}) error {
-	if serverStarted {
+	if lifecycleStarted() {
 		return errors.New(ErrorServerRunning)
 	} else if callback, ok := cb.(func(string, int, map[string]interface{}, map[string]interface{}) bool); ok {
 		database.PasswordChangeCallback = callback

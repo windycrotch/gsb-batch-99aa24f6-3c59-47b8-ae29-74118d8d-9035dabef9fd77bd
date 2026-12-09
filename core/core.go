@@ -20,6 +20,7 @@
 package core
 
 import (
+	"errors"
 	"github.com/hewiefreeman/GopherGameServer/helpers"
 )
 
@@ -44,6 +45,7 @@ type RoomRecoveryState struct {
 	M int                    // maxUsers
 	I []string               // inviteList
 	V map[string]interface{} // vars
+	U []string               // users (room members) used to route reconnecting Users back to their room
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -76,6 +78,17 @@ func SettingsSet(kickDups bool, name string, deleteOnLeave bool, sqlFeat bool, r
 
 // Pause is only for internal Gopher Game Server mechanics.
 func Pause() {
+	pause(false)
+}
+
+// PauseForShutdown detaches all connections for an orderly shut-down. Unlike Pause it never deletes
+// owner-created rooms as a side effect: every room must survive so the state written afterwards
+// matches what existed before the shut-down.
+func PauseForShutdown() {
+	pause(true)
+}
+
+func pause(shuttingDown bool) {
 	if !serverPaused {
 		serverPaused = true
 
@@ -89,7 +102,7 @@ func Pause() {
 				currRoom := conn.room
 				if currRoom != nil && currRoom.Name() != "" {
 					user.mux.Unlock()
-					currRoom.RemoveUser(user, connID)
+					currRoom.removeUser(user, connID, shuttingDown)
 					user.mux.Lock()
 				}
 
@@ -124,20 +137,56 @@ func Resume() {
 // GetRoomsState is only for internal Gopher Game Server mechanics.
 func GetRoomsState() map[string]RoomRecoveryState {
 	state := make(map[string]RoomRecoveryState)
-	roomsMux.Lock()
+	roomsMux.RLock()
+	roomList := make([]*Room, 0, len(rooms))
 	for _, room := range rooms {
-		room.mux.Lock()
-		state[room.name] = RoomRecoveryState{
-			T: room.rType,
-			P: room.private,
-			O: room.owner,
-			M: room.maxUsers,
-			I: room.inviteList,
-			V: room.vars,
-		}
-		room.mux.Unlock()
+		roomList = append(roomList, room)
 	}
-	roomsMux.Unlock()
+	roomsMux.RUnlock()
+	for _, room := range roomList {
+		state[room.name] = room.snapshotState()
+	}
 	//
 	return state
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//   RECOVERY: ROUTE A RECONNECTING USER BACK TO THEIR ROOM   //////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// RejoinResult reports the outcome of placing a reconnecting User back into the room they occupied
+// before the restart. It is serialized to the client with the existing join-room protocol action,
+// so no external protocol field changes.
+type RejoinResult struct {
+	RoomName string
+	Err      error
+}
+
+// AutoRejoin is called after a User has successfully logged in. If the User was a member of a room
+// at the moment the last recovery snapshot was taken, they are placed back into that same room. When
+// the room is gone or full, an explicit error is returned instead of silently dropping the User. A
+// successful login is never blocked by a rejoin failure.
+func AutoRejoin(user *User, connID string) RejoinResult {
+	if user == nil {
+		return RejoinResult{}
+	}
+	roomName, pending := PendingRejoinRoom(user.Name())
+	if !pending {
+		return RejoinResult{}
+	}
+	room, roomErr := GetRoom(roomName)
+	if roomErr != nil {
+		// The room was deleted after recovery: report explicitly and forget the stale entry.
+		removeRejoinUser(user.Name())
+		return RejoinResult{RoomName: roomName, Err: errors.New("The room '" + roomName + "' no longer exists")}
+	}
+	// Rejoin via the membership-aware path: invite checks are bypassed for legitimate pre-shutdown
+	// members, while capacity and per-connection idempotency remain enforced.
+	if joinErr := room.RejoinUser(user, connID); joinErr != nil {
+		// e.g. room is full. Keep the pending entry so a later connection can retry once a slot frees.
+		return RejoinResult{RoomName: roomName, Err: joinErr}
+	}
+	// The User is back in their original room: the pending entry has been fulfilled.
+	removeRejoinUser(user.Name())
+	return RejoinResult{RoomName: roomName}
 }

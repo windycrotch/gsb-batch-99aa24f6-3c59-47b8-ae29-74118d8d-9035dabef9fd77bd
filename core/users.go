@@ -204,6 +204,8 @@ func Login(userName string, dbID int, autologPass string, isGuest bool, remMe bo
 	(*conn.clientMux).Lock()
 	*(conn.user) = users[userName]
 	(*conn.clientMux).Unlock()
+	// Capture the User pointer while still holding usersMux so the map is never read lock-free below.
+	loggedInUser := users[userName]
 	//
 	usersMux.Unlock()
 
@@ -220,8 +222,8 @@ func Login(userName string, dbID int, autologPass string, isGuest bool, remMe bo
 	var responseVal map[string]interface{}
 	if rememberMe && len(autologPass) > 0 && remMe {
 		responseVal = map[string]interface{}{
-			"n": userName,
-			"f": friends,
+			"n":  userName,
+			"f":  friends,
 			"ai": dbID,
 			"ap": autologPass,
 		}
@@ -234,13 +236,25 @@ func Login(userName string, dbID int, autologPass string, isGuest bool, remMe bo
 	clientResp := helpers.MakeClientResponse(helpers.ClientActionLogin, responseVal, helpers.NoError())
 	socket.WriteJSON(clientResp)
 
+	// Place reconnecting Users back into the room they occupied before the restart. This runs after
+	// releasing usersMux (AutoRejoin takes room locks) and never blocks or fails the login itself:
+	// a missing/full room produces an explicit join-room error on the socket instead of a silent drop.
+	rejoin := AutoRejoin(loggedInUser, connID)
+	if rejoin.Err != nil {
+		errResp := helpers.NewError(rejoin.Err.Error(), helpers.ErrorGopherJoin)
+		socket.WriteJSON(helpers.MakeClientResponse(helpers.ClientActionJoinRoom, rejoin.RoomName, errResp))
+	} else if rejoin.RoomName != "" {
+		// Confirm the automatic rejoin with the same join-room success message as a normal join.
+		socket.WriteJSON(helpers.MakeClientResponse(helpers.ClientActionJoinRoom, rejoin.RoomName, helpers.NoError()))
+	}
+
 	//
 	return connID, helpers.NoError()
 }
 
 func makeFriendsResponse(friendsMap map[string]*database.Friend) []map[string]interface{} {
 	friends := make([]map[string]interface{}, len(friendsMap), len(friendsMap))
-	i := 0;
+	i := 0
 	for _, val := range friendsMap {
 		frs := val.RequestStatus()
 		friendEntry := map[string]interface{}{
@@ -256,7 +270,7 @@ func makeFriendsResponse(friendsMap map[string]*database.Friend) []map[string]in
 			}
 		}
 		friends[i] = friendEntry
-		i++;
+		i++
 	}
 	return friends
 }

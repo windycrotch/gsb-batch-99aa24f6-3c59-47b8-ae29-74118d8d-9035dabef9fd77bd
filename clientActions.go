@@ -380,7 +380,7 @@ func clientActionLogin(params interface{}, user **core.User, deviceTag *string, 
 	var cID string
 	var err helpers.GopherError
 	if dbIndex, dPass, cID, err = loginClient(settings, guest, name, pass, *deviceTag, remMe, customCols, user,
-							conn, clientMux); err.ID != 0 {
+		conn, clientMux); err.ID != 0 {
 		return nil, false, err
 	}
 
@@ -394,7 +394,7 @@ func clientActionLogin(params interface{}, user **core.User, deviceTag *string, 
 }
 
 func loginClient(s *ServerSettings, guest bool, name string, pass string, deviceTag string, remMe bool,
-		customCols map[string]interface{}, user **core.User, conn *websocket.Conn, clientMux *sync.Mutex) (int, string, string, helpers.GopherError) {
+	customCols map[string]interface{}, user **core.User, conn *websocket.Conn, clientMux *sync.Mutex) (int, string, string, helpers.GopherError) {
 	var dbIndex int
 	var dPass string
 	var cID string
@@ -514,8 +514,16 @@ func clientActionCreateRoom(params interface{}, user **core.User, connID string,
 	if roomType, ok = pMap["t"].(string); !ok {
 		return nil, true, helpers.NewError(errorIncorrectFormatRoomType, helpers.ErrorGopherRoomTypeFormat)
 	}
-	if private, ok = pMap["t"].(bool); !ok {
-		return nil, true, helpers.NewError(errorIncorrectFormatPrivateRoom, helpers.ErrorGopherPrivateFormat)
+	// The private flag is the "p" field. Fall back to the legacy/alternate "private" key so clients
+	// sending either spelling keep working without any protocol field meaning change.
+	if pVal, exists := pMap["p"]; exists {
+		if private, ok = pVal.(bool); !ok {
+			return nil, true, helpers.NewError(errorIncorrectFormatPrivateRoom, helpers.ErrorGopherPrivateFormat)
+		}
+	} else if pVal, exists := pMap["private"]; exists {
+		if private, ok = pVal.(bool); !ok {
+			return nil, true, helpers.NewError(errorIncorrectFormatPrivateRoom, helpers.ErrorGopherPrivateFormat)
+		}
 	}
 	if maxUsersF, ok = pMap["m"].(float64); !ok {
 		return nil, true, helpers.NewError(errorIncorrectFormatMaxRoomUsers, helpers.ErrorGopherMaxRoomFormat)

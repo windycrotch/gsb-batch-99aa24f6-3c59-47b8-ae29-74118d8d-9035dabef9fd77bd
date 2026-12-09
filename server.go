@@ -6,7 +6,6 @@ package gopher
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"github.com/hewiefreeman/GopherGameServer/actions"
 	"github.com/hewiefreeman/GopherGameServer/core"
@@ -15,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -61,12 +61,12 @@ type ServerSettings struct {
 	EnableRecovery   bool   // Enables the recovery of all Rooms, their settings, and their variables on start-up after terminating the server.
 	RecoveryLocation string // The folder location (starting from system's root folder) where you would like to store the recovery data. (Required for recovery)
 
+	// RecoveryAutoSaveInterval is how often room state is snapshotted in the background while the
+	// server runs, so an abnormal exit still leaves a recent valid recovery file. 0 uses the default (30s).
+	RecoveryAutoSaveInterval time.Duration
+
 	AdminLogin    string // The login name for the Admin Tools (Required for Admin Tools)
 	AdminPassword string // The password for the Admin Tools (Required for Admin Tools)
-}
-
-type serverRestore struct {
-	R map[string]core.RoomRecoveryState
 }
 
 var (
@@ -74,6 +74,9 @@ var (
 
 	settings *ServerSettings
 
+	// lifecycleMu guards serverStarted, serverPaused and serverStopping, which are mutated by
+	// Start/Pause/Resume/ShutDown and read by the HTTP accept goroutine and callback setters.
+	lifecycleMu    sync.RWMutex
 	serverStarted  bool       = false
 	serverPaused   bool       = false
 	serverStopping bool       = false
@@ -89,6 +92,32 @@ var (
 	version string = "1.0-BETA.2"
 )
 
+// Lifecycle accessors. All reads/writes of the started/paused/stopping flags must go through these
+// so concurrent Start/ShutDown (e.g. a test supervisor) cannot trigger a data race.
+func lifecycleStarted() bool {
+	lifecycleMu.RLock()
+	defer lifecycleMu.RUnlock()
+	return serverStarted
+}
+
+func lifecyclePaused() bool {
+	lifecycleMu.RLock()
+	defer lifecycleMu.RUnlock()
+	return serverPaused
+}
+
+func lifecycleStopping() bool {
+	lifecycleMu.RLock()
+	defer lifecycleMu.RUnlock()
+	return serverStopping
+}
+
+func setLifecycle(started, paused, stopping bool) {
+	lifecycleMu.Lock()
+	serverStarted, serverPaused, serverStopping = started, paused, stopping
+	lifecycleMu.Unlock()
+}
+
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 //   Server start-up   ///////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -101,10 +130,12 @@ var (
 // This function will block the thread that it is ran on until the server either errors, or is manually shut-down. To run code after the
 // server starts/stops/pauses/etc, use the provided server callback setter functions.
 func Start(s *ServerSettings) {
-	if serverStarted || serverPaused {
+	if lifecycleStarted() || lifecyclePaused() {
 		return
 	}
-	serverStarted = true
+	// Reset per-run lifecycle state so Start/ShutDown can be exercised more than once (e.g. tests).
+	setLifecycle(true, false, false)
+	serverEndChan = make(chan error)
 	fmt.Println("  _______                __\n |   _   |.-----..-----.|  |--..-----..----.\n |.  |___||. _  ||. _  ||.    ||. -__||.  _|\n |.  |   ||:. . ||:. __||: |: ||:    ||: |\n |:  |   |'-----'|: |   '--'--''-----''--'\n |::.. . |       '--' - Game Server -\n '-------'\n\n ")
 	fmt.Println("Starting server...")
 	// Set server settings
@@ -178,7 +209,8 @@ func Start(s *ServerSettings) {
 		fmt.Println("Database initialized")
 	}
 
-	// Recover state
+	// Recover state. A failure here is observable (logs + RecoveryStatus + RecoveryCallback) but never
+	// prevents the server from starting and accepting new connections.
 	if settings.EnableRecovery {
 		recoverState()
 	}
@@ -195,6 +227,9 @@ func Start(s *ServerSettings) {
 		startCallback()
 	}
 
+	// Periodic background snapshots so an abnormal exit still has a recent recovery file.
+	startAutoSave()
+
 	// Start macro listener
 	go macroListener()
 
@@ -206,11 +241,11 @@ func Start(s *ServerSettings) {
 	if doneErr != http.ErrServerClosed {
 		fmt.Println("Fatal server error:", doneErr.Error())
 
-		if !serverStopping {
+		if !lifecycleStopping() {
 			fmt.Println("Disconnecting users...")
 
-			// Pause server
-			core.Pause()
+			// Pause server without deleting owner rooms, then persist the full pre-crash room set.
+			core.PauseForShutdown()
 			actions.Pause()
 			database.Pause()
 
@@ -220,12 +255,14 @@ func Start(s *ServerSettings) {
 			}
 		}
 	}
+	stopAutoSave()
 
 	fmt.Println("Server shut-down completed")
 
 	if stopCallback != nil {
 		stopCallback()
 	}
+	setLifecycle(false, false, lifecycleStopping())
 }
 
 func (settings *ServerSettings) verify() bool {
@@ -251,19 +288,19 @@ func (settings *ServerSettings) verify() bool {
 		return false
 
 	} else if settings.EnableRecovery {
-		// Check if invalid file location
-		if _, err := os.Stat(settings.RecoveryLocation); err != nil {
-			fmt.Println("RecoveryLocation error:", err)
-			fmt.Println("Shutting down...")
-			return false
+		// Recovery must never take the whole server down. A missing/unwritable directory is recorded
+		// as an observable warning instead: the service still starts and accepts new connections, and
+		// saveState()/recoverState() surface the concrete error at run time.
+		testPath := settings.RecoveryLocation + "/test.txt"
+		if err := ioutil.WriteFile(testPath, []byte{}, 0644); err != nil {
+			fmt.Println("Warning: recovery location is not writable, state will not be persisted:", err)
+			setRecoveryStatus(RecoveryStatus{
+				Attempted: true,
+				Errors:    []string{"recovery location not writable: " + err.Error()},
+			})
+		} else {
+			os.Remove(testPath)
 		}
-		var d []byte
-		if err := ioutil.WriteFile(settings.RecoveryLocation+"/test.txt", d, 0644); err != nil {
-			fmt.Println("RecoveryLocation error:", err)
-			fmt.Println("Shutting down...")
-			return false
-		}
-		os.Remove(settings.RecoveryLocation + "/test.txt")
 
 	} else if settings.AdminLogin == "" || settings.AdminPassword == "" {
 		fmt.Println("AdminLogin and AdminPassword in ServerSettings are required. Shutting down...")
@@ -274,8 +311,10 @@ func (settings *ServerSettings) verify() bool {
 }
 
 func makeServer(handleDir string, tls bool) *http.Server {
-	server := &http.Server{Addr: settings.IP + ":" + strconv.Itoa(settings.Port)}
-	http.HandleFunc(handleDir, socketInitializer)
+	// A fresh mux per Start() keeps the /ws(/wss) handler registrable across server restarts.
+	mux := http.NewServeMux()
+	mux.HandleFunc(handleDir, socketInitializer)
+	server := &http.Server{Addr: settings.IP + ":" + strconv.Itoa(settings.Port), Handler: mux}
 	if tls {
 		go func() {
 			err := server.ListenAndServeTLS(settings.CertFile, settings.PrivKeyFile)
@@ -299,170 +338,84 @@ func makeServer(handleDir string, tls bool) *http.Server {
 // Pause will log all Users off and prevent anyone from logging in. All rooms and their variables created by the server will remain in memory.
 // Same goes for rooms created by Users unless RoomDeleteOnLeave in ServerSettings is set to true.
 func Pause() {
-	if !serverPaused {
-		serverPaused = true
+	lifecycleMu.Lock()
+	if serverPaused {
+		lifecycleMu.Unlock()
+		return
+	}
+	serverPaused = true
+	serverStarted = false
+	lifecycleMu.Unlock()
 
-		fmt.Println("Pausing server...")
+	fmt.Println("Pausing server...")
 
-		core.Pause()
-		actions.Pause()
-		database.Pause()
+	core.Pause()
+	actions.Pause()
+	database.Pause()
 
-		// Run callback
-		if pauseCallback != nil {
-			pauseCallback()
-		}
-
-		fmt.Println("Server paused")
-
-		serverStarted = false
+	// Run callback
+	if pauseCallback != nil {
+		pauseCallback()
 	}
 
+	fmt.Println("Server paused")
 }
 
 // Resume will allow Users to login again after pausing the server.
 func Resume() {
-	if serverPaused {
-		serverStarted = true
-
-		fmt.Println("Resuming server...")
-		core.Resume()
-		actions.Resume()
-		database.Resume()
-
-		// Run callback
-		if resumeCallback != nil {
-			resumeCallback()
-		}
-
-		fmt.Println("Server resumed")
-
-		serverPaused = false
+	lifecycleMu.Lock()
+	if !serverPaused {
+		lifecycleMu.Unlock()
+		return
 	}
+	serverStarted = true
+	serverPaused = false
+	lifecycleMu.Unlock()
+
+	fmt.Println("Resuming server...")
+	core.Resume()
+	actions.Resume()
+	database.Resume()
+
+	// Run callback
+	if resumeCallback != nil {
+		resumeCallback()
+	}
+
+	fmt.Println("Server resumed")
 }
 
 // ShutDown will log all Users off, save the state of the server if EnableRecovery in ServerSettings is set to true, then shut the server down.
 func ShutDown() error {
-	if !serverStopping {
-		serverStopping = true
-		fmt.Println("Disconnecting users...")
+	lifecycleMu.Lock()
+	if serverStopping {
+		lifecycleMu.Unlock()
+		return nil
+	}
+	serverStopping = true
+	lifecycleMu.Unlock()
 
-		// Pause server
-		core.Pause()
-		actions.Pause()
-		database.Pause()
+	fmt.Println("Disconnecting users...")
 
-		// Save state
-		if settings.EnableRecovery {
-			saveState()
-		}
+	// Detach connections WITHOUT deleting owner rooms, so the snapshot below matches the
+	// room set (including private rooms and invite lists) that existed before shut-down.
+	core.PauseForShutdown()
+	actions.Pause()
+	database.Pause()
 
-		// Shut server down
-		fmt.Println("Shutting server down...")
-		shutdownErr := httpServer.Shutdown(context.Background())
-		if shutdownErr != http.ErrServerClosed {
-			return shutdownErr
-		}
+	// Save state
+	if settings.EnableRecovery {
+		saveState()
+	}
+
+	stopAutoSave()
+
+	// Shut server down
+	fmt.Println("Shutting server down...")
+	shutdownErr := httpServer.Shutdown(context.Background())
+	if shutdownErr != http.ErrServerClosed {
+		return shutdownErr
 	}
 	//
 	return nil
-}
-
-//////////////////////////////////////////////////////////////////////////////////////////////////////
-//   Saving and recovery   ///////////////////////////////////////////////////////////////////////////
-//////////////////////////////////////////////////////////////////////////////////////////////////////
-
-func saveState() {
-	fmt.Println("Saving server state...")
-	saveErr := writeState(getState(), settings.RecoveryLocation)
-	if saveErr != nil {
-		fmt.Println("Error saving state:", saveErr)
-		return
-	}
-	fmt.Println("Save state successful")
-}
-
-func writeState(stateObj serverRestore, saveFolder string) error {
-	state, err := json.Marshal(stateObj)
-	if err != nil {
-		return err
-	}
-	err = ioutil.WriteFile(saveFolder+"/Gopher Recovery - "+time.Now().Format("2006-01-02 15-04-05")+".grf", state, 0644)
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func getState() serverRestore {
-	return serverRestore{
-		R: core.GetRoomsState(),
-	}
-}
-
-func recoverState() {
-	fmt.Println("Recovering previous state...")
-
-	// Get last recovery file
-	files, fileErr := ioutil.ReadDir(settings.RecoveryLocation)
-	if fileErr != nil {
-		fmt.Println("Error recovering state:", fileErr)
-		return
-	}
-	var newestFile string
-	var newestTime int64
-	for _, f := range files {
-		if len(f.Name()) < 19 || f.Name()[0:15] != "Gopher Recovery" {
-			continue
-		}
-		fi, err := os.Stat(settings.RecoveryLocation + "/" + f.Name())
-		if err != nil {
-			fmt.Println("Error recovering state:", err)
-			return
-		}
-		currTime := fi.ModTime().Unix()
-		if currTime > newestTime {
-			newestTime = currTime
-			newestFile = f.Name()
-		}
-	}
-
-	// Read file
-	r, err := ioutil.ReadFile(settings.RecoveryLocation + "/" + newestFile)
-	if err != nil {
-		fmt.Println("Error recovering state:", err)
-		return
-	}
-
-	// Convert JSON
-	var recovery serverRestore
-	if err = json.Unmarshal(r, &recovery); err != nil {
-		fmt.Println("Error recovering state:", err)
-		return
-	}
-
-	if recovery.R == nil || len(recovery.R) == 0 {
-		fmt.Println("No rooms to restore!")
-		return
-	}
-
-	// Recover rooms
-	for name, val := range recovery.R {
-		room, roomErr := core.NewRoom(name, val.T, val.P, val.M, val.O)
-		if roomErr != nil {
-			fmt.Println("Error recovering room '"+name+"':", roomErr)
-			continue
-		}
-		for _, userName := range val.I {
-			invErr := room.AddInvite(userName)
-			if invErr != nil {
-				fmt.Println("Error inviting '"+userName+"' to the room '"+name+"':", invErr)
-			}
-		}
-		room.SetVariables(val.V)
-	}
-
-	//
-	fmt.Println("State recovery successful")
 }
