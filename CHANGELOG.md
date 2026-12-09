@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- archer-server: endpoint quota usage now excludes `PENDING_APPROVAL` endpoints (they are counted only after approval moves them to `PENDING_CREATE`) and is derived from live rows, so quota is released exactly when the backend agent removes the `PENDING_DELETE` row after cleanup; repeated `DELETE /endpoint/{id}` calls stay idempotent and can never release quota twice. The create-time quota check uses the same status definition and treats a quota limit of `-1` as unlimited.
+- archer-server: concurrent `POST /endpoint` requests sharing one Neutron port now deterministically return `400` for the loser while the winner commits; the endpoint and `endpoint_port` rows are inserted in one transaction whose rollback removes the losing endpoint, so no orphan endpoint without a port binding remains. Neutron allocation and segment lookups now run outside the short write transaction, keeping the service-row lock critical section small under concurrent create load.
+- archer-server: `DELETE /endpoint/{id}` now uses a lock-bounded transaction and stamps `updated_at`; together with the status-guarded accept transition (`PENDING_APPROVAL`/`REJECTED` only), a delete racing an approval always converges to `PENDING_DELETE` instead of being overwritten back to `PENDING_CREATE`.
+- archer-server: added `(project_id, status)` and `(status)` indexes on `endpoint` to keep quota aggregation and agent pending scans fast at scale.
+
 ## [2.9.3] - 2026-12-08
 
 ### Added

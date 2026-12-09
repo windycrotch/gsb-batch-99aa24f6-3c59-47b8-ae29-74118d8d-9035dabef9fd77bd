@@ -19,10 +19,12 @@ import (
 )
 
 func (c *Controller) GetQuotasHandler(params quota.GetQuotasParams, _ any) middleware.Responder {
+	// PENDING_APPROVAL endpoints are not admitted yet and do not count towards
+	// usage; PENDING_DELETE rows keep counting until the agent removes them.
 	q := db.Select("quota.*", "COUNT(DISTINCT s.id) AS in_use_service", "COUNT(DISTINCT e.id) AS in_use_endpoint").
 		From("quota").
 		LeftJoin("service s ON quota.project_id = s.project_id").
-		LeftJoin("endpoint e ON quota.project_id = e.project_id").
+		LeftJoin("endpoint e ON quota.project_id = e.project_id AND " + db.EndpointQuotaStatusPredicate("e.status")).
 		GroupBy("quota.project_id")
 
 	if params.ProjectID != nil {
@@ -52,7 +54,7 @@ func getQuotaDetails(ctx context.Context, tx pgx.Tx, projectID string, body *quo
 		From("quota").
 		Where("quota.project_id = ?", projectID).
 		LeftJoin("service s ON quota.project_id = s.project_id").
-		LeftJoin("endpoint e ON quota.project_id = e.project_id").
+		LeftJoin("endpoint e ON quota.project_id = e.project_id AND " + db.EndpointQuotaStatusPredicate("e.status")).
 		GroupBy("quota.project_id").
 		ToSql()
 

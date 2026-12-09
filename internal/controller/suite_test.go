@@ -171,8 +171,10 @@ func (t *SuiteTest) SetupSuite() {
 	}
 
 	var ok bool
+	// t.ctx is used directly by some tests; initialize it regardless of whether
+	// the database comes from DB_URL or a testcontainers Postgres.
+	t.ctx = context.Background()
 	if config.Global.Database.Connection, ok = os.LookupEnv("DB_URL"); !ok {
-		t.ctx = context.Background()
 		var err error
 		if t.pgContainer, err = postgres.Run(t.ctx,
 			"postgres:16-alpine",

@@ -13,6 +13,7 @@ import (
 	"github.com/georgysavva/scany/v2/pgxscan"
 	"github.com/go-openapi/runtime/middleware"
 	"github.com/go-openapi/strfmt"
+	"github.com/google/uuid"
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack"
 	"github.com/jackc/pgerrcode"
@@ -68,13 +69,31 @@ func (c *Controller) GetEndpointHandler(params endpoint.GetEndpointParams, _ any
 	return endpoint.NewGetEndpointOK().WithPayload(&endpoint.GetEndpointOKBody{Items: items, Links: links})
 }
 
+// endpointServiceQuery builds the service accessibility query used by endpoint
+// creation. The OR covers public services, services in the caller's project
+// and services shared via RBAC.
+func endpointServiceQuery(serviceID strfmt.UUID, projectID models.Project) (string, []any) {
+	q := db.Select("host", "require_approval", "network_id", "status").
+		From("service").
+		Where(sq.Or{
+			sq.Eq{"visibility": "public"},  // public service?
+			sq.Eq{"project_id": projectID}, // same project?
+			db.Select("1").
+				Prefix("EXISTS(").
+				From("rbac").
+				Where(sq.And{
+					sq.Eq{"target_project": projectID},
+					sq.Eq{"service_id": serviceID},
+				}).
+				Suffix(")"), // RBAC subquery
+		}).
+		Where("id = ?", serviceID)
+	return q.MustSql()
+}
+
 func (c *Controller) PostEndpointHandler(params endpoint.PostEndpointParams, token any) middleware.Responder {
 	ctx := params.HTTPRequest.Context()
 	var endpointResponse models.Endpoint
-	var host string
-	var requireApproval bool
-	var serviceNetwork string
-	var serviceStatus models.ServiceStatus
 
 	if projectId := auth.GetProjectID(params.HTTPRequest); projectId != "" {
 		params.Body.ProjectID = models.Project(projectId)
@@ -101,77 +120,48 @@ func (c *Controller) PostEndpointHandler(params endpoint.PostEndpointParams, tok
 		})
 	}
 
-	tx, err := db.BeginWithLockTimeout(ctx, c.pool, c.lockTimeout)
-	if err != nil {
-		panic(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	// Allocate the endpoint UUID up front: it names the owned Neutron port and
+	// is used as device id. Generating it here lets the Neutron allocation and
+	// segment lookups (external I/O) run before the short write transaction.
+	endpointID := strfmt.UUID(uuid.NewString())
+	endpointResponse.ID = endpointID
 
-	sql, args := db.Select("host", "require_approval", "network_id", "status").
-		From("service").
-		Where(sq.Or{
-			sq.Eq{"visibility": "public"},              // public service?
-			sq.Eq{"project_id": params.Body.ProjectID}, // same project?
-			db.Select("1").
-				Prefix("EXISTS(").
-				From("rbac").
-				Where(sq.And{
-					sq.Eq{"target_project": params.Body.ProjectID},
-					sq.Eq{"service_id": params.Body.ServiceID},
-				}).
-				Suffix(")"), // RBAC subquery
-		}).
-		Where("id = ?", params.Body.ServiceID).
-		Suffix("FOR UPDATE"). // Lock service/rbac row in this transaction
-		MustSql()
-
-	if err = tx.QueryRow(ctx, sql, args...).Scan(&host, &requireApproval, &serviceNetwork, &serviceStatus); err != nil {
+	// Read the service configuration without a row lock: obtains the agent host
+	// for port binding and rejects inaccessible or deleting services before
+	// touching Neutron. The endpoint/port rows are inserted atomically below.
+	preSQL, preArgs := endpointServiceQuery(params.Body.ServiceID, params.Body.ProjectID)
+	var preHost string
+	var preRequireApproval bool
+	var preServiceNetwork string
+	var preServiceStatus models.ServiceStatus
+	if err := c.pool.QueryRow(ctx, preSQL, preArgs...).
+		Scan(&preHost, &preRequireApproval, &preServiceNetwork, &preServiceStatus); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return endpoint.NewPostEndpointBadRequest().WithPayload(&models.Error{
-				Code: 400,
-				Message: fmt.Sprintf("Service '%s' is not accessible.",
-					params.Body.ServiceID),
+				Code:    400,
+				Message: fmt.Sprintf("Service '%s' is not accessible.", params.Body.ServiceID),
 			})
-		}
-		if db.IsLockTimeout(err) {
-			db.LogLockBlockers(ctx, c.pool, "service")
 		}
 		panic(err)
 	}
-
-	if serviceStatus == models.ServiceStatusPENDINGDELETE {
+	if preServiceStatus == models.ServiceStatusPENDINGDELETE {
 		return endpoint.NewPostEndpointBadRequest().WithPayload(&models.Error{
 			Code:    400,
 			Message: fmt.Sprintf("Service '%s' is being deleted.", params.Body.ServiceID),
 		})
 	}
 
-	status := models.EndpointStatusPENDINGCREATE
-	if requireApproval {
-		status = models.EndpointStatusPENDINGAPPROVAL
-	}
-
-	// Insert endpoint
-	sql, args = db.Insert("endpoint").
-		Columns("service_id", "project_id", "tags", "name", "description", "status", "connection_mirroring").
-		Values(params.Body.ServiceID, params.Body.ProjectID, internal.Unique(params.Body.Tags),
-			params.Body.Name, params.Body.Description, status, params.Body.ConnectionMirroring).
-		Suffix("RETURNING id, name, description, service_id, project_id, tags, created_at, updated_at, status, connection_mirroring").
-		MustSql()
-	if err = pgxscan.Get(ctx, tx, &endpointResponse, sql, args...); err != nil {
-		panic(err)
-	}
-
 	client := c.neutron.ServiceClient
 	// Use user supplied ProviderClient to allocate port
 	if t, ok := token.(*gopherpolicy.Token); ok {
+		var err error
 		client, err = openstack.NewNetworkV2(t.ProviderClient, gophercloud.EndpointOpts{})
 		if err != nil {
 			panic(err)
 		}
 	}
-	port, err := c.neutron.AllocateNeutronEndpointPort(ctx, &params.Body.Target, &endpointResponse,
-		string(params.Body.ProjectID), host, client)
+	port, err := c.neutron.AllocateNeutronEndpointPort(ctx, &target, &endpointResponse,
+		string(params.Body.ProjectID), preHost, client)
 	if err != nil {
 		if errors.Is(err, aerr.ErrProjectMismatch) {
 			return endpoint.NewPostEndpointBadRequest().WithPayload(&models.Error{
@@ -196,32 +186,40 @@ func (c *Controller) PostEndpointHandler(params endpoint.PostEndpointParams, tok
 
 	owned := params.Body.Target.Port == nil
 
-	if serviceNetwork == port.NetworkID {
+	// cleanupOwnedPort best-effort deletes a port Archer allocated itself when
+	// the create fails after allocation. User-supplied ports (owned=false) are
+	// the tenant's own resources and must never be deleted here.
+	cleanupOwnedPort := func() {
 		if owned {
 			log.Infof("Deallocating port %s: %+v", port.ID, c.neutron.DeletePort(ctx, port.ID))
 		}
+	}
+
+	if preServiceNetwork == port.NetworkID {
+		cleanupOwnedPort()
 		return endpoint.NewPostEndpointBadRequest().WithPayload(&models.Error{
 			Code:    400,
 			Message: "target_port needs to be in a different network than the service.",
 		})
 	}
 
-	sql, args = db.Select("physnet").
-		From("agents").
-		Where("host = ?", host).
-		MustSql()
+	// Resolve the agent physical network and the network segment before the
+	// write transaction. The segment lookup is usually a cache hit because
+	// port allocation already fetched the network.
 	var physnet pgtype.Text
-	if err = pgxscan.Get(ctx, tx, &physnet, sql, args...); err != nil {
+	physSQL, physArgs := db.Select("physnet").
+		From("agents").
+		Where("host = ?", preHost).
+		MustSql()
+	if err = c.pool.QueryRow(ctx, physSQL, physArgs...).Scan(&physnet); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			if owned {
-				log.Infof("Deallocating port %s: %+v", port.ID, c.neutron.DeletePort(ctx, port.ID))
-			}
+			cleanupOwnedPort()
 			return endpoint.NewPostEndpointBadRequest().WithPayload(&models.Error{
 				Code:    400,
-				Message: fmt.Sprintf("No agent found for host '%s'.", host),
+				Message: fmt.Sprintf("No agent found for host '%s'.", preHost),
 			})
 		}
-		log.WithError(err).Errorf("Failed to get physical network for host '%s'", host)
+		log.WithError(err).Errorf("Failed to get physical network for host '%s'", preHost)
 	}
 	var endpointSegmentID pgtype.Int4
 	if physnet.Valid {
@@ -231,18 +229,46 @@ func (c *Controller) PostEndpointHandler(params endpoint.PostEndpointParams, tok
 		if err != nil {
 			if errors.Is(err, aerr.ErrNoPhysNetFound) {
 				log.WithError(err)
-				if owned {
-					log.Infof("Deallocating port %s: %+v", port.ID, c.neutron.DeletePort(ctx, port.ID))
-				}
+				cleanupOwnedPort()
 				return endpoint.NewPostEndpointBadRequest().WithPayload(&models.Error{
 					Code:    400,
-					Message: fmt.Sprintf("No segment found for network '%s' on host '%s'.", port.NetworkID, host),
+					Message: fmt.Sprintf("No segment found for network '%s' on host '%s'.", port.NetworkID, preHost),
 				})
 			}
-			log.WithError(err).Errorf("Failed to get segment for network '%s' on host '%s'", port.NetworkID, host)
+			log.WithError(err).Errorf("Failed to get segment for network '%s' on host '%s'", port.NetworkID, preHost)
 		} else {
 			_ = endpointSegmentID.Scan(int64(seg))
 		}
+	}
+
+	// Short write transaction inserting the endpoint and its port binding
+	// atomically. No service-row lock is taken here: the service configuration
+	// was read above and all external Neutron I/O already completed, so the
+	// transaction only holds a connection for the two inserts. This keeps
+	// concurrent creates of one service from serializing on a service row lock.
+	// The UNIQUE(port_id) index is the final guard for two requests racing on
+	// the same Neutron port: the loser's endpoint insert is rolled back together
+	// with its port binding, so no orphan endpoint or endpoint_port row remains.
+	tx, err := db.BeginWithLockTimeout(ctx, c.pool, c.lockTimeout)
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	status := models.EndpointStatusPENDINGCREATE
+	if preRequireApproval {
+		status = models.EndpointStatusPENDINGAPPROVAL
+	}
+
+	// Insert endpoint with the pre-generated id.
+	sql, args := db.Insert("endpoint").
+		Columns("id", "service_id", "project_id", "tags", "name", "description", "status", "connection_mirroring").
+		Values(endpointID, params.Body.ServiceID, params.Body.ProjectID, internal.Unique(params.Body.Tags),
+			params.Body.Name, params.Body.Description, status, params.Body.ConnectionMirroring).
+		Suffix("RETURNING id, name, description, service_id, project_id, tags, created_at, updated_at, status, connection_mirroring").
+		MustSql()
+	if err = pgxscan.Get(ctx, tx, &endpointResponse, sql, args...); err != nil {
+		panic(err)
 	}
 
 	sql, args = db.Insert("endpoint_port").
@@ -251,11 +277,14 @@ func (c *Controller) PostEndpointHandler(params endpoint.PostEndpointParams, tok
 			owned, endpointSegmentID).
 		Suffix("RETURNING port_id, subnet, network").
 		MustSql()
-	row := tx.QueryRow(params.HTTPRequest.Context(), sql, args...)
+	row := tx.QueryRow(ctx, sql, args...)
 	if err = row.Scan(&endpointResponse.Target.Port, &endpointResponse.Target.Subnet, &endpointResponse.Target.Network); err != nil {
 		if pe, ok := errors.AsType[*pgconn.PgError](err); ok && pe.Code == pgerrcode.UniqueViolation {
+			// The deferred rollback undoes the endpoint row as well; the
+			// winning request owns the port binding. Return an explicit 400
+			// conflict instead of a 500 or an orphaned endpoint.
 			return endpoint.NewPostEndpointBadRequest().WithPayload(&models.Error{
-				Code:    400,
+				Code:    http.StatusBadRequest,
 				Message: fmt.Sprintf("Port '%s' is already used by another endpoint.", port.ID),
 			})
 		}
@@ -273,8 +302,8 @@ func (c *Controller) PostEndpointHandler(params endpoint.PostEndpointParams, tok
 		panic(err)
 	}
 
-	db.NotifyEndpoint(c.pool, host, endpointResponse.ID)
-	if requireApproval && c.notifier != nil {
+	db.NotifyEndpoint(c.pool, preHost, endpointResponse.ID)
+	if preRequireApproval && c.notifier != nil {
 		c.notifier.ScheduleImmediate(c.pool, params.Body.ServiceID, &endpointResponse)
 	}
 	return endpoint.NewPostEndpointCreated().WithXTargetID(endpointResponse.ID).WithPayload(&endpointResponse)
@@ -357,11 +386,21 @@ func (c *Controller) PutEndpointEndpointIDHandler(params endpoint.PutEndpointEnd
 }
 
 func (c *Controller) DeleteEndpointEndpointIDHandler(params endpoint.DeleteEndpointEndpointIDParams, _ any) middleware.Responder {
+	ctx := params.HTTPRequest.Context()
 	var serviceID strfmt.UUID
 	var host string
 
+	// The UPDATE is the single state transition into PENDING_DELETE. It is
+	// intentionally unconditional on the current status (any live status may
+	// be deleted) but scoped by id and project. The concurrent accept path is
+	// status-guarded (only PENDING_APPROVAL/REJECTED match), so row-lock
+	// ordering guarantees the final state is PENDING_DELETE and a racing
+	// accept updates zero rows. Repeated DELETEs hit the same row and return
+	// 202 again; quota usage is derived from the rows and is released exactly
+	// once, when the backend agent deletes the row after cleanup.
 	q := db.Update("endpoint").
 		Set("status", models.EndpointStatusPENDINGDELETE).
+		Set("updated_at", sq.Expr("NOW()")).
 		Where("id = ?", params.EndpointID).
 		Suffix("RETURNING service_id")
 
@@ -371,21 +410,27 @@ func (c *Controller) DeleteEndpointEndpointIDHandler(params endpoint.DeleteEndpo
 
 	sql, args := q.MustSql()
 
-	if err := pgx.BeginFunc(params.HTTPRequest.Context(), c.pool, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(params.HTTPRequest.Context(), sql, args...).Scan(&serviceID); err != nil {
-			return err
-		}
+	tx, err := db.BeginWithLockTimeout(ctx, c.pool, c.lockTimeout)
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 
-		if err := tx.QueryRow(params.HTTPRequest.Context(), `SELECT host FROM service WHERE id = $1`, serviceID).
-			Scan(&host); err != nil {
-			return err
-		}
-
-		return nil
-	}); err != nil {
+	if err := tx.QueryRow(ctx, sql, args...).Scan(&serviceID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return endpoint.NewDeleteEndpointEndpointIDNotFound()
 		}
+		if db.IsLockTimeout(err) {
+			db.LogLockBlockers(ctx, c.pool, "endpoint")
+		}
+		panic(err)
+	}
+
+	if err := tx.QueryRow(ctx, `SELECT host FROM service WHERE id = $1`, serviceID).
+		Scan(&host); err != nil {
+		panic(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
 		panic(err)
 	}
 

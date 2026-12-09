@@ -364,4 +364,20 @@ var Migrations = mgx.Migrations(
 		_, err := commands.Exec(ctx, `INSERT INTO service_status(name) VALUES ('ERROR_CONFLICT');`)
 		return err
 	}),
+	// Indexes for the endpoint lifecycle/quota hot paths: the quota usage
+	// queries aggregate endpoint rows per project and the agent reconcile
+	// loops scan endpoints by status. The port_id unique index already backs
+	// the concurrent same-port creation guard; endpoint_port.endpoint_id is
+	// already indexed by its PRIMARY KEY.
+	mgx.NewMigration("endpoint_lifecycle_indexes", func(ctx context.Context, commands mgx.Commands) error {
+		if _, err := commands.Exec(ctx, `
+			CREATE INDEX IF NOT EXISTS idx_endpoint_project_status
+				ON endpoint (project_id, status);
+			CREATE INDEX IF NOT EXISTS idx_endpoint_status
+				ON endpoint (status);
+		`); err != nil {
+			return err
+		}
+		return nil
+	}),
 )
