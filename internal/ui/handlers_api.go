@@ -354,7 +354,7 @@ func (s *Server) handleAPIKillExecution(w http.ResponseWriter, r *http.Request) 
 	}
 	runID := r.PathValue("id")
 	source, tokenNote := s.auditSource(r, "api")
-	code, err := s.killRunByID(r.Context(), runID, s.actorName(r), source, tokenNote)
+	code, applied, err := s.killRunByID(r.Context(), runID, s.actorName(r), source, tokenNote)
 	if err != nil {
 		writeAPIError(w, code, err.Error())
 		return
@@ -364,9 +364,12 @@ func (s *Server) handleAPIKillExecution(w http.ResponseWriter, r *http.Request) 
 	if err == nil {
 		status = runRec.Status
 	}
+	// "active": false signals a repeat/after-the-fact kill that found the run
+	// already inactive; the status reflects its stable terminal state.
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run_id": runID,
 		"status": status,
+		"active": applied,
 	})
 }
 

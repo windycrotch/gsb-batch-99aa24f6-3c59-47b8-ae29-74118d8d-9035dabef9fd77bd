@@ -177,7 +177,7 @@ func (d *dagExecution) dispatchRegularTasks() {
 				continue
 			}
 			if d.engine.isKilled(d.runID) || d.ctx.Err() != nil {
-				d.markTerminal(task.ID, dagAborted)
+				d.abortPendingTask(task, "run killed before start")
 				progressed = true
 				continue
 			}
@@ -208,7 +208,7 @@ func (d *dagExecution) dispatchGlobalFailureTasks() bool {
 			continue
 		}
 		if d.engine.isKilled(d.runID) || d.ctx.Err() != nil {
-			d.markTerminal(task.ID, dagAborted)
+			d.abortPendingTask(task, "run killed before start")
 			continue
 		}
 		if !d.hasFailure() {
@@ -220,6 +220,27 @@ func (d *dagExecution) dispatchGlobalFailureTasks() bool {
 		}
 	}
 	return launched
+}
+
+// abortPendingTask records an unstarted task as SKIPPED so that killed runs
+// leave an explicit "never started" trace instead of a silent gap. Tasks
+// suppressed purely by an upstream failure keep their historical behavior of
+// being marked aborted without a task_runs row.
+func (d *dagExecution) abortPendingTask(task workflow.Task, reason string) {
+	if d.states[task.ID] != dagPending {
+		return
+	}
+	if !d.engine.isKilled(d.runID) {
+		// Upstream failure (not a kill): no row, matching failure semantics.
+		d.markTerminal(task.ID, dagAborted)
+		return
+	}
+	// Task-level writes must not inherit an already-canceled run context.
+	if err := d.engine.recordSkippedTask(context.Background(), d.runID, task, reason); err != nil {
+		d.engine.logErr("%s %s: failed to record skipped task %q: %v\n",
+			term.Tag(d.engine.errColor(), "engine"), term.Status(d.engine.errColor(), "Warning"), task.ID, err)
+	}
+	d.markTerminal(task.ID, dagSkipped)
 }
 
 func (d *dagExecution) isGlobalOnFailure(t workflow.Task) bool {
@@ -242,21 +263,29 @@ func (d *dagExecution) canProceedByTriggerRule(task workflow.Task) bool {
 	switch task.NormalizedWhen() {
 	case workflow.WhenOnSuccess:
 		if anyFailed || anyAborted || d.hasFailure() {
-			d.markTerminal(task.ID, dagAborted)
+			d.abortPendingTask(task, "upstream aborted")
 			return false
 		}
 		if anySkipped {
+			if d.engine.isKilled(d.runID) || d.ctx.Err() != nil {
+				d.abortPendingTask(task, "run killed before start")
+				return false
+			}
 			_ = d.skipTask(task, "upstream task skipped")
 			return false
 		}
 	case workflow.WhenOnFailure:
 		if !anyFailed {
+			if d.engine.isKilled(d.runID) || d.ctx.Err() != nil {
+				d.abortPendingTask(task, "run killed before start")
+				return false
+			}
 			_ = d.skipTask(task, "when=on_failure and no dependency failed")
 			return false
 		}
 	case workflow.WhenAlways:
 		if anyAborted && d.engine.isKilled(d.runID) {
-			d.markTerminal(task.ID, dagAborted)
+			d.abortPendingTask(task, "run killed before start")
 			return false
 		}
 	}
@@ -404,6 +433,10 @@ func (d *dagExecution) executeTaskWithRetries(task, execTask workflow.Task) (dag
 	var lastErr error
 
 	for attempt := 1; attempt <= attempts; attempt++ {
+		if d.engine.isKilled(d.runID) || d.ctx.Err() != nil {
+			d.finishKilledTask(c, task, taskRunID, lastExitCode, &combinedLogs)
+			return dagAborted, lastExitCode, nil, ErrRunKilled
+		}
 		if attempt > 1 {
 			if stoppedState, stopCode, stopErr, stopped := d.waitRetryDelay(c, task, taskRunID, attempt, attempts, retryDelay, lastExitCode, &combinedLogs); stopped {
 				return stoppedState, stopCode, nil, stopErr
@@ -448,9 +481,7 @@ func (d *dagExecution) executeTaskWithRetries(task, execTask workflow.Task) (dag
 		lastExitCode = exitCode
 
 		if d.engine.isKilled(d.runID) {
-			appendLogLine(&combinedLogs, "[freud] Execution killed by user")
-			d.engine.markTaskFinished(taskRunID, db.StatusKilled, exitCode, combinedLogs.String())
-			d.engine.logOut("%s Task %s %s\n", term.Tag(c, "engine"), term.Key(c, fmt.Sprintf("%q", task.ID)), term.Status(c, "KILLED"))
+			d.finishKilledTask(c, task, taskRunID, exitCode, &combinedLogs)
 			return dagAborted, exitCode, nil, ErrRunKilled
 		}
 
@@ -464,6 +495,12 @@ func (d *dagExecution) executeTaskWithRetries(task, execTask workflow.Task) (dag
 				taskOutputs, outputsJSON, outErr = collectAndValidateTaskOutputs(task, d.hostWorkspace, hostOutputsPath)
 			}
 			if outErr == nil {
+				if d.engine.isKilled(d.runID) {
+					// A kill landed between the runner returning and the success
+					// write: preserve the abort instead of reporting success.
+					d.finishKilledTask(c, task, taskRunID, exitCode, &combinedLogs)
+					return dagAborted, exitCode, nil, ErrRunKilled
+				}
 				d.engine.markTaskFinishedWithOutputs(taskRunID, db.StatusSuccess, exitCode, combinedLogs.String(), outputsJSON)
 				d.engine.logOut("%s Task %s %s %s\n",
 					term.Tag(c, "engine"),
@@ -489,6 +526,11 @@ func (d *dagExecution) executeTaskWithRetries(task, execTask workflow.Task) (dag
 		}
 	}
 
+	if d.engine.isKilled(d.runID) {
+		d.finishKilledTask(c, task, taskRunID, lastExitCode, &combinedLogs)
+		return dagAborted, lastExitCode, nil, ErrRunKilled
+	}
+
 	d.engine.markTaskFinished(taskRunID, db.StatusFailed, lastExitCode, combinedLogs.String())
 	d.engine.logOut("%s Task %s %s %s\n",
 		term.Tag(c, "engine"),
@@ -497,6 +539,16 @@ func (d *dagExecution) executeTaskWithRetries(task, execTask workflow.Task) (dag
 		term.Muted(c, fmt.Sprintf("(exit_code=%d)", lastExitCode)),
 	)
 	return dagFailed, lastExitCode, nil, lastErr
+}
+
+// finishKilledTask logs the abort of a task stopped by a run abort. The
+// subtree-wide abort already flipped every RUNNING task row to KILLED with the
+// logs persisted so far, so this path performs no extra store write: a
+// per-task write would serialize behind every other cancelled task on the
+// store's single connection and delay convergence.
+func (d *dagExecution) finishKilledTask(c bool, task workflow.Task, taskRunID int64, exitCode int64, combinedLogs *strings.Builder) {
+	appendLogLine(combinedLogs, "[freud] Execution killed by user")
+	d.engine.logOut("%s Task %s %s\n", term.Tag(c, "engine"), term.Key(c, fmt.Sprintf("%q", task.ID)), term.Status(c, "KILLED"))
 }
 
 func (d *dagExecution) waitRetryDelay(
@@ -569,11 +621,20 @@ func (d *dagExecution) finalizeRun() error {
 		return err
 	}
 
-	if err := d.engine.store.FinishRun(d.ctx, d.runID, db.StatusSuccess); err != nil {
+	applied, err := d.engine.finalizeRunIfRunning(d.runID, db.StatusSuccess)
+	if err != nil {
 		if d.engine.isKilled(d.runID) {
 			return d.engine.finishCanceledRun(d.runID, d.wf.Name, d.ctx.Err())
 		}
 		return fmt.Errorf("record workflow run completion: %w", err)
+	}
+	if !applied {
+		// A concurrent kill finalized the run first; never regress it to success.
+		runRec, getErr := d.engine.store.GetRun(context.Background(), d.runID)
+		if getErr == nil && runRec.Status == db.StatusKilled {
+			return d.engine.finishCanceledRun(d.runID, d.wf.Name, d.ctx.Err())
+		}
+		return nil
 	}
 
 	c := d.engine.outColor()

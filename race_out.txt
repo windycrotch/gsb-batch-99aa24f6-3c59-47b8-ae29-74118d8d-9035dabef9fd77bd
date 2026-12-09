@@ -1,0 +1,3 @@
+ok  	freud/internal/engine	34.973s
+ok  	freud/internal/ui	63.038s
+ok  	freud/internal/db	19.481s

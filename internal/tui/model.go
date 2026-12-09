@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -167,6 +168,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case runKilledMsg:
 		if msg.err != nil {
+			if errors.Is(msg.err, engine.ErrRunNotActive) {
+				m.setToast(fmt.Sprintf("Run %s is no longer active", msg.runID), false)
+				return m, m.refreshCmd()
+			}
 			m.setToast(fmt.Sprintf("Kill %s failed: %v", msg.runID, msg.err), true)
 			return m, nil
 		}
@@ -317,8 +322,7 @@ func (m *Model) killRunCmd(runID string) tea.Cmd {
 			_ = store.RecordAudit(context.Background(), auth.LocalActor(), "FLOW_KILL", runID, "tui", "")
 		}
 		return runKilledMsg{runID: runID, err: err}
-	}
-}
+	}}
 
 func (m *Model) toggleSelectedFlowPause() tea.Cmd {
 	if len(m.snap.Flows) == 0 || m.flowIdx >= len(m.snap.Flows) {

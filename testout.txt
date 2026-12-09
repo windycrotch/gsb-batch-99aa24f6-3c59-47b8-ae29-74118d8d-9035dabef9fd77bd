@@ -1,0 +1,4 @@
+=== RUN   TestEngineKillIsIdempotentAndReportsInactive
+--- PASS: TestEngineKillIsIdempotentAndReportsInactive (2.71s)
+PASS
+ok  	freud/internal/engine	3.286s

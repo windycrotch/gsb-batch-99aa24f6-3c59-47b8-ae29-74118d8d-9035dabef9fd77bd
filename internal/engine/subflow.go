@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -59,6 +60,9 @@ func (e *Engine) executeSubflowTask(
 
 	childStartCtx := ctx
 	if !task.ShouldWait() {
+		// Fire-and-forget subflows outlive the caller's request context, so detach
+		// it. The child is still registered in the engine's active-run tree, so a
+		// kill of the parent run cancels it through its own registered cancel func.
 		childStartCtx = context.WithoutCancel(ctx)
 	}
 
@@ -69,7 +73,7 @@ func (e *Engine) executeSubflowTask(
 
 	var logBuf strings.Builder
 	fmt.Fprintf(&logBuf, "[subflow] Started workflow %q (run_id=%s, wait=%v)\n", childWF.Name, childRunID, task.ShouldWait())
-	_ = e.store.UpdateTaskRunLogs(ctx, taskRunID, logBuf.String())
+	_ = e.store.UpdateTaskRunLogs(context.Background(), taskRunID, logBuf.String())
 
 	if !task.ShouldWait() {
 		fmt.Fprintf(&logBuf, "[subflow] Dispatched async subflow %q (run_id=%s)\n", childWF.Name, childRunID)
@@ -77,6 +81,9 @@ func (e *Engine) executeSubflowTask(
 		go func() {
 			defer e.wg.Done()
 			if childErr := <-childDone; childErr != nil {
+				if errors.Is(childErr, ErrRunKilled) {
+					return
+				}
 				ec := e.errColor()
 				e.logErr("%s Async child run %s (%s) %s: %v\n",
 					term.Tag(ec, "subflow"), childRunID, childWF.Name, term.Status(ec, "FAILED"), childErr)
@@ -87,6 +94,10 @@ func (e *Engine) executeSubflowTask(
 
 	childErr := <-childDone
 	if childErr != nil {
+		if errors.Is(childErr, ErrRunKilled) {
+			fmt.Fprintf(&logBuf, "[subflow] Child run %s KILLED\n", childRunID)
+			return &runner.Result{ExitCode: 1, Logs: logBuf.String()}, ErrRunKilled
+		}
 		fmt.Fprintf(&logBuf, "[subflow] Child run %s FAILED: %v\n", childRunID, childErr)
 		return &runner.Result{ExitCode: 1, Logs: logBuf.String()}, fmt.Errorf("subflow %q (run_id=%s) failed: %w", childWF.Name, childRunID, childErr)
 	}
@@ -160,6 +171,8 @@ func (e *Engine) recordSkippedTask(ctx context.Context, runID string, task workf
 	if reason != "" {
 		msg += ": " + reason
 	}
+	// An unstarted task must end SKIPPED even if a concurrent abort briefly
+	// marked its freshly created row KILLED, so this write is unconditional.
 	if err := e.store.FinishTaskRun(dbCtx, taskRunID, db.StatusSkipped, 0, msg); err != nil {
 		return fmt.Errorf("finish skipped task %q: %w", task.ID, err)
 	}
@@ -176,14 +189,24 @@ func (e *Engine) markTaskFinished(taskRunID int64, status string, exitCode int64
 	e.markTaskFinishedWithOutputs(taskRunID, status, exitCode, logs, "")
 }
 
+// markTaskFinishedWithOutputs persists a task's terminal state. It only writes
+// while the row is still RUNNING, so a concurrent abort that already recorded
+// KILLED is never overwritten by a late success/failure.
 func (e *Engine) markTaskFinishedWithOutputs(taskRunID int64, status string, exitCode int64, logs, outputsJSON string) {
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := e.store.FinishTaskRunWithOutputs(dbCtx, taskRunID, status, exitCode, logs, outputsJSON); err != nil {
+	applied, err := e.store.FinishTaskRunIfRunning(dbCtx, taskRunID, status, exitCode, logs, outputsJSON)
+	if err != nil {
 		ec := e.errColor()
 		e.logErr("%s %s: failed to persist task_run %d status: %v\n",
 			term.Tag(ec, "engine"), term.Status(ec, "Warning"), taskRunID, err)
+		return
+	}
+	if !applied {
+		// The row was finalized elsewhere (typically a kill); keep the logs
+		// produced by that writer and do not regress the status.
+		return
 	}
 }
 
@@ -200,4 +223,16 @@ func (e *Engine) markRunStatus(runID, status string) {
 		e.logErr("%s %s: failed to persist run %s %s status: %v\n",
 			term.Tag(ec, "engine"), term.Status(ec, "Warning"), runID, status, err)
 	}
+}
+
+// finalizeRunIfRunning transitions a run to a terminal status only while it is
+// still RUNNING, so a killed run is never overwritten by a late success.
+func (e *Engine) finalizeRunIfRunning(runID, status string) (bool, error) {
+	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	applied, err := e.store.FinalizeRunIfRunning(dbCtx, runID, status)
+	if err != nil {
+		return false, err
+	}
+	return applied, nil
 }

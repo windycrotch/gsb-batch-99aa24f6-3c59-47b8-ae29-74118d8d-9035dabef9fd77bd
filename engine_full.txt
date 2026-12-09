@@ -1,0 +1,86 @@
+=== RUN   TestEngineKillIsIdempotentAndReportsInactive
+--- PASS: TestEngineKillIsIdempotentAndReportsInactive (0.60s)
+=== RUN   TestEngineKillPropagatesToSubflows
+--- PASS: TestEngineKillPropagatesToSubflows (1.11s)
+=== RUN   TestEngineConcurrentKillAndSubflowCreationNoEscape
+--- PASS: TestEngineConcurrentKillAndSubflowCreationNoEscape (3.08s)
+=== RUN   TestEngineKillAfterFinishedRunReturnsInactive
+--- PASS: TestEngineKillAfterFinishedRunReturnsInactive (0.17s)
+=== RUN   TestEngineRunSuccess
+[engine] Starting workflow "success-wf" (run_id=20261209-194531-ac864cae, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineRunSuccess4094775609\001\workspaces\20261209-194531-ac864cae)
+[engine] Running task "t1" (runtime=python)
+[engine] Task "t1" SUCCEEDED (exit_code=0)
+[engine] Running task "t2" (runtime=js)
+[engine] Task "t2" SUCCEEDED (exit_code=0)
+[engine] Workflow "success-wf" (run_id=20261209-194531-ac864cae) SUCCEEDED
+--- PASS: TestEngineRunSuccess (0.32s)
+=== RUN   TestEngineRunStopsOnFailure
+[engine] Starting workflow "fail-wf" (run_id=20261209-194531-bff7a756, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineRunStopsOnFailure4050750793\001\workspaces\20261209-194531-bff7a756)
+[engine] Running task "t1" (runtime=python)
+[engine] Task "t1" FAILED (exit_code=2)
+--- PASS: TestEngineRunStopsOnFailure (0.32s)
+=== RUN   TestEngineInjectsBaseEnv
+[engine] Starting workflow "env-wf" (run_id=20261209-194532-fd52704e, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineInjectsBaseEnv2011612605\001\workspaces\20261209-194532-fd52704e)
+[engine] Running task "t1" (runtime=python)
+[engine] Task "t1" SUCCEEDED (exit_code=0)
+[engine] Running task "t2" (runtime=js)
+[engine] Task "t2" SUCCEEDED (exit_code=0)
+[engine] Workflow "env-wf" (run_id=20261209-194532-fd52704e) SUCCEEDED
+--- PASS: TestEngineInjectsBaseEnv (0.67s)
+=== RUN   TestEngineMergesIncludesAndBaseDir
+[engine] Starting workflow "inc-wf" (run_id=20261209-194532-775e6cd6, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineMergesIncludesAndBaseDir4142241537\001\workspaces\20261209-194532-775e6cd6)
+[engine] Running task "t1" (runtime=python)
+[engine] Task "t1" SUCCEEDED (exit_code=0)
+[engine] Workflow "inc-wf" (run_id=20261209-194532-775e6cd6) SUCCEEDED
+--- PASS: TestEngineMergesIncludesAndBaseDir (0.58s)
+=== RUN   TestEngineStartAsyncAndLiveLogs
+[engine] Starting workflow "async-live-wf" (run_id=20261209-194533-e21c600c, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineStartAsyncAndLiveLogs1585096718\001\workspaces\20261209-194533-e21c600c)
+[engine] Running task "t1" (runtime=python)
+[engine] Task "t1" SUCCEEDED (exit_code=0)
+[engine] Workflow "async-live-wf" (run_id=20261209-194533-e21c600c) SUCCEEDED
+--- PASS: TestEngineStartAsyncAndLiveLogs (0.51s)
+=== RUN   TestEngineSubflowSuccessFailureAndCycles
+[engine] Starting workflow "parent-flow" (run_id=20261209-194534-f769cbc9, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineSubflowSuccessFailureAndCycles2416717525\001\workspaces\20261209-194534-f769cbc9)
+[engine] Running subflow task "call_child" (flow="child-flow", wait=true)
+[engine] Starting workflow "child-flow" (run_id=20261209-194534-39d53905, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineSubflowSuccessFailureAndCycles2416717525\001\workspaces\20261209-194534-39d53905)
+[engine] Running task "child_task" (runtime=python)
+[engine] Task "child_task" SUCCEEDED (exit_code=0)
+[engine] Workflow "child-flow" (run_id=20261209-194534-39d53905) SUCCEEDED
+[engine] Task "call_child" SUCCEEDED (exit_code=0)
+[engine] Workflow "parent-flow" (run_id=20261209-194534-f769cbc9) SUCCEEDED
+[engine] Starting workflow "cyc-a" (run_id=20261209-194535-ca8a362a, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineSubflowSuccessFailureAndCycles2416717525\001\workspaces\20261209-194535-ca8a362a)
+[engine] Running subflow task "s1" (flow="cyc-b", wait=true)
+[engine] Starting workflow "cyc-b" (run_id=20261209-194535-0a2f470d, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineSubflowSuccessFailureAndCycles2416717525\001\workspaces\20261209-194535-0a2f470d)
+[engine] Running subflow task "s1" (flow="cyc-a", wait=true)
+[engine] Task "s1" FAILED (exit_code=1)
+[engine] Task "s1" FAILED (exit_code=1)
+--- PASS: TestEngineSubflowSuccessFailureAndCycles (2.03s)
+=== RUN   TestEngineKillActiveRun
+[engine] Starting workflow "killable-flow" (run_id=20261209-194535-d616ef0d, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineKillActiveRun248733458\001\workspaces\20261209-194535-d616ef0d)
+[engine] Running task "wait_step" (runtime=python)
+[engine] Task "wait_step" KILLED
+[engine] Workflow "killable-flow" (run_id=20261209-194535-d616ef0d) KILLED
+--- PASS: TestEngineKillActiveRun (0.34s)
+=== RUN   TestEngineSubflowWaitFalseFailedChildAndDepthLimit
+--- PASS: TestEngineSubflowWaitFalseFailedChildAndDepthLimit (8.38s)
+=== RUN   TestEnginePerRunEnvAndSubflowPropagation
+[engine] Starting workflow "parent-env" (run_id=20261209-194544-5dc0ffac, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEnginePerRunEnvAndSubflowPropagation1966651054\001\workspaces\20261209-194544-5dc0ffac)
+[engine] Running task "p_step" (runtime=python)
+[engine] Task "p_step" SUCCEEDED (exit_code=0)
+[engine] Running subflow task "sub_step" (flow="child-env", wait=true)
+[engine] Starting workflow "child-env" (run_id=20261209-194545-822caeb7, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEnginePerRunEnvAndSubflowPropagation1966651054\001\workspaces\20261209-194545-822caeb7)
+[engine] Running task "child_step" (runtime=python)
+[engine] Task "child_step" SUCCEEDED (exit_code=0)
+[engine] Workflow "child-env" (run_id=20261209-194545-822caeb7) SUCCEEDED
+[engine] Task "sub_step" SUCCEEDED (exit_code=0)
+[engine] Workflow "parent-env" (run_id=20261209-194544-5dc0ffac) SUCCEEDED
+--- PASS: TestEnginePerRunEnvAndSubflowPropagation (1.55s)
+=== RUN   TestEngineParallelDAGAndConcurrency
+--- PASS: TestEngineParallelDAGAndConcurrency (0.91s)
+=== RUN   TestEngineTaskTimeoutAndRetries
+--- PASS: TestEngineTaskTimeoutAndRetries (0.44s)
+=== RUN   TestEngineWhenAndIfConditionalBranching
+--- PASS: TestEngineWhenAndIfConditionalBranching (0.23s)
+=== RUN   TestEngineTaskOutputsEndToEndAndRetryValidation
+--- PASS: TestEngineTaskOutputsEndToEndAndRetryValidation (1.41s)
+PASS

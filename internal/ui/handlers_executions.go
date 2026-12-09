@@ -388,32 +388,38 @@ func (s *Server) handleExecutionDetailPartial(w http.ResponseWriter, r *http.Req
 	s.renderPartial(w, "execution_detail_content", data)
 }
 
-func (s *Server) killRunByID(ctx context.Context, runID, actor, source, details string) (int, error) {
+// killRunByID requests cancellation of a run. It returns the HTTP status,
+// whether the call actually triggered the abort (false when the run was already
+// inactive/finished), and any hard error. It is idempotent: killing an
+// already-stopped or already-finished run succeeds with ErrRunNotActive treated
+// as a benign "already inactive" outcome, never as a server error.
+func (s *Server) killRunByID(ctx context.Context, runID, actor, source, details string) (int, bool, error) {
 	kr, ok := s.runner.(KillableFlowRunner)
 	if !ok {
-		return http.StatusServiceUnavailable, fmt.Errorf("execution killer is not configured")
+		return http.StatusServiceUnavailable, false, fmt.Errorf("execution killer is not configured")
 	}
 
 	if _, err := s.store.GetRun(ctx, runID); err != nil {
 		if strings.Contains(err.Error(), "no rows") {
-			return http.StatusNotFound, fmt.Errorf("execution %q not found", runID)
+			return http.StatusNotFound, false, fmt.Errorf("execution %q not found", runID)
 		}
-		return http.StatusInternalServerError, err
+		return http.StatusInternalServerError, false, err
 	}
 
 	err := kr.Kill(runID)
+	applied := err == nil
 	if err != nil && !errors.Is(err, engine.ErrRunNotActive) {
-		return http.StatusInternalServerError, fmt.Errorf("kill run %q: %v", runID, err)
+		return http.StatusInternalServerError, false, fmt.Errorf("kill run %q: %v", runID, err)
 	}
-	if err == nil {
+	if applied {
 		_ = s.store.RecordAudit(ctx, actor, "FLOW_KILL", runID, source, details)
 	}
-	return http.StatusOK, nil
+	return http.StatusOK, applied, nil
 }
 
 func (s *Server) handleKillExecution(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
-	status, err := s.killRunByID(r.Context(), runID, s.actorName(r), "dream", "")
+	status, _, err := s.killRunByID(r.Context(), runID, s.actorName(r), "dream", "")
 	if err != nil {
 		http.Error(w, err.Error(), status)
 		return

@@ -1,0 +1,20 @@
+=== RUN   TestEngineAbortFanoutLatencyAndNoResidualActiveRuns
+    abort_perf_test.go:94: timed out waiting for 3 active tasks (saw 1)
+--- FAIL: TestEngineAbortFanoutLatencyAndNoResidualActiveRuns (72.31s)
+=== RUN   TestEngineKillIsIdempotentAndReportsInactive
+--- PASS: TestEngineKillIsIdempotentAndReportsInactive (0.88s)
+=== RUN   TestEngineKillPropagatesToSubflows
+--- PASS: TestEngineKillPropagatesToSubflows (2.07s)
+=== RUN   TestEngineConcurrentKillAndSubflowCreationNoEscape
+--- PASS: TestEngineConcurrentKillAndSubflowCreationNoEscape (2.90s)
+=== RUN   TestEngineKillAfterFinishedRunReturnsInactive
+--- PASS: TestEngineKillAfterFinishedRunReturnsInactive (0.68s)
+=== RUN   TestEngineKillActiveRun
+[engine] Starting workflow "killable-flow" (run_id=20261209-203358-212c10c4, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineKillActiveRun2548195198\001\workspaces\20261209-203358-212c10c4)
+[engine] Running task "wait_step" (runtime=python)
+[engine] Task "wait_step" KILLED
+[engine] Workflow "killable-flow" (run_id=20261209-203358-212c10c4) KILLED
+--- PASS: TestEngineKillActiveRun (0.74s)
+FAIL
+FAIL	freud/internal/engine	88.600s
+FAIL

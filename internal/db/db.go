@@ -561,6 +561,208 @@ func (s *Store) FinishRun(ctx context.Context, runID, status string) error {
 	return nil
 }
 
+// FinalizeRunIfRunning transitions a run from RUNNING to the given terminal
+// status. It reports whether the transition was applied. A run that already
+// reached a terminal state (most importantly KILLED) is never overwritten, so a
+// late success/failure write cannot resurrect a killed run.
+func (s *Store) FinalizeRunIfRunning(ctx context.Context, runID, status string) (bool, error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE runs SET status = ?, finished_at = ? WHERE id = ? AND status = ?`),
+		status, now, runID, StatusRunning,
+	)
+	if err != nil {
+		return false, fmt.Errorf("finalize run %q: %w", runID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("finalize run %q rows affected: %w", runID, err)
+	}
+	return rows > 0, nil
+}
+
+// AbortRun transitions a RUNNING run to KILLED. It is idempotent: an already
+// killed run reports changed=false without error, while a run that already
+// completed as SUCCESS/FAILED is left untouched. The boolean reports whether
+// the abort transition actually happened.
+func (s *Store) AbortRun(ctx context.Context, runID string) (bool, error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE runs SET status = ?, finished_at = ? WHERE id = ? AND status = ?`),
+		StatusKilled, now, runID, StatusRunning,
+	)
+	if err != nil {
+		return false, fmt.Errorf("abort run %q: %w", runID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("abort run %q rows affected: %w", runID, err)
+	}
+	return rows > 0, nil
+}
+
+// AbortRunTree atomically aborts runID and every descendant run reachable
+// through parent_run_id, along with any still-running task rows in that subtree.
+// It uses one recursive-CTE statement per step (descendant set, run abort, task
+// abort) so aborting a wide or deep tree does not need a round-trip per node.
+// A run that already finished as SUCCESS/FAILED is never overwritten; pre-abort
+// task logs are preserved. It returns the IDs of runs transitioned to KILLED.
+func (s *Store) AbortRunTree(ctx context.Context, runID, taskSuffixNote string) ([]string, error) {
+	if strings.TrimSpace(runID) == "" {
+		return nil, nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	toKill, err := s.listRunningRunTreeIDs(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	if len(toKill) == 0 {
+		return nil, nil
+	}
+
+	if err := s.execAbortRuns(ctx, toKill, now); err != nil {
+		return toKill, err
+	}
+	if err := s.execAbortTaskRuns(ctx, runID, now, taskSuffixNote); err != nil {
+		return toKill, err
+	}
+	return toKill, nil
+}
+
+// treeCTE is the recursive descendant walk shared by the abort statements. The
+// seed selects the root row, so the same text works on SQLite, PostgreSQL, and
+// MySQL without casting.
+const treeCTE = `WITH RECURSIVE run_tree(id) AS (
+	SELECT id FROM runs WHERE id = ?
+	UNION ALL
+	SELECT r.id FROM runs r JOIN run_tree t ON r.parent_run_id = t.id
+) `
+
+// ListRunTreeIDs returns runID and every descendant run ID reachable via
+// parent_run_id, using a single recursive query.
+func (s *Store) ListRunTreeIDs(ctx context.Context, rootID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(treeCTE+`SELECT id FROM run_tree WHERE id IS NOT NULL`), rootID)
+	if err != nil {
+		return nil, fmt.Errorf("list run tree for %q: %w", rootID, err)
+	}
+	defer rows.Close()
+	return scanRunTreeIDs(rows)
+}
+
+// listRunningRunTreeIDs returns only the tree runs still in RUNNING state.
+func (s *Store) listRunningRunTreeIDs(ctx context.Context, rootID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		s.rebind(treeCTE+`SELECT t.id FROM run_tree t JOIN runs r ON r.id = t.id WHERE r.status = ?`),
+		rootID, StatusRunning)
+	if err != nil {
+		return nil, fmt.Errorf("list running run tree for %q: %w", rootID, err)
+	}
+	defer rows.Close()
+	return scanRunTreeIDs(rows)
+}
+
+func scanRunTreeIDs(rows *sql.Rows) ([]string, error) {
+	ids := make([]string, 0, 8)
+	seen := make(map[string]struct{}, 8)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan run tree id: %w", err)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate run tree: %w", err)
+	}
+	return ids, nil
+}
+
+func (s *Store) execAbortRuns(ctx context.Context, runIDs []string, now string) error {
+	placeholders := make([]string, 0, len(runIDs))
+	args := make([]any, 0, len(runIDs)+3)
+	args = append(args, StatusKilled, now, StatusRunning)
+	for _, id := range runIDs {
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	query := s.rebind(`UPDATE runs SET status = ?, finished_at = ? WHERE status = ? AND id IN (` +
+		strings.Join(placeholders, ", ") + `)`)
+	if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("abort runs: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) execAbortTaskRuns(ctx context.Context, rootID, now, suffixNote string) error {
+	concatExpr := `COALESCE(logs, '') || ?`
+	switch s.dialect {
+	case DialectMySQL:
+		concatExpr = `CONCAT(COALESCE(logs, ''), ?)`
+	}
+	// The tree CTE's placeholder appears first in the statement, so the root ID
+	// must be the first bound argument.
+	var (
+		err  error
+		args []any
+	)
+	if suffixNote != "" {
+		args = []any{rootID, StatusKilled, now, suffixNote, StatusRunning}
+		_, err = s.db.ExecContext(ctx, s.rebind(treeCTE+`UPDATE task_runs SET status = ?, finished_at = ?, logs = `+concatExpr+`
+			WHERE status = ? AND run_id IN (SELECT id FROM run_tree)`), args...)
+	} else {
+		args = []any{rootID, StatusKilled, now, StatusRunning}
+		_, err = s.db.ExecContext(ctx, s.rebind(treeCTE+`UPDATE task_runs SET status = ?, finished_at = ?
+			WHERE status = ? AND run_id IN (SELECT id FROM run_tree)`), args...)
+	}
+	if err != nil {
+		return fmt.Errorf("abort task runs for tree %q: %w", rootID, err)
+	}
+	return nil
+}
+
+// FinishTaskRunIfRunning persists the terminal state of a task only while it is
+// still RUNNING. It returns false when the task was already finalized (for
+// example by a concurrent kill), in which case the caller may instead refresh
+// logs via RefreshKilledTaskRunLogs.
+func (s *Store) FinishTaskRunIfRunning(ctx context.Context, taskRunID int64, status string, exitCode int64, logs, outputsJSON string) (bool, error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE task_runs SET status = ?, exit_code = ?, logs = ?, outputs_json = ?, finished_at = ? WHERE id = ? AND status = ?`),
+		status, exitCode, logs, nullString(outputsJSON), now, taskRunID, StatusRunning,
+	)
+	if err != nil {
+		return false, fmt.Errorf("finish task run %d: %w", taskRunID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("finish task run %d rows affected: %w", taskRunID, err)
+	}
+	return rows > 0, nil
+}
+
+// RefreshKilledTaskRunLogs updates the exit code and logs of an already-killed
+// task run without changing its KILLED status, letting the engine persist the
+// final pre-abort log snapshot.
+func (s *Store) RefreshKilledTaskRunLogs(ctx context.Context, taskRunID int64, exitCode int64, logs string) error {
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE task_runs SET exit_code = ?, logs = ? WHERE id = ? AND status = ?`),
+		exitCode, logs, taskRunID, StatusKilled,
+	)
+	if err != nil {
+		return fmt.Errorf("refresh killed task run %d: %w", taskRunID, err)
+	}
+	return nil
+}
+
 // CreateTaskRun inserts a new task execution record in RUNNING state and returns its ID.
 func (s *Store) CreateTaskRun(ctx context.Context, runID, taskID string) (int64, error) {
 	return s.CreateTaskRunWithMeta(ctx, runID, taskID, "", "")

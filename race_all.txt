@@ -1,0 +1,75 @@
+ok  	freud	5.670s
+ok  	freud/internal/auth	6.226s
+ok  	freud/internal/config	3.000s
+ok  	freud/internal/cron	1.980s
+ok  	freud/internal/db	22.334s
+--- FAIL: TestEngineConcurrentKillAndSubflowCreationNoEscape (11.78s)
+    abort_test.go:299: root did not settle after concurrent kills
+[engine] Starting workflow "success-wf" (run_id=20261209-201556-4fa2d441, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineRunSuccess554925118\001\workspaces\20261209-201556-4fa2d441)
+[engine] Running task "t1" (runtime=python)
+[engine] Task "t1" SUCCEEDED (exit_code=0)
+[engine] Running task "t2" (runtime=js)
+[engine] Task "t2" SUCCEEDED (exit_code=0)
+[engine] Workflow "success-wf" (run_id=20261209-201556-4fa2d441) SUCCEEDED
+[engine] Starting workflow "fail-wf" (run_id=20261209-201557-26e72368, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineRunStopsOnFailure931884623\001\workspaces\20261209-201557-26e72368)
+[engine] Running task "t1" (runtime=python)
+[engine] Task "t1" FAILED (exit_code=2)
+[engine] Starting workflow "env-wf" (run_id=20261209-201557-5675e220, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineInjectsBaseEnv3127564737\001\workspaces\20261209-201557-5675e220)
+[engine] Running task "t1" (runtime=python)
+[engine] Task "t1" SUCCEEDED (exit_code=0)
+[engine] Running task "t2" (runtime=js)
+[engine] Task "t2" SUCCEEDED (exit_code=0)
+[engine] Workflow "env-wf" (run_id=20261209-201557-5675e220) SUCCEEDED
+[engine] Starting workflow "inc-wf" (run_id=20261209-201558-a6302584, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineMergesIncludesAndBaseDir3205470620\001\workspaces\20261209-201558-a6302584)
+[engine] Running task "t1" (runtime=python)
+[engine] Task "t1" SUCCEEDED (exit_code=0)
+[engine] Workflow "inc-wf" (run_id=20261209-201558-a6302584) SUCCEEDED
+[engine] Starting workflow "async-live-wf" (run_id=20261209-201558-2d413ef6, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineStartAsyncAndLiveLogs3547764703\001\workspaces\20261209-201558-2d413ef6)
+[engine] Running task "t1" (runtime=python)
+[engine] Task "t1" SUCCEEDED (exit_code=0)
+[engine] Workflow "async-live-wf" (run_id=20261209-201558-2d413ef6) SUCCEEDED
+[engine] Starting workflow "parent-flow" (run_id=20261209-201559-355d87df, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineSubflowSuccessFailureAndCycles1539385455\001\workspaces\20261209-201559-355d87df)
+[engine] Running subflow task "call_child" (flow="child-flow", wait=true)
+[engine] Starting workflow "child-flow" (run_id=20261209-201559-82b35537, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineSubflowSuccessFailureAndCycles1539385455\001\workspaces\20261209-201559-82b35537)
+[engine] Running task "child_task" (runtime=python)
+[engine] Task "child_task" SUCCEEDED (exit_code=0)
+[engine] Workflow "child-flow" (run_id=20261209-201559-82b35537) SUCCEEDED
+[engine] Task "call_child" SUCCEEDED (exit_code=0)
+[engine] Workflow "parent-flow" (run_id=20261209-201559-355d87df) SUCCEEDED
+[engine] Starting workflow "cyc-a" (run_id=20261209-201600-fe61f1fc, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineSubflowSuccessFailureAndCycles1539385455\001\workspaces\20261209-201600-fe61f1fc)
+[engine] Running subflow task "s1" (flow="cyc-b", wait=true)
+[engine] Starting workflow "cyc-b" (run_id=20261209-201600-5b1f1074, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineSubflowSuccessFailureAndCycles1539385455\001\workspaces\20261209-201600-5b1f1074)
+[engine] Running subflow task "s1" (flow="cyc-a", wait=true)
+[engine] Task "s1" FAILED (exit_code=1)
+[engine] Task "s1" FAILED (exit_code=1)
+[engine] Starting workflow "killable-flow" (run_id=20261209-201600-a6741aa5, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEngineKillActiveRun3763220784\001\workspaces\20261209-201600-a6741aa5)
+[engine] Running task "wait_step" (runtime=python)
+[engine] Task "wait_step" KILLED
+[engine] Workflow "killable-flow" (run_id=20261209-201600-a6741aa5) KILLED
+[engine] Starting workflow "parent-env" (run_id=20261209-201601-da9e3912, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEnginePerRunEnvAndSubflowPropagation3763995368\001\workspaces\20261209-201601-da9e3912)
+[engine] Running task "p_step" (runtime=python)
+[engine] Task "p_step" SUCCEEDED (exit_code=0)
+[engine] Running subflow task "sub_step" (flow="child-env", wait=true)
+[engine] Starting workflow "child-env" (run_id=20261209-201601-be31153a, workspace=D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestEnginePerRunEnvAndSubflowPropagation3763995368\001\workspaces\20261209-201601-be31153a)
+[engine] Running task "child_step" (runtime=python)
+[engine] Task "child_step" SUCCEEDED (exit_code=0)
+[engine] Workflow "child-env" (run_id=20261209-201601-be31153a) SUCCEEDED
+[engine] Task "sub_step" SUCCEEDED (exit_code=0)
+[engine] Workflow "parent-env" (run_id=20261209-201601-da9e3912) SUCCEEDED
+FAIL
+FAIL	freud/internal/engine	28.425s
+ok  	freud/internal/env	2.847s
+ok  	freud/internal/format	2.103s
+ok  	freud/internal/maintenance	3.480s
+ok  	freud/internal/mcp	18.666s
+ok  	freud/internal/runner	1.811s
+--- FAIL: TestServiceFlowAndExecutionDTOs (3.23s)
+    service_test.go:173: symlink D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestServiceFlowAndExecutionDTOs2810163025\002 D:\userfeedback\workspace\12-08\68443\A\attempt-1\temp\TestServiceFlowAndExecutionDTOs2810163025\001\includes\escape: A required privilege is not held by the client.
+FAIL
+FAIL	freud/internal/service	4.305s
+ok  	freud/internal/syncer	91.357s
+ok  	freud/internal/term	2.183s
+ok  	freud/internal/tui	18.051s
+ok  	freud/internal/ui	96.313s
+ok  	freud/internal/workflow	6.675s
+FAIL

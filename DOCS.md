@@ -118,7 +118,7 @@ Dream Web UI pages:
 
 - **Dashboard (`/`)**: execution stats, success rate, interactive time-series chart (`Success` vs `Failed` with `24h` / `7d` / `30d` presets and custom `from`/`to` date range filters), upcoming cron schedules, and recent runs (auto-refreshes via HTMX).
 - **Flows (`/flows`, `/flows/{file}`)**: discovered YAML flows, Git sync card & **Sync Now**, cron schedule & pause/resume toggle (pauses automatic cron triggers only while keeping manual runs enabled), optional in-UI YAML editor/creator/delete (`allow_web_edit = true` for admins when Git sync is off), SVG dependency graph, syntax-highlighted YAML viewer, 1-click **Run**, and **Run with Env** parameter form.
-- **Executions (`/executions`, `/executions/{id}`)**: paginated run history, status filter, search, `triggered_by`, streaming task logs, Gantt timeline, execution DAG, and **Kill** button.
+- **Executions (`/executions`, `/executions/{id}`)**: paginated run history, status filter, search, `triggered_by`, streaming task logs, Gantt timeline, execution DAG, and an idempotent **Kill** button. A kill stops in-flight steps (their pre-abort logs are kept as `KILLED`), marks never-started steps `SKIPPED`, and propagates to every descendant subflow — including ones created concurrently with the kill.
 - **Includes (`/includes`)**: file browser, viewer, and optional web editor (`allow_web_edit = true` for admins when Git sync is off) for `includes/`.
 - **API (`/api`)**: interactive endpoint & MCP tool reference plus personal API token generator (`read` / `run` / `write` scopes) and revocation table.
 - **Users & Audit (`/audit`)**: paginated audit trail (`SETUP_ADMIN`, `LOGIN`, `LOGOUT`, `FLOW_RUN`, `FLOW_KILL`, `FLOW_PAUSED`, `FLOW_RESUMED`, `FLOW_SAVED`, `FLOW_DELETED`, `INCLUDE_SAVED`, `INCLUDE_DELETED`, `USER_CREATED`, `USER_DELETED`, `PASSWORD_CHANGED`, `TOKEN_CREATED`, `TOKEN_REVOKED`, `FLOW_SYNC`, `FLOW_SYNC_FAILED`, `RETENTION_CLEANUP`, `RETENTION_UPDATED`, `CACHE_CLEARED`), password updates, and admin user management.
@@ -382,7 +382,7 @@ curl -s -H "Authorization: Bearer $FREUD_TOKEN" http://localhost:4321/api/v1/flo
 | `DELETE` | `/api/v1/includes/{path}` | **Admin + `write`** | Delete shared file from `includes/` (requires `agent_madness=true`, Git sync off) |
 | `GET` | `/api/v1/executions` | `read` | Stats + paginated runs (`?status=RUNNING\|SUCCESS\|FAILED\|KILLED&q=&limit=50&offset=0`) |
 | `GET` | `/api/v1/executions/{id}` | `read` | Run metadata, child subflow runs, and task runs (`?tail_lines=100` optional) |
-| `POST` | `/api/v1/executions/{id}/kill` | `run` | Terminate an active run and record `KILLED` |
+| `POST` | `/api/v1/executions/{id}/kill` | `run` | Idempotent cancel of an active run and all its subflows; responds `{run_id, status, active}` (`active=false` if already inactive) |
 | `GET` | `/api/v1/audit` | `read` | Paginated audit log (`?action=FLOW_RUN&q=&limit=100&offset=0`) |
 | `GET` | `/api/v1/users` | `read` | List registered users (no password hashes) |
 | `POST` | `/api/v1/users` | **Admin + `write`** | Create user (`{"username","password","is_admin"}`) |
@@ -447,7 +447,7 @@ Freud embeds a zero-dependency **MCP JSON-RPC 2.0 server** supporting both **loc
   - `set_flow_paused` (`{file, paused}`) — pause or resume automatic cron scheduling for a flow while leaving manual runs enabled (`run` scope)
   - `list_executions` (`{status?, q?, limit?, offset?}`) — paginated execution history and aggregate stats
   - `get_execution` (`{run_id, tail_lines?}`) — run details, `triggered_by`, child subflows, and task logs (optionally tailed)
-  - `kill_execution` (`{run_id}`) — cancel an active `RUNNING` execution (`run` scope)
+  - `kill_execution` (`{run_id}`) — cancel an active `RUNNING` execution and every descendant subflow; idempotent (`run` scope). Returns `status` and `active` (`false` when the run was already inactive/finished)
   - `list_audit_logs` (`{action?, q?, limit?, offset?}`) — paginated activity audit log
   - `sync_flows` (`{}`) — trigger Git sync immediately (`run` scope)
 - **Resources**:

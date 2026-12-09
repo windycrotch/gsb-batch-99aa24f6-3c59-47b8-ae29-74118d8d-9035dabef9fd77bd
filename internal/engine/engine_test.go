@@ -451,14 +451,21 @@ func TestEngineKillActiveRun(t *testing.T) {
 	}
 
 	tasks, err := store.ListTaskRuns(context.Background(), runID)
-	if err != nil || len(tasks) != 1 {
-		t.Fatalf("expected 1 task_run (second_step skipped), got %d (err=%v)", len(tasks), err)
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("expected 2 task_runs (wait_step killed, second_step skipped), got %d (err=%v)", len(tasks), err)
 	}
-	if tasks[0].Status != db.StatusKilled {
-		t.Fatalf("expected task status %s, got %s", db.StatusKilled, tasks[0].Status)
+	byID := make(map[string]db.TaskRunRecord, len(tasks))
+	for _, tr := range tasks {
+		byID[tr.TaskID] = tr
 	}
-	if !strings.Contains(tasks[0].Logs.String, "partial log before kill") || !strings.Contains(tasks[0].Logs.String, "killed by user") {
-		t.Fatalf("unexpected killed task logs: %q", tasks[0].Logs.String)
+	if byID["wait_step"].Status != db.StatusKilled {
+		t.Fatalf("expected wait_step status %s, got %s", db.StatusKilled, byID["wait_step"].Status)
+	}
+	if byID["second_step"].Status != db.StatusSkipped {
+		t.Fatalf("expected second_step status %s, got %s", db.StatusSkipped, byID["second_step"].Status)
+	}
+	if !strings.Contains(byID["wait_step"].Logs.String, "partial log before kill") || !strings.Contains(byID["wait_step"].Logs.String, "killed by user") {
+		t.Fatalf("unexpected killed task logs: %q", byID["wait_step"].Logs.String)
 	}
 	if len(br.executed) != 1 || br.executed[0] != "wait_step" {
 		t.Fatalf("expected only wait_step to execute, got %v", br.executed)
