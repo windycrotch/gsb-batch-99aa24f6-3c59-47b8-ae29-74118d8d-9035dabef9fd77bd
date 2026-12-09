@@ -173,7 +173,7 @@ func TestRateLimiter(t *testing.T) {
 		}
 
 		// 消耗剩余令牌
-		for i := 0; i < int(burstSize) - allowedCount; i++ {
+		for i := 0; i < int(burstSize)-allowedCount; i++ {
 			rl.Allow()
 		}
 
@@ -191,6 +191,6 @@ func TestRateLimiter(t *testing.T) {
 		assert.Equal(t, burstSize, stats["burst_size"], "突发容量应匹配")
 		assert.True(t, stats["enabled"].(bool), "限流器应该是启用状态")
 		assert.Equal(t, int64(rejectedCount), stats["rejected_count"], "拒绝计数应匹配")
-		assert.Equal(t, int64(burstSize) + int64(rejectedCount), stats["total_count"], "总请求数应匹配")
+		assert.Equal(t, int64(burstSize)+int64(rejectedCount), stats["total_count"], "总请求数应匹配")
 	})
 }

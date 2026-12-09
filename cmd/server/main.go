@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -22,7 +23,10 @@ import (
 )
 
 func main() {
-	cfg, err := config.Load("")
+	configPath := flag.String("config", "", "配置文件路径（留空则按默认路径查找 config.yaml）")
+	flag.Parse()
+
+	cfg, err := config.Load(*configPath)
 	if err != nil {
 		log.Fatal("Failed to load config:", err)
 	}
@@ -111,16 +115,31 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.Shutdown.Timeout)
-	defer cancel()
+	// 停机时序（关键）：
+	// 1) 先原子翻转关闭状态——/healthz 立即返回 503，/collect 统一拒绝且不再计数；
+	// 2) 再关闭 HTTP 监听器，停止接收新连接（在途请求继续处理）；
+	// 3) 最后在配置的软超时（shutdown.timeout）内排空在途请求，
+	//    活跃请求数归零后进程才退出。
+	// 旧实现先等待排空再关监听器，导致排空期间新连接仍被接受，出现 503 与接受混杂。
+	gracefulShutdown.BeginShutdown()
 
-	// 启动优雅关闭流程
-	if err := gracefulShutdown.Shutdown(ctx); err != nil {
+	// HTTP 监听器关闭与请求排空使用各自独立的截止时间，
+	// 避免父级上下文把 shutdown.max_wait 截短。
+	httpCtx, cancelHTTP := context.WithTimeout(context.Background(), cfg.Shutdown.Timeout)
+	defer cancelHTTP()
+
+	if err := srv.Shutdown(httpCtx); err != nil {
+		logger.Error("Server shutdown error", zap.Error(err))
+	}
+
+	// 等待所有已接受的请求在配置的软超时内完成（内部再区分 timeout/max_wait）
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), cfg.Shutdown.MaxWait)
+	defer cancelDrain()
+	if err := gracefulShutdown.Wait(drainCtx); err != nil {
 		logger.Error("Graceful shutdown error", zap.Error(err))
 	}
 
-	// 关闭服务器
-	if err := srv.Shutdown(ctx); err != nil {
-		logger.Error("Server shutdown error", zap.Error(err))
-	}
+	logger.Info("服务已停止",
+		zap.Int64("active_requests", gracefulShutdown.ActiveRequests()),
+		zap.String("status", gracefulShutdown.Status()))
 }

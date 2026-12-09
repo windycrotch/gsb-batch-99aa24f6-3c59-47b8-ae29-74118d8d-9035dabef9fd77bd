@@ -12,16 +12,16 @@ import (
 
 // Metrics 提供系统监控指标收集和导出功能
 type Metrics struct {
-	counter       counter.Counter
-	registry      *prometheus.Registry
-	qpsGauge      prometheus.Gauge
-	memoryGauge   prometheus.Gauge
-	cpuGauge      prometheus.Gauge
+	counter        counter.Counter
+	registry       *prometheus.Registry
+	qpsGauge       prometheus.Gauge
+	memoryGauge    prometheus.Gauge
+	cpuGauge       prometheus.Gauge
 	goroutineGauge prometheus.Gauge
 	requestCounter prometheus.Counter
 	requestLatency prometheus.Histogram
-	stopChan      chan struct{}
-	wg            sync.WaitGroup
+	stopChan       chan struct{}
+	wg             sync.WaitGroup
 }
 
 // NewMetrics 创建一个新的指标收集器

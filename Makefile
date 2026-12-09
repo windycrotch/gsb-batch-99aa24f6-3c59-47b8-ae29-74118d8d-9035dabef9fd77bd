@@ -1,4 +1,4 @@
-.PHONY: all build test lint run clean docker-build docker-run benchmark
+.PHONY: all build test lint run clean docker-build docker-run benchmark drill-load drill-shutdown drill-signal
 
 GO_SOURCES := $(shell find . -type f -name '*.go')
 VERSION := $(shell git describe --tags 2>/dev/null || echo "v0.0.1")
@@ -35,6 +35,18 @@ docker-run:
 
 benchmark:
 	@wrk -t4 -c100 -d30s --latency http://localhost:8080
+
+# 200 并发性能预算压测（/collect P95<=20ms P99<=50ms，/qps P95<=10ms，计数偏差<=2%）
+drill-load:
+	@bash scripts/run_load_drill.sh
+
+# 停机排空与限流开关演练（跨平台，真实 TCP 监听的进程内演练）
+drill-shutdown:
+	@bash scripts/run_shutdown_drill.sh
+
+# 真实进程 SIGTERM 停机演练（仅 Linux/macOS，Windows 请用 drill-shutdown）
+drill-signal:
+	@bash scripts/run_signal_drill.sh
 
 migrate-config:
 	@echo "Updating config schema..."

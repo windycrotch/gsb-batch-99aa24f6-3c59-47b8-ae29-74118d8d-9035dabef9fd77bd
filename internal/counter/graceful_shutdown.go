@@ -3,19 +3,22 @@ package counter
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mant7s/qps-counter/internal/logger"
 )
 
-// GracefulShutdown 提供优雅关闭功能，确保所有请求都被处理完成
+// GracefulShutdown 提供优雅关闭功能，确保所有请求都被处理完成。
+// 与 EnhancedGracefulShutdown 相同，StartRequest 与 Shutdown 的状态判定
+// 在同一把锁内完成，保证关闭开始后不会再接受任何新请求。
 type GracefulShutdown struct {
 	shutdownTimeout time.Duration
 	shutdownChan    chan struct{}
 	doneChan        chan struct{}
 	wg              sync.WaitGroup
 	shutdownOnce    sync.Once
-	shutdownStarted bool
+	shutdownStarted atomic.Bool
 	mu              sync.Mutex
 }
 
@@ -28,15 +31,18 @@ func NewGracefulShutdown(timeout time.Duration) *GracefulShutdown {
 	}
 }
 
-// StartRequest 标记一个新请求的开始
+// StartRequest 标记一个新请求的开始；关闭开始后必然返回 false。
 func (gs *GracefulShutdown) StartRequest() bool {
+	if gs.shutdownStarted.Load() {
+		return false
+	}
+
 	gs.mu.Lock()
-	if gs.shutdownStarted {
-		gs.mu.Unlock()
+	defer gs.mu.Unlock()
+	if gs.shutdownStarted.Load() {
 		return false
 	}
 	gs.wg.Add(1)
-	gs.mu.Unlock()
 	return true
 }
 
@@ -45,21 +51,24 @@ func (gs *GracefulShutdown) EndRequest() {
 	gs.wg.Done()
 }
 
+// IsShuttingDown 返回是否已经开始关闭
+func (gs *GracefulShutdown) IsShuttingDown() bool {
+	return gs.shutdownStarted.Load()
+}
+
 // Shutdown 开始优雅关闭过程
 func (gs *GracefulShutdown) Shutdown(ctx context.Context) error {
 	gs.shutdownOnce.Do(func() {
 		gs.mu.Lock()
-		gs.shutdownStarted = true
+		gs.shutdownStarted.Store(true)
 		gs.mu.Unlock()
 
 		logger.Info("开始优雅关闭服务...")
 		close(gs.shutdownChan)
 
-		// 创建一个带超时的上下文
 		shutdownCtx, cancel := context.WithTimeout(ctx, gs.shutdownTimeout)
 		defer cancel()
 
-		// 等待所有请求完成或超时
 		done := make(chan struct{})
 		go func() {
 			gs.wg.Wait()

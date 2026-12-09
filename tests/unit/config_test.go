@@ -10,7 +10,7 @@ import (
 
 func TestConfigLoad(t *testing.T) {
 	t.Run("valid config", func(t *testing.T) {
-		cfg, err := config.Load("../../config/config.yaml")
+		cfg, err := config.Load("../../config/config.example.yaml")
 		assert.NoError(t, err)
 		assert.Equal(t, 8080, cfg.Server.Port)
 		assert.Equal(t, 1*time.Second, cfg.Counter.WindowSize)

@@ -185,7 +185,7 @@ func initTestLogger() {
 		Level:  "info",
 		Format: "console",
 	}
-	
+
 	// 初始化logger包
 	logger.Init(logCfg)
 }

@@ -1,8 +1,6 @@
 package api
 
 import (
-	"net/http"
-
 	"github.com/gin-gonic/gin"
 	"github.com/mant7s/qps-counter/internal/counter"
 	"github.com/mant7s/qps-counter/internal/limiter"
@@ -20,9 +18,8 @@ func NewRouter(counter counter.Counter, gracefulShutdown *counter.EnhancedGracef
 	router.GET("/stats", handler.GetStats)
 	router.POST("/limiter/rate", handler.SetLimiterRate)
 	router.POST("/limiter/toggle", handler.ToggleLimiter)
-	router.GET("/healthz", func(c *gin.Context) {
-		c.String(http.StatusOK, "ok")
-	})
+	// 健康检查与关闭状态联动：停机开始后立即返回 503
+	router.GET("/healthz", handler.HealthCheck)
 
 	// 添加Prometheus指标暴露端点
 	if metricsCollector != nil && metricsEnabled {

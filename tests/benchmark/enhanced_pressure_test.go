@@ -99,9 +99,9 @@ func TestEnhancedPressure(t *testing.T) {
 			successRate := 1 - errorRate
 
 			// 输出测试结果
-			t.Logf("%s - 总请求数: %d, 成功率: %.2f%%, 错误数: %d", 
+			t.Logf("%s - 总请求数: %d, 成功率: %.2f%%, 错误数: %d",
 				tc.name, metrics.Requests, successRate*100, errorCount)
-			t.Logf("平均响应时间: %s, 99%%响应时间: %s", 
+			t.Logf("平均响应时间: %s, 99%%响应时间: %s",
 				metrics.Latencies.Mean, metrics.Latencies.P99)
 
 			// 验证限流是否生效

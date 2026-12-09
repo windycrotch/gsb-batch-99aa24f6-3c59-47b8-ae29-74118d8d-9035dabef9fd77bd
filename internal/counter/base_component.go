@@ -8,8 +8,8 @@ import (
 // BaseComponent 提供基础组件功能，用于减少代码重复
 type BaseComponent struct {
 	stopChan       chan struct{} // 停止信号通道
-	lastUpdateTime atomic.Int64 // 上次更新时间
-	statusLock     atomic.Bool  // 状态锁，防止并发操作
+	lastUpdateTime atomic.Int64  // 上次更新时间
+	statusLock     atomic.Bool   // 状态锁，防止并发操作
 }
 
 // NewBaseComponent 创建一个新的基础组件

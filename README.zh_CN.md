@@ -99,3 +99,20 @@ counter:
   slot_num: 10         # 窗口分片数量
   precision: 100ms     # 统计精度
 ```
+
+## 🧪 本地压测与停机演练
+
+可重复执行的演练用于验证状态一致性与性能预算，详见 [`docs/drills.md`](docs/drills.md)。
+
+```bash
+make drill-load       # 200 并发预算：/collect P95<=20ms P99<=50ms，/qps P95<=10ms，计数偏差<=2%
+make drill-shutdown   # 跨平台停机/限流开关演练（真实 TCP）
+make drill-signal     # 真实进程 SIGTERM 演练（Linux/macOS）
+```
+
+受验证的一致性保证：
+
+- 限流器：关闭期间的请求不消耗令牌；重新启用时令牌桶重置为新桶，立即按配置 rate/burst 生效。
+- 计数器：`/collect` 一次性原子批量计入，1 秒窗口内 `/qps` 与提交总量精确一致（0 偏差）。
+- 停机：`/healthz` 立即翻转为 503，`/collect` 统一 503 且不改动计数；在途请求在软超时内排空，
+  活跃请求数归零，计数不丢不重。

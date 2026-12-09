@@ -103,3 +103,24 @@ counter:
   slot_num: 10         # Window slot count
   precision: 100ms     # Statistics granularity
 ```
+
+## 🧪 Local Load & Shutdown Drills
+
+Repeatable drills verify state consistency and the performance budget.
+See [`docs/drills.md`](docs/drills.md) for details.
+
+```bash
+make drill-load       # 200-conn budget: /collect P95<=20ms P99<=50ms, /qps P95<=10ms, count drift <=2%
+make drill-shutdown   # cross-platform shutdown/limiter-toggle drill over real TCP
+make drill-signal     # real-process SIGTERM drill (Linux/macOS)
+```
+
+Consistency guarantees under test:
+
+- Rate limiter: requests while disabled never consume tokens; re-enabling resets
+  to a fresh bucket so the configured rate/burst take effect immediately.
+- Counter: `/collect` counts are committed in one atomic batch; a 1s-window
+  `/qps` reading matches the submitted total exactly (0% drift).
+- Shutdown: `/healthz` flips to 503 immediately, `/collect` uniformly returns
+  503 without touching counters, in-flight requests drain within the soft
+  timeout, and active requests reach zero with no lost or duplicated counts.

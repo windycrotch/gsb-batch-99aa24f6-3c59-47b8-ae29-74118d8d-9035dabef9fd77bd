@@ -41,9 +41,13 @@ func (m *mockCounter) SetQPS(qps int64) {
 func (m *mockCounter) Stop() {}
 
 func (m *mockCounter) Incr() {
+	m.IncrBy(1)
+}
+
+func (m *mockCounter) IncrBy(n int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.qps++
+	m.qps += n
 }
 
 func TestEnhancedAdaptiveShardingManager(t *testing.T) {
@@ -134,7 +138,7 @@ func TestEnhancedAdaptiveShardingManager(t *testing.T) {
 
 		// 等待初始调整完成
 		time.Sleep(adjustInterval * 2)
-		mock.SetQPS(10000) // 设置一个非常高的QPS
+		mock.SetQPS(10000)             // 设置一个非常高的QPS
 		time.Sleep(adjustInterval * 2) // 等待调整到较高分片数
 
 		// 现在模拟QPS大幅下降
@@ -173,7 +177,7 @@ func TestEnhancedAdaptiveShardingManager(t *testing.T) {
 
 		// 等待初始调整完成
 		time.Sleep(adjustInterval * 2)
-		mock.SetQPS(10000) // 设置一个非常高的QPS
+		mock.SetQPS(10000)             // 设置一个非常高的QPS
 		time.Sleep(adjustInterval * 2) // 等待调整到较高分片数
 
 		// 分配一些内存，确保超过阈值

@@ -1,0 +1,36 @@
+# 本地演练专用配置：短停机超时、控制台日志、独立端口
+# 用法：./bin/qps-counter -config=./config/config.drill.yaml
+server:
+  port: 18080
+  read_timeout: 5s
+  write_timeout: 10s
+  server_type: fasthttp
+
+counter:
+  type: "lockfree"
+  window_size: 1s
+  slot_num: 32
+  precision: 50ms
+
+limiter:
+  enabled: true
+  rate: 100000
+  burst: 10000
+  adaptive: false
+
+metrics:
+  enabled: false
+  interval: 5s
+  endpoint: "/metrics"
+
+shutdown:
+  timeout: 3s          # 软超时：在途请求应在此时长内排空
+  max_wait: 6s
+
+logger:
+  level: info
+  format: console
+  file_path: ""        # 仅控制台输出，避免依赖 /var/log
+  max_size: 100
+  max_backups: 3
+  max_age: 7
