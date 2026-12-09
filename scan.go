@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -263,7 +264,7 @@ func fetchSitemapURLs(client *http.Client, base *url.URL, opt Options, robots []
 	var out []string
 	var parse func(smURL string, depth int)
 	parse = func(smURL string, depth int) {
-		if depth > 1 || seen[smURL] {
+		if depth > 1 || seen[smURL] || opt.budget.spent() {
 			return
 		}
 		seen[smURL] = true
@@ -320,6 +321,13 @@ func fetchAll(client *http.Client, urls []string, opt Options) []pageData {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if opt.budget.spent() {
+				// The deadline passed while this fetch was still queued:
+				// drop it without issuing a request.
+				opt.budget.hit.Store(true)
+				out[i] = pageData{PageResult: PageResult{URL: raw}, budgetCut: true}
+				return
+			}
 			out[i] = fetchPage(client, raw, opt)
 		}(i, raw)
 	}
@@ -332,11 +340,18 @@ func fetchPage(client *http.Client, raw string, opt Options) pageData {
 	resp, data, ms, err := get(client, raw, opt.UserAgent)
 	pd.DurationMS = ms
 	if err != nil {
-		pd.Error = err.Error()
-		if opt.budget.spent() {
-			opt.budget.hit.Store(true)
+		if errors.Is(err, errScanBudget) {
+			// Cut short by -max-time: the page was never really fetched, so
+			// it is not a fetch failure and is left out of the report.
 			pd.budgetCut = true
+			if opt.budget != nil {
+				opt.budget.hit.Store(true)
+			}
+			return pd
 		}
+		// A genuine fetch failure is a real observation: it stays in the
+		// report even if the deadline passed by the time it surfaced.
+		pd.Error = err.Error()
 		return pd
 	}
 	pd.Status = resp.StatusCode

@@ -47,6 +47,9 @@ func extractDesign(client *http.Client, pages []pageData, base *url.URL, opt Opt
 		sheetURLs = sheetURLs[:opt.MaxCSSFiles]
 	}
 	for _, u := range sheetURLs {
+		if opt.budget.spent() {
+			break
+		}
 		_, data, _, err := get(client, u, opt.UserAgent)
 		if err != nil {
 			continue

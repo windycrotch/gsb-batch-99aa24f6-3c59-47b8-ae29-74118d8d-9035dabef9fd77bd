@@ -11,7 +11,10 @@ import (
 )
 
 // errScanBudget is returned for requests refused or cut short because the
-// overall -max-time budget ran out.
+// overall -max-time budget ran out. It is also the cause attached to the
+// budget's request contexts, so a fetch interrupted by the deadline can be
+// told apart from one that failed on its own — by the error, never by the
+// wall clock.
 var errScanBudget = errors.New("scan time budget reached")
 
 // scanBudget is the overall time budget for one scan. A nil budget never
@@ -55,24 +58,40 @@ func (t *budgetTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		t.budget.hit.Store(true)
 		return nil, errScanBudget
 	}
-	ctx, cancel := context.WithDeadline(req.Context(), t.budget.deadline)
+	ctx, cancel := context.WithDeadlineCause(req.Context(), t.budget.deadline, errScanBudget)
 	resp, err := t.base.RoundTrip(req.WithContext(ctx))
 	if err != nil {
 		cancel()
-		if t.budget.spent() {
+		// Only a failure caused by the budget's own deadline counts as a
+		// budget cut. A genuine transport error is reported as-is, even if
+		// the deadline happens to pass by the time it surfaces.
+		if errors.Is(context.Cause(ctx), errScanBudget) {
 			t.budget.hit.Store(true)
 			return nil, errScanBudget
 		}
 		return nil, err
 	}
-	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel, ctx: ctx}
 	return resp, nil
 }
 
-// cancelOnClose releases the request context once the body is closed.
+// cancelOnClose releases the request context once the body is closed, and
+// reports a read that failed because the budget deadline cancelled the
+// request as errScanBudget rather than as a page fetch error.
 type cancelOnClose struct {
 	io.ReadCloser
 	cancel context.CancelFunc
+	ctx    context.Context
+}
+
+func (c *cancelOnClose) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	// io.EOF means the body arrived complete, however close to the deadline
+	// that was; only an interrupted read is a budget cut.
+	if err != nil && err != io.EOF && errors.Is(context.Cause(c.ctx), errScanBudget) {
+		return n, errScanBudget
+	}
+	return n, err
 }
 
 func (c *cancelOnClose) Close() error {
