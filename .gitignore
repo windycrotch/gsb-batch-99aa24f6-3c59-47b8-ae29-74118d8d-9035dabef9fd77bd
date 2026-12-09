@@ -1,0 +1,10 @@
+bin
+data
+dist
+lib
+log
+out
+pkg/darwin_amd64
+tmp
+vendor
+.gocache
