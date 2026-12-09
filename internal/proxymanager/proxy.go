@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -63,6 +64,8 @@ type (
 	//   - onUpdate (set once in newProxy before map insertion)
 	//   - reResolveConfig (set once in newProxy before map insertion)
 	//   - ctx, cancel (managed via context package)
+	//   - serveCtx, serveCancel (created once in NewProxy, independent of
+	//     ctx; canceled only after ports have drained — see closeInternal)
 	//   - logBuffer (thread-safe LogRingBuffer)
 	//   - eventsWg, setupWg (sync.WaitGroup primitives)
 	//   - certTrackerStop, certTrackerDone (initialized in
@@ -70,18 +73,22 @@ type (
 	//     via setupWg — teardownProxy calls setupWg.Wait() before
 	//     stopCertTracker, guaranteeing the channels are initialized)
 	//   - certTrackerStopOnce (zero-value sync.Once, inherently safe)
+	//   - skipDomainCleanup (atomic.Bool; set at removal time on the
+	//     replacement path before the async teardown goroutine starts)
 	Proxy struct {
 		log                 zerolog.Logger
 		startedAt           time.Time
 		tracerProvider      trace.TracerProvider
 		propagator          propagation.TextMapPropagator
 		ctx                 context.Context
+		serveCtx            context.Context
 		tlsProvider         tlsproviders.Provider
 		dnsProvider         dnsproviders.Provider
 		providerProxy       proxyproviders.ProxyInterface
 		certTrackerDone     chan struct{}
 		onUpdate            func(event model.ProxyEvent)
 		cancel              context.CancelFunc
+		serveCancel         context.CancelFunc
 		reResolveConfig     func() (*model.Config, error)
 		Config              *model.Config
 		metrics             *metrics.Metrics
@@ -105,6 +112,7 @@ type (
 		urlOnce             sync.Once
 		closeOnce           sync.Once
 		opMu                sync.Mutex
+		skipDomainCleanup   atomic.Bool
 		httpPort            uint16
 		paused              bool
 		metricsReady        bool
@@ -148,6 +156,15 @@ func NewProxy(params ProxyParams) (*Proxy, error) {
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
 
+	// serveCtx scopes the port handlers (listeners + in-flight connections).
+	// It is deliberately NOT a child of ctx: canceling ctx (cancelCtx at
+	// teardown start, or pm.ctx at manager shutdown) must unblock setup
+	// goroutines WITHOUT aborting established connections. Serving ends
+	// only through the drain path — port close in closeInternal — followed
+	// by serveCancel as the backstop for anything that outlived the drain
+	// budget.
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+
 	var logBuffer *LogRingBuffer
 	if params.Config.ProxyAccessLog {
 		logBuffer = NewLogRingBuffer(log, DefaultLogBufferSize)
@@ -158,6 +175,8 @@ func NewProxy(params ProxyParams) (*Proxy, error) {
 		Config:         params.Config,
 		ctx:            ctx,
 		cancel:         cancel,
+		serveCtx:       serveCtx,
+		serveCancel:    serveCancel,
 		providerProxy:  pProvider,
 		ports:          make(map[string]portHandler),
 		metrics:        params.Metrics,
@@ -247,17 +266,42 @@ func (proxy *Proxy) closeInternal() {
 
 	proxy.stopHealthChecker()
 
+	// Phase 1: stop accepting new connections and let established ones
+	// drain within the per-port shutdown budget. This MUST run before any
+	// context cancellation: the port handlers' contexts derive from
+	// serveCtx, so canceling first would abort in-flight requests and TLS
+	// handshakes instead of letting them finish.
+	proxy.close()
+
+	// Phase 2: hard-stop anything still running after the drain window.
+	// serveCancel is a backstop for connection handlers that outlived
+	// their port's drain budget; cancel stops the event watcher and any
+	// other ctx-scoped goroutines.
+	if proxy.serveCancel != nil {
+		proxy.serveCancel()
+	}
 	proxy.cancel()
 
 	if proxy.logBuffer != nil {
 		proxy.logBuffer.Close()
 	}
 
-	proxy.close()
-
 	proxy.eventsWg.Wait()
 
 	proxy.setStatus(model.ProxyStatusStopped)
+}
+
+// serveContext returns the context scoping port handlers and in-flight
+// connections. Falls back to ctx (then Background) for Proxies built as
+// struct literals in tests, where serveCtx is nil.
+func (proxy *Proxy) serveContext() context.Context {
+	if proxy.serveCtx != nil {
+		return proxy.serveCtx
+	}
+	if proxy.ctx != nil {
+		return proxy.ctx
+	}
+	return context.Background()
 }
 
 // cancelCtx cancels the proxy's context without closing listeners.
@@ -423,12 +467,21 @@ func (proxy *Proxy) closePortsKeepMap() error {
 	return closePortHandlers(handlers)
 }
 
+// closePortHandlers closes handlers concurrently. Each port's close has its
+// own bounded drain budget; closing sequentially would multiply that budget
+// by the port count and blow the overall shutdown deadline.
 func closePortHandlers(handlers []portHandler) error {
-	var errs error
-	for _, p := range handlers {
-		errs = errors.Join(errs, p.close())
+	errs := make([]error, len(handlers))
+	var wg sync.WaitGroup
+	for i, p := range handlers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = p.close()
+		}()
 	}
-	return errs
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // closePorts closes all port handlers without closing the providerProxy.
@@ -605,6 +658,22 @@ func (proxy *Proxy) setStatus(status model.ProxyStatus) {
 	// When paused, block status updates from provider events.
 	// Only internal transitions (Pause → Paused, Resume → Running) are allowed.
 	if proxy.paused && status != model.ProxyStatusPaused {
+		proxy.mtx.Unlock()
+		return
+	}
+
+	// Teardown monotonicity: once the proxy enters Stopping, late provider
+	// events must not regress the externally visible status to an earlier
+	// phase (e.g. a queued "Running" event arriving mid-drain). Stopped is
+	// terminal — a replacement proxy is a new Proxy instance, so no
+	// legitimate transition out of Stopped exists.
+	switch proxy.status {
+	case model.ProxyStatusStopping:
+		if status != model.ProxyStatusStopped && status != model.ProxyStatusError {
+			proxy.mtx.Unlock()
+			return
+		}
+	case model.ProxyStatusStopped:
 		proxy.mtx.Unlock()
 		return
 	}

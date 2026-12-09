@@ -55,6 +55,12 @@ type (
 	// lock are needed: keyed lock FIRST, then proxyMu/providerMu/subMu.
 	// This ordering is consistent across all call sites — never reversed —
 	// so no deadlock is possible between keyed and struct locks.
+	//   - teardownWg / teardownGate: teardownWg tracks asynchronous
+	//     teardowns spawned by the replacement path (closeAndRemoveProxy)
+	//     so StopAllProxies can wait for them. teardownGate (RLock during
+	//     Add, Lock during StopAllProxies' Wait) makes the Add/Wait pairing
+	//     race-free: once StopAllProxies holds the write lock, no new async
+	//     teardown can be registered.
 	ProxyManager struct {
 		log               zerolog.Logger
 		ctx               context.Context
@@ -79,10 +85,12 @@ type (
 		proxyAuthToken    string
 		eventsWg          sync.WaitGroup
 		eventHandlerWg    sync.WaitGroup
+		teardownWg        sync.WaitGroup
 		certExpiryRefresh time.Duration
 		proxyMu           sync.RWMutex
 		providerMu        sync.RWMutex
 		subMu             sync.RWMutex
+		teardownGate      sync.RWMutex
 		stopping          atomic.Bool
 	}
 )
@@ -160,6 +168,13 @@ func (pm *ProxyManager) Start() error {
 	return nil
 }
 
+// stopAllTimeout bounds the total time StopAllProxies waits for every proxy
+// to finish teardown. Listeners are closed at the very start of each proxy's
+// teardown, so ports are rebindable well before this deadline; the bound
+// exists so a stuck drain or provider Close cannot block process exit
+// indefinitely.
+const stopAllTimeout = 10 * time.Second
+
 // StopAllProxies method shuts down all proxies.
 func (pm *ProxyManager) StopAllProxies() {
 	pm.log.Info().Msg("Shutdown all proxies")
@@ -168,6 +183,13 @@ func (pm *ProxyManager) StopAllProxies() {
 	pm.cancel()
 	pm.eventsWg.Wait()
 	pm.eventHandlerWg.Wait()
+
+	// Block new async teardown registrations for the rest of the shutdown.
+	// Any registration already in flight completed its teardownWg.Add
+	// before this Lock returns, so the Wait below observes every async
+	// teardown that will ever exist.
+	pm.teardownGate.Lock()
+	defer pm.teardownGate.Unlock()
 
 	pm.proxyMu.RLock()
 	ids := make([]string, 0, len(pm.Proxies))
@@ -184,7 +206,20 @@ func (pm *ProxyManager) StopAllProxies() {
 			pm.removeProxy(id)
 		}(id)
 	}
-	wg.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		// Also wait for async teardowns of already-replaced proxies.
+		pm.teardownWg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(stopAllTimeout):
+		pm.log.Error().Msg("proxy teardown exceeded shutdown budget; proceeding with exit")
+	}
 
 	if pm.webhookSender != nil {
 		pm.webhookSender.Close()
@@ -262,18 +297,49 @@ func (pm *ProxyManager) MetricsHandler() http.Handler {
 	return pm.metrics.Handler()
 }
 
-// teardownProxy performs the full teardown sequence for a proxy:
-// cancel context → wait for setup goroutines → stop cert tracker →
-// cleanup DNS/TLS domains → close the proxy → close TLS provider resources →
-// cleanup metrics.
+// teardownProxy performs the full teardown sequence for a proxy, in an
+// order that keeps externally visible behavior consistent with actual
+// serving capability:
+//
+//  1. cancel context + wait for setup goroutines (unblocks domain setup
+//     without touching serving connections — those live on serveCtx).
+//  2. Close the proxy: stop accepting new connections, drain established
+//     ones within the per-port budget, then release the listeners.
+//  3. Stop the cert expiry tracker (it calls tlsProvider.GetCertificate
+//     and must not race TLS cleanup).
+//  4. Release domain resources (TLS cert, DNS record) — LAST, so an
+//     in-flight TLS handshake never loses its certificate mid-handshake.
+//  5. Close TLS provider background resources and clean up metrics.
 func (pm *ProxyManager) teardownProxy(p *Proxy) {
 	p.cancelCtx()
 	p.setupWg.Wait()
+	p.Close()
 	pm.stopCertTracker(p)
 	pm.cleanupDomainForProxy(p)
-	p.Close()
 	pm.closeTLSProvider(p)
 	pm.cleanupProxyMetrics(p.Config.Hostname)
+}
+
+// removeFromMap atomically removes the proxy at hostname from the internal
+// maps if the identity predicate matches, and returns it. Returns nil when
+// no proxy matches. The caller owns teardown of the returned proxy.
+//
+// identity: if non-nil, removal proceeds only when identity(current) is
+// true. nil means "remove whatever is at hostname".
+func (pm *ProxyManager) removeFromMap(hostname string, identity func(*Proxy) bool) *Proxy {
+	pm.proxyMu.Lock()
+	defer pm.proxyMu.Unlock()
+
+	proxy, exists := pm.Proxies[hostname]
+	if !exists || (identity != nil && !identity(proxy)) {
+		return nil
+	}
+
+	delete(pm.Proxies, hostname)
+	if pm.targetIndex[proxy.Config.TargetID] == hostname {
+		delete(pm.targetIndex, proxy.Config.TargetID)
+	}
+	return proxy
 }
 
 // removeAndTeardown is the shared primitive for all proxy removal paths.
@@ -290,18 +356,10 @@ func (pm *ProxyManager) teardownProxy(p *Proxy) {
 //
 // Returns the removed proxy, or nil if no match was found.
 func (pm *ProxyManager) removeAndTeardown(hostname string, identity func(*Proxy) bool) *Proxy {
-	pm.proxyMu.Lock()
-	proxy, exists := pm.Proxies[hostname]
-	if !exists || (identity != nil && !identity(proxy)) {
-		pm.proxyMu.Unlock()
+	proxy := pm.removeFromMap(hostname, identity)
+	if proxy == nil {
 		return nil
 	}
-
-	delete(pm.Proxies, hostname)
-	if pm.targetIndex[proxy.Config.TargetID] == hostname {
-		delete(pm.targetIndex, proxy.Config.TargetID)
-	}
-	pm.proxyMu.Unlock()
 
 	pm.teardownProxy(proxy)
 	return proxy
@@ -310,18 +368,50 @@ func (pm *ProxyManager) removeAndTeardown(hostname string, identity func(*Proxy)
 // closeAndRemoveProxy closes and removes any proxy with the given hostname.
 // If newProxyProvider is provided and differs from the old proxy's provider,
 // a warning is logged since the old Tailscale machine may remain in the tailnet.
+//
+// This is the replacement path: a new proxy for the same hostname is about
+// to be created. Two properties keep the replacement safe and fast:
+//
+//   - Teardown runs ASYNCHRONOUSLY (tracked by teardownWg so StopAllProxies
+//     still waits for it). The old instance may need its full drain budget;
+//     the new instance must not wait for that before it can accept
+//     connections.
+//   - The old instance skips DNS/TLS cleanup (skipDomainCleanup): the
+//     hostname's domain resources now belong to the replacement, and
+//     deleting them out from under the new instance would break its
+//     handshakes and certificate provisioning.
 func (pm *ProxyManager) closeAndRemoveProxy(hostname string, newProxyProvider ...string) {
-	removed := pm.removeAndTeardown(hostname, nil)
-	if removed != nil {
-		if len(newProxyProvider) > 0 && removed.Config.ProxyProvider != newProxyProvider[0] {
-			pm.log.Warn().
-				Str("proxy", hostname).
-				Str("old_provider", removed.Config.ProxyProvider).
-				Str("new_provider", newProxyProvider[0]).
-				Msg("Proxy provider changed — the old Tailscale machine may need manual cleanup in the admin console")
-		}
-		pm.log.Debug().Str("proxy", hostname).Msg("Closed existing proxy for replacement")
+	removed := pm.removeFromMap(hostname, nil)
+	if removed == nil {
+		return
 	}
+
+	if len(newProxyProvider) > 0 && removed.Config.ProxyProvider != newProxyProvider[0] {
+		pm.log.Warn().
+			Str("proxy", hostname).
+			Str("old_provider", removed.Config.ProxyProvider).
+			Str("new_provider", newProxyProvider[0]).
+			Msg("Proxy provider changed — the old Tailscale machine may need manual cleanup in the admin console")
+	}
+	pm.log.Debug().Str("proxy", hostname).Msg("Closed existing proxy for replacement")
+
+	removed.skipDomainCleanup.Store(true)
+
+	pm.teardownGate.RLock()
+	if pm.stopping.Load() {
+		// Shutdown in progress: teardown synchronously — StopAllProxies is
+		// already past the point where it can observe new async teardowns.
+		pm.teardownGate.RUnlock()
+		pm.teardownProxy(removed)
+		return
+	}
+	pm.teardownWg.Add(1)
+	pm.teardownGate.RUnlock()
+
+	go func() {
+		defer pm.teardownWg.Done()
+		pm.teardownProxy(removed)
+	}()
 }
 
 // closeProxyIfStillCurrent tears down target only if it is still the proxy

@@ -29,6 +29,11 @@ const (
 	// resource exhaustion where a client opens many connections and sends
 	// minimal data to hold semaphore slots indefinitely.
 	tcpIdleTimeout = 5 * time.Minute
+	// tcpDrainTimeout bounds how long close() waits for established TCP
+	// connections to finish naturally after the listener stops accepting.
+	// After this window the port context is canceled, force-closing any
+	// remaining connections so teardown always completes in bounded time.
+	tcpDrainTimeout = 2 * time.Second
 )
 
 // tcpPort forwards raw TCP connections from the Tailscale listener to the target backend.
@@ -240,6 +245,21 @@ func (p *tcpPort) close() error {
 		errs = errors.Join(errs, p.listener.Close())
 	}
 	p.mtx.Unlock()
+
+	// The listener is closed (no new connections); give established
+	// connections a bounded window to finish naturally before canceling
+	// the port context, which force-closes whatever remains.
+	if p.started.Load() {
+		drained := make(chan struct{})
+		go func() {
+			p.wg.Wait()
+			close(drained)
+		}()
+		select {
+		case <-drained:
+		case <-time.After(tcpDrainTimeout):
+		}
+	}
 
 	p.cancel()
 

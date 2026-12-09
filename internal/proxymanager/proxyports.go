@@ -13,15 +13,19 @@ import (
 )
 
 func (proxy *Proxy) initPorts() {
+	// Port handlers are scoped to serveContext() (not ctx) so that
+	// cancelCtx — used to unblock setup goroutines at teardown start —
+	// does not abort in-flight connections before they have drained.
+	serveCtx := proxy.serveContext()
 	for k, v := range proxy.Config.Ports {
 		log := proxy.log.With().Str("port", k).Logger()
 
 		var ph portHandler
 		if v.IsRedirect {
-			ph = newPortRedirect(proxy.ctx, v, log)
+			ph = newPortRedirect(serveCtx, v, log)
 		} else if v.ProxyProtocol == model.ProtoHTTP || v.ProxyProtocol == model.ProtoHTTPS {
 			ph = newPortProxy(portProxyParams{
-				Ctx:              proxy.ctx,
+				Ctx:              serveCtx,
 				PortConfig:       v,
 				Log:              log,
 				WhoisMiddleware:  proxy.ProviderUserMiddleware,
@@ -40,9 +44,9 @@ func (proxy *Proxy) initPorts() {
 				RateLimitBurst:   proxy.Config.RateLimitBurst,
 			})
 		} else if v.ProxyProtocol == model.ProtoUDP {
-			ph = newPortUDP(proxy.ctx, v, log, proxy.metrics, proxy.Config.Hostname, k)
+			ph = newPortUDP(serveCtx, v, log, proxy.metrics, proxy.Config.Hostname, k)
 		} else {
-			ph = newPortTCP(proxy.ctx, v, log, proxy.metrics, proxy.Config.Hostname, k)
+			ph = newPortTCP(serveCtx, v, log, proxy.metrics, proxy.Config.Hostname, k)
 		}
 
 		proxy.log.Debug().Any("port", ph).Msg("newport")
@@ -111,6 +115,14 @@ func (proxy *Proxy) startListeners() error {
 }
 
 func (proxy *Proxy) startPort(name string, l net.Listener) {
+	// A concurrent Close may have already torn down the serving context
+	// while startListeners was acquiring listeners. Refuse late starts so
+	// a deleted/replaced proxy never holds a port open.
+	if proxy.serveContext().Err() != nil {
+		_ = l.Close()
+		return
+	}
+
 	proxy.mtx.RLock()
 	defer proxy.mtx.RUnlock()
 
@@ -144,6 +156,12 @@ func (proxy *Proxy) getListenerForPort(portName string, pc model.PortConfig) (ne
 }
 
 func (proxy *Proxy) startPacketPort(name string, pc net.PacketConn) {
+	// See startPort: refuse late starts after the serving context ended.
+	if proxy.serveContext().Err() != nil {
+		_ = pc.Close()
+		return
+	}
+
 	proxy.mtx.RLock()
 	defer proxy.mtx.RUnlock()
 

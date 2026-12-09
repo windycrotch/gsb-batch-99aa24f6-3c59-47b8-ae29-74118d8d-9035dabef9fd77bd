@@ -201,13 +201,28 @@ func (pm *ProxyManager) waitForProxyURL(p *Proxy) (string, error) {
 	}
 }
 
+// domainCleanupTimeout bounds the external DNS/TLS cleanup calls during
+// teardown so a slow provider API cannot stall shutdown indefinitely.
+const domainCleanupTimeout = 30 * time.Second
+
 func (pm *ProxyManager) cleanupDomainForProxy(p *Proxy) {
 	if p.Config.Domain == "" {
 		return
 	}
 
-	const cleanupTimeout = 30 * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	// Replacement path: a new instance already owns this hostname's domain
+	// resources. Deleting the DNS record or TLS cert now would break the
+	// replacement's handshakes — leave cleanup to the replacement's own
+	// lifecycle.
+	if p.skipDomainCleanup.Load() {
+		pm.log.Debug().
+			Str("proxy", p.Config.Hostname).
+			Str("domain", p.Config.Domain).
+			Msg("skipping domain cleanup: hostname was replaced")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), domainCleanupTimeout)
 	defer cancel()
 
 	p.mtx.RLock()
