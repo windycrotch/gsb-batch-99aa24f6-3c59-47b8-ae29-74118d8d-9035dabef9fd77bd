@@ -1,0 +1,29 @@
+services:
+  dev:
+    build:
+      context: ..
+      dockerfile: dev/Dockerfile.dev
+    ports:
+      - "8080:8080"
+      - "7331:7331"
+    volumes:
+      - ..:/app
+      - .:/config
+      - /var/run/docker.sock:/var/run/docker.sock
+      - data:/data
+    labels:
+      - tsdproxy.enable=true
+      - tsdproxy.name=dash-dev
+      - tsdproxy.dash.visible=false
+    secrets:
+      - authkey
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+secrets:
+  authkey:
+    file: ./KEY_FILE
+
+volumes:
+  tmp:
+  data:

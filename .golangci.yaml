@@ -1,0 +1,104 @@
+version: "2"
+run:
+  modules-download-mode: readonly
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - copyloopvar
+    - cyclop
+    - dogsled
+    - dupl
+    - durationcheck
+    - errcheck
+    - errname
+    - errorlint
+    - goconst
+    - gocyclo
+    - goheader
+    - gosec
+    - govet
+    - grouper
+    - ineffassign
+    - lll
+    - makezero
+    - misspell
+    - mnd
+    - nestif
+    - nilnil
+    - perfsprint
+    - prealloc
+    - predeclared
+    - promlinter
+    - revive
+    - spancheck
+    - staticcheck
+    - tagliatelle
+    - unconvert
+    - unused
+    - wastedassign
+    - whitespace
+    - zerologlint
+  settings:
+    cyclop:
+      max-complexity: 15
+    gocyclo:
+      min-complexity: 50
+    goheader:
+      values:
+        const:
+          AUTHOR: Paulo Almeida <almeidapaulopt@gmail.com>
+      template: |-
+        SPDX-FileCopyrightText: {{ YEAR }} {{ AUTHOR }}
+        SPDX-License-Identifier: MIT
+    govet:
+      enable-all: true
+    lll:
+      line-length: 160
+    misspell:
+      locale: US
+    whitespace:
+      multi-func: true
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - linters:
+          - whitespace
+        text: "multi-line statement"
+      - linters:
+          - goconst
+        path: (.+)_test\.go
+      - linters:
+          - revive
+        path: (.+)_test\.go
+      # yaml keys in the main config struct are user-facing API: tags like
+      # defaultTLSProvider predate the linter and renaming them would break
+      # existing tsdproxy.yaml files.
+      - linters:
+          - tagliatelle
+        path: internal/config/config\.go
+        text: "^yaml\\("
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+formatters:
+  enable:
+    - gofmt
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/almeidapaulopt/tsdproxy
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$

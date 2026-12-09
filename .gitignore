@@ -1,0 +1,60 @@
+# If you prefer the allow list template instead of the deny list, see community template:
+# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
+#
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool, specifically when used with LiteIDE
+*.out
+
+
+# Go workspace file
+go.work
+go.work.sum
+
+# env file
+.env
+
+dist/
+dev/data/
+dev/KEY_FILE
+dev/tsauthkey.env
+dev/notes
+
+# Hugo output
+docs/public/
+docs/resources/
+docs/.hugo_build.lock
+
+# templ generated files
+*_templ.go
+*_templ.txt
+
+# static files
+internal/ui/static/*
+
+# Node files
+# Dependency directories
+node_modules/
+web/dist
+web/public/icons/sh
+web/public/icons/si
+web/public/icons/mdi
+
+# macOS
+.DS_Store
+
+# other
+tmp
+.plans/
+web/main.zip
+web/.tmp-icons
+web/scripts/.download-cache.json
+/dev/incus-test

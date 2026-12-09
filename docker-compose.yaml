@@ -1,0 +1,11 @@
+services:
+  tsdproxy:
+    image: almeidapaulopt/tsdproxy:latest
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - datadir:/data
+      - <PATH_TO_YOUR_CONFIG_DIR>:/config
+    restart: unless-stopped
+
+volumes:
+  datadir:
