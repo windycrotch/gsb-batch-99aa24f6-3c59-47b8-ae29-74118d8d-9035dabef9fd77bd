@@ -31,14 +31,18 @@ type PartitionedRunner struct {
 	errorHandler errorhandler.Handler
 	config       PartitionedConfig
 
+	// workers holds the current worker per assigned partition. A worker is
+	// immutable for one assignment generation and is removed on revocation.
 	workers map[kafka.TopicPartition]*partitionWorker
 	mu      sync.RWMutex
 
-	// pendingRecords holds records that couldn't be dispatched because the worker channel was full
-	// processed FIFO before new records from Poll
-	pendingRecords map[kafka.TopicPartition][]kafka.ConsumerRecord
-	pausedTPs      map[kafka.TopicPartition]struct{}
-	pendingMu      sync.Mutex
+	// bpMu guards the backpressure lifecycle state. Each assigned partition has
+	// exactly one *backpressureState for its current assignment generation.
+	// Pointer identity fences a poll iteration that raced a rebalance: an old
+	// generation's dispatch can no longer re-create pause state or call Pause
+	// after the partition was revoked/reassigned.
+	bpMu         sync.Mutex
+	backpressure map[kafka.TopicPartition]*backpressureState
 
 	// capacityCh is signaled by backpressured workers when their queue drains
 	// to resumeDepth, waking drainLoop without waiting for the next poll
@@ -46,12 +50,30 @@ type PartitionedRunner struct {
 
 	errCh chan error
 
-	runCtx context.Context
+	runCtx    context.Context
+	runCancel context.CancelFunc
 
 	logger    logger.Logger
 	telemetry *streamsotel.Telemetry
 
 	observableRegs []metric.Registration
+}
+
+// backpressureState is the pause -> stage -> drain -> resume state machine for
+// one partition assignment. A fresh instance is created on every assignment
+// and deleted on revocation, so state never leaks across rebalance generations.
+type backpressureState struct {
+	tp     kafka.TopicPartition
+	worker *partitionWorker
+
+	// pending is the FIFO staging buffer of records that were pulled from the
+	// consumer but could not be accepted into the worker channel yet.
+	pending []kafka.ConsumerRecord
+
+	// paused is true while partition fetching is paused and the state is
+	// draining. Each false->true transition issues exactly one consumer Pause
+	// and each true->false transition exactly one Resume.
+	paused bool
 }
 
 // NewPartitionedRunner creates a factory function for PartitionedRunner
@@ -79,14 +101,13 @@ func NewPartitionedRunner(opts ...PartitionedOption) Factory {
 				config.ErrorHandler, config.SerdeErrorHandler,
 				config.ProcessingErrorHandler, config.ProductionErrorHandler,
 			),
-			config:         config,
-			workers:        make(map[kafka.TopicPartition]*partitionWorker),
-			pendingRecords: make(map[kafka.TopicPartition][]kafka.ConsumerRecord),
-			pausedTPs:      make(map[kafka.TopicPartition]struct{}),
-			capacityCh:     make(chan struct{}, 1),
-			errCh:          make(chan error, 1),
-			logger:         l,
-			telemetry:      telemetry,
+			config:       config,
+			workers:      make(map[kafka.TopicPartition]*partitionWorker),
+			backpressure: make(map[kafka.TopicPartition]*backpressureState),
+			capacityCh:   make(chan struct{}, 1),
+			errCh:        make(chan error, 1),
+			logger:       l,
+			telemetry:    telemetry,
 		}, nil
 	}
 }
@@ -132,6 +153,7 @@ func (r *PartitionedRunner) Run(ctx context.Context) error {
 
 	var cancel context.CancelFunc
 	r.runCtx, cancel = context.WithCancel(ctx)
+	r.runCancel = cancel
 	defer cancel()
 
 	if err := r.registerObservables(); err != nil {
@@ -204,57 +226,73 @@ func (r *PartitionedRunner) doPoll(ctx context.Context) error {
 				semconv.MessagingDestinationPartitionID(strconv.FormatInt(int64(record.Partition), 10)),
 			),
 		)
-		tp := record.TopicPartition()
-
-		worker, ok := r.getWorker(tp)
-		if !ok {
-			r.logger.Warn(
-				"No worker for partition, may have been rebalanced",
-				"topic", tp.Topic,
-				"partition", tp.Partition,
-			)
-			continue
-		}
-
-		// add to pending before dispatching to make sure ordering stays guaranteed
-		r.pendingMu.Lock()
-		if _, hasPending := r.pausedTPs[tp]; hasPending {
-			r.pendingRecords[tp] = append(r.pendingRecords[tp], record)
-			r.pendingMu.Unlock()
-			continue
-		}
-		r.pendingMu.Unlock()
-
-		if worker.TrySubmit(ctx, record) {
-			continue
-		}
-
-		r.pendingMu.Lock()
-		r.pendingRecords[tp] = append(r.pendingRecords[tp], record)
-		r.pausedTPs[tp] = struct{}{}
-		worker.setBackpressured(true)
-		r.consumer.PausePartitions(tp)
-		r.pendingMu.Unlock()
-
-		// re-check capacity in case the worker drained to the watermark before
-		// the backpressured flag was set (it won't signal again until its next
-		// dequeue)
-		worker.notifyCapacity()
-
-		r.recordBackpressureEvent(ctx, tp, streamsotel.BackpressureEventPaused)
-		r.logger.Warn(
-			"Paused partition due to backpressure",
-			"topic", tp.Topic,
-			"partition", tp.Partition,
-		)
+		r.dispatchRecord(ctx, record)
 	}
 
 	return nil
 }
 
-// dispatchPending flushes buffered records for pausedTPs partitions via TrySubmit.
-// A partition is resumed once its pendingRecords records are fully flushed AND its
-// worker queue has drained to the resume watermark
+// dispatchRecord routes one polled record through its partition's backpressure
+// state machine. Holding bpMu across the submit-and-transition decision makes
+// the pause decision atomic with revocation's state deletion: a poll
+// iteration that loses the race with a rebalance either sees the current
+// generation or no state at all, and can never re-create pause state for a
+// revoked generation.
+func (r *PartitionedRunner) dispatchRecord(ctx context.Context, record kafka.ConsumerRecord) {
+	tp := record.TopicPartition()
+
+	r.bpMu.Lock()
+	state := r.backpressure[tp]
+	if state == nil {
+		r.bpMu.Unlock()
+		r.logger.Warn(
+			"No backpressure state for partition, may have been rebalanced",
+			"topic", tp.Topic,
+			"partition", tp.Partition,
+		)
+		return
+	}
+	worker := state.worker
+
+	// While paused, every record of this generation is staged FIFO; the
+	// consumer fetch is already paused so this buffer only receives the
+	// remainder of the in-flight poll batch.
+	if state.paused {
+		state.pending = append(state.pending, record)
+		r.bpMu.Unlock()
+		return
+	}
+
+	// TrySubmit is non-blocking; calling it under bpMu keeps the
+	// "queue full -> enter paused" transition serialized against revoke.
+	if worker.TrySubmit(ctx, record) {
+		r.bpMu.Unlock()
+		return
+	}
+
+	// Queue is full: enter the paused phase for this generation exactly once
+	// per episode and stage the triggering record.
+	state.paused = true
+	state.pending = append(state.pending, record)
+	worker.setBackpressured(true)
+	r.consumer.PausePartitions(tp)
+	r.bpMu.Unlock()
+
+	// Re-check capacity in case the worker drained to the watermark before the
+	// backpressured flag was set (it won't signal again until its next dequeue).
+	worker.notifyCapacity()
+
+	r.recordBackpressureEvent(ctx, tp, streamsotel.BackpressureEventPaused)
+	r.logger.Warn(
+		"Paused partition due to backpressure",
+		"topic", tp.Topic,
+		"partition", tp.Partition,
+	)
+}
+
+// dispatchPending flushes staged records for paused partitions and resumes
+// those whose staging buffer is fully drained and whose worker queue is at or
+// below the resume watermark.
 func (r *PartitionedRunner) dispatchPending(ctx context.Context) {
 	for _, tp := range r.flushPending(ctx) {
 		r.recordBackpressureEvent(ctx, tp, streamsotel.BackpressureEventResumed)
@@ -266,46 +304,37 @@ func (r *PartitionedRunner) dispatchPending(ctx context.Context) {
 	}
 }
 
-// flushPending dispatches buffered records and resumes drained partitions,
-// returning the partitions it resumed
+// flushPending advances every paused generation: staged records are moved
+// FIFO into the worker queue as slots allow; a partition resumes only once
+// all staged records are accepted AND the worker queue depth is at or below
+// the resume watermark (hysteresis). It returns the partitions resumed.
 func (r *PartitionedRunner) flushPending(ctx context.Context) []kafka.TopicPartition {
-	r.pendingMu.Lock()
-	defer r.pendingMu.Unlock()
+	r.bpMu.Lock()
+	defer r.bpMu.Unlock()
 
 	var resumed []kafka.TopicPartition
 
-	for tp := range r.pausedTPs {
-		worker, ok := r.getWorker(tp)
-		if !ok {
-			// partition removed, drop pending records
-			delete(r.pendingRecords, tp)
-			delete(r.pausedTPs, tp)
+	for tp, state := range r.backpressure {
+		if !state.paused {
 			continue
 		}
 
-		records := r.pendingRecords[tp]
-		dispatched := 0
-		for _, rec := range records {
-			if !worker.TrySubmit(ctx, rec) {
+		for len(state.pending) > 0 {
+			if !state.worker.TrySubmit(ctx, state.pending[0]) {
 				break
 			}
-			dispatched++
+			state.pending = state.pending[1:]
 		}
 
-		if dispatched < len(records) {
-			r.pendingRecords[tp] = records[dispatched:]
-			continue
-		}
-		delete(r.pendingRecords, tp)
-
-		// while paused the worker only consumes from its queue, so a depth at
-		// or below the watermark here cannot grow before the resume applies
-		if !worker.atResumeWatermark() {
+		// Staging not fully flushed yet, or the worker queue is still above the
+		// watermark: stay paused so no new records are fetched.
+		if len(state.pending) > 0 || !state.worker.atResumeWatermark() {
 			continue
 		}
 
-		delete(r.pausedTPs, tp)
-		worker.setBackpressured(false)
+		// Single authoritative resume transition for this episode.
+		state.paused = false
+		state.worker.setBackpressured(false)
 		r.consumer.ResumePartitions(tp)
 		resumed = append(resumed, tp)
 	}
@@ -397,8 +426,16 @@ func (r *PartitionedRunner) OnAssigned(ctx context.Context, partitions []kafka.T
 
 		r.workers[tp] = worker
 
-		// make sure partition is resumed in case it was paused when revoked but then reassigned to this runner
-		// should be a no-op if the partition wasn't paused
+		// Fresh backpressure generation: empty staging buffer and not paused.
+		// Any state left by a previous assignment is replaced here, so a
+		// re-assigned partition starts with a clean pause/drain lifecycle.
+		r.bpMu.Lock()
+		r.backpressure[tp] = &backpressureState{tp: tp, worker: worker}
+		r.bpMu.Unlock()
+
+		// Make sure partition fetching is resumed in case a previous generation
+		// left the consumer paused (or the pause raced the revocation). This is
+		// a no-op when the partition was not paused.
 		r.consumer.ResumePartitions(tp)
 
 		worker.Start(r.runCtx)
@@ -410,12 +447,20 @@ func (r *PartitionedRunner) OnAssigned(ctx context.Context, partitions []kafka.T
 func (r *PartitionedRunner) OnRevoked(ctx context.Context, partitions []kafka.TopicPartition) {
 	r.logger.Info("Partitions revoked", "partitions", partitions)
 
-	r.pendingMu.Lock()
+	// Fence this ownership generation FIRST: delete the backpressure state
+	// (staged records + paused marker). Any poll iteration still dispatching
+	// for the old generation then finds no state and cannot re-create paused
+	// state or issue a stale Pause after revocation.
+	r.bpMu.Lock()
 	for _, tp := range partitions {
-		delete(r.pendingRecords, tp)
-		delete(r.pausedTPs, tp)
+		delete(r.backpressure, tp)
 	}
-	r.pendingMu.Unlock()
+	r.bpMu.Unlock()
+
+	// Clear the consumer-side pause marker too, so that if the partition is
+	// re-assigned to this runner (or the client reuses its pause set) fetching
+	// starts immediately instead of waiting for a resume that never comes.
+	r.consumer.ResumePartitions(partitions...)
 
 	r.mu.Lock()
 	workersToStop := make([]*partitionWorker, 0, len(partitions))
@@ -482,10 +527,19 @@ func (r *PartitionedRunner) OnRevoked(ctx context.Context, partitions []kafka.To
 func (r *PartitionedRunner) shutdown() {
 	r.logger.Info("Shutting down partitioned runner")
 
-	r.pendingMu.Lock()
-	r.pendingRecords = make(map[kafka.TopicPartition][]kafka.ConsumerRecord)
-	r.pausedTPs = make(map[kafka.TopicPartition]struct{})
-	r.pendingMu.Unlock()
+	// Ensure the worker context is cancelled so every worker enters its bounded
+	// drain path. The Run context cancel is normally already invoked by its
+	// deferred cancel; this is idempotent and makes shutdown self-contained.
+	if r.runCancel != nil {
+		r.runCancel()
+	}
+
+	// Drop staged (never submitted/processed) records. Their offsets were never
+	// marked, so the final commit only covers records the workers actually
+	// processed and marked while draining their channels.
+	r.bpMu.Lock()
+	r.backpressure = make(map[kafka.TopicPartition]*backpressureState)
+	r.bpMu.Unlock()
 
 	r.mu.RLock()
 	allWorkers := make([]*partitionWorker, 0, len(r.workers))
@@ -562,26 +616,31 @@ func (r *PartitionedRunner) WorkerQueueDepths() map[kafka.TopicPartition]int {
 	return depths
 }
 
-// PendingDepths returns the number of pending records per partition
+// PendingDepths returns the number of staged (not yet queued) records per
+// partition. Partitions with an empty staging buffer are omitted.
 func (r *PartitionedRunner) PendingDepths() map[kafka.TopicPartition]int {
-	r.pendingMu.Lock()
-	defer r.pendingMu.Unlock()
+	r.bpMu.Lock()
+	defer r.bpMu.Unlock()
 
-	depths := make(map[kafka.TopicPartition]int, len(r.pendingRecords))
-	for tp, records := range r.pendingRecords {
-		depths[tp] = len(records)
+	depths := make(map[kafka.TopicPartition]int)
+	for tp, state := range r.backpressure {
+		if n := len(state.pending); n > 0 {
+			depths[tp] = n
+		}
 	}
 	return depths
 }
 
 // PausedPartitions returns the set of partitions currently paused due to backpressure
 func (r *PartitionedRunner) PausedPartitions() []kafka.TopicPartition {
-	r.pendingMu.Lock()
-	defer r.pendingMu.Unlock()
+	r.bpMu.Lock()
+	defer r.bpMu.Unlock()
 
-	result := make([]kafka.TopicPartition, 0, len(r.pausedTPs))
-	for tp := range r.pausedTPs {
-		result = append(result, tp)
+	result := make([]kafka.TopicPartition, 0)
+	for tp, state := range r.backpressure {
+		if state.paused {
+			result = append(result, tp)
+		}
 	}
 	return result
 }

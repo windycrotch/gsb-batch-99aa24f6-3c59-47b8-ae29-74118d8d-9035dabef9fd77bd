@@ -14,6 +14,10 @@ run = "go test -race -v -tags=unit ./..."
 [tasks.test-chaos]
 run = "go test -v -race -tags=unit -run='TestChaos_' ./runner/..."
 
+[tasks.test-lifecycle]
+run = "go test -v -race -tags=unit -count=1 -timeout=300s -run='TestLifecycle_|TestPartitionedRunner_NoThrashUnderSustainedLoad|TestPartitionedRunner_DrainWhilePollBlocked|TestPartitionedRunner_PendingClearedOnRevoke|TestPartitionedRunner_ResumeOnlyBelowWatermark' ./runner/"
+description = "Backpressure pause/stage/drain/resume, rebalance revoke/reassign and shutdown commit acceptance paths"
+
 [tasks.test-integration]
 run = "go test -v -tags=integration ./..."
 

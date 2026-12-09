@@ -31,6 +31,9 @@ type Client struct {
 	markedRecords []kafka.ConsumerRecord
 	markedOffsets map[kafka.TopicPartition]kafka.Offset
 
+	// commitCount counts successful Commit calls (state was applied).
+	commitCount int
+
 	subscriptions      []string
 	rebalanceCb        kafka.RebalanceCallback
 	assignedPartitions []kafka.TopicPartition
@@ -223,12 +226,21 @@ func (c *Client) Commit(ctx context.Context) error {
 	for tp, offset := range c.markedOffsets {
 		c.committedOffsets[tp] = offset
 	}
+	c.commitCount++
 
 	// Clear marked state after successful commit
 	c.markedRecords = make([]kafka.ConsumerRecord, 0)
 	c.markedOffsets = make(map[kafka.TopicPartition]kafka.Offset)
 
 	return nil
+}
+
+// CommitCount returns how many times Commit successfully applied marked offsets.
+func (c *Client) CommitCount() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.commitCount
 }
 
 // Send produces a record to the specified topic.
@@ -598,6 +610,7 @@ func (c *Client) Reset() {
 	c.committedOffsets = make(map[kafka.TopicPartition]kafka.Offset)
 	c.markedRecords = make([]kafka.ConsumerRecord, 0)
 	c.markedOffsets = make(map[kafka.TopicPartition]kafka.Offset)
+	c.commitCount = 0
 	c.queuePositions = make(map[kafka.TopicPartition]int)
 	c.pausedPartitions = make(map[kafka.TopicPartition]struct{})
 	c.pauseEvents = make(map[kafka.TopicPartition]int)
@@ -615,6 +628,7 @@ func (c *Client) Clear() {
 	c.committedOffsets = make(map[kafka.TopicPartition]kafka.Offset)
 	c.markedRecords = make([]kafka.ConsumerRecord, 0)
 	c.markedOffsets = make(map[kafka.TopicPartition]kafka.Offset)
+	c.commitCount = 0
 	c.pausedPartitions = make(map[kafka.TopicPartition]struct{})
 	c.pauseEvents = make(map[kafka.TopicPartition]int)
 	c.subscriptions = nil
