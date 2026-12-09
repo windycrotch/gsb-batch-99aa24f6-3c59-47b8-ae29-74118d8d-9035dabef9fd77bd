@@ -103,6 +103,8 @@ func (s *Server) changeSessionConversation(w http.ResponseWriter, r *http.Reques
 	status, message := http.StatusBadGateway, "1С не подтвердила операцию. Обновите карточку перед повтором."
 	var denied *gateway.Error
 	switch {
+	case errors.As(err, &denied) && denied.Code == "session_cleanup_failed":
+		status, message = denied.Status, denied.Message
 	case errors.As(err, &denied) && denied.Status == http.StatusConflict:
 		status, message = denied.Status, denied.Message
 	case errors.Is(err, store.ErrNotFound):
