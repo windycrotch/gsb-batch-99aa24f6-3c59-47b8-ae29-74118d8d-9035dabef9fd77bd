@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet
+        run: go vet ./...
+
+      # -p 1: тесты работают с временными SQLite и не должны конкурировать за CPU.
+      - name: go test
+        run: go test -p 1 -race -count=1 ./...
+
+      - name: build
+        run: go build -trimpath ./...
+
+  container:
+    runs-on: ubuntu-latest
+    env:
+      NAPARNIK_IMAGE: naparnik-admin
+      NAPARNIK_VERSION: ci
+      NAPARNIK_ADMIN_UPSTREAM: http://127.0.0.1:1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and check persistent data
+        run: |
+          set -euo pipefail
+          compose() { docker compose -f compose.example.yaml "$@"; }
+          gateway=http://127.0.0.1:47851
+          admin=http://127.0.0.1:47850
+          cookies="$RUNNER_TEMP/naparnik-cookies"
+          api() { curl -fsS -c "$cookies" -b "$cookies" -H 'X-Requested-With: compose-test' -H 'Content-Type: application/json' "$@"; }
+
+          docker build --build-arg "VERSION=$NAPARNIK_VERSION" -t "$NAPARNIK_IMAGE:$NAPARNIK_VERSION" .
+          compose up -d --pull never --wait --wait-timeout 60
+          test "$(compose exec -T naparnik-admin id -u)" = 10001
+          curl -fsS "$gateway/healthz" | jq -e '.status == "ok"'
+          compose exec -T naparnik-admin wget -qO- http://127.0.0.1:47835/metrics | awk '/^naparnik_admin_up 1$/{ok=1} END{exit !ok}'
+
+          api -d '{"password":"compose-smoke-fixture"}' "$admin/api/password" > /dev/null
+          key_id=$(api -d '{"name":"compose key","key":"fixture-only"}' "$admin/api/keys" | jq -er '.id')
+          gateway_token=$(api -d "{\"key_id\":$key_id,\"name\":\"compose token\"}" "$admin/api/tokens" | jq -er '.token')
+          api -X PUT -d '{"model_id":"compose-model"}' "$admin/api/settings" > /dev/null
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $gateway_token" \
+            -H 'Content-Type: application/json' -d '{"model":"compose-model","messages":[{"role":"user","content":"fixture"}]}' \
+            "$gateway/v1/chat/completions")
+          [[ "$status" == 5?? ]]
+          for attempt in {1..20}; do
+            if api "$admin/api/logs" | jq -e '.total == 1' > /dev/null; then break; fi
+            sleep 0.2
+          done
+          api "$admin/api/logs" | jq -e '.total == 1'
+
+          compose up -d --force-recreate --pull never --wait --wait-timeout 60
+          api "$admin/api/keys" | jq -e 'any(.[]; .name == "compose key")'
+          api "$admin/api/tokens" | jq -e 'any(.[]; .name == "compose token")'
+          api "$admin/api/logs" | jq -e '.total == 1'
+          curl -fsS -H "Authorization: Bearer $gateway_token" "$gateway/v1/models" |
+            jq -e 'any(.data[]; .id == "compose-model")'
+
+      - name: Container logs
+        if: failure()
+        run: docker compose -f compose.example.yaml logs --no-color
+
+      - name: Clean up
+        if: always()
+        run: docker compose -f compose.example.yaml down --volumes

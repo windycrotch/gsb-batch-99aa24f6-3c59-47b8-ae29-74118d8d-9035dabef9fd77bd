@@ -1,0 +1,16 @@
+**
+!Dockerfile
+!LICENSE
+!go.mod
+!go.sum
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!deploy/
+!deploy/config.docker.yaml
+**/*.syso
+**/*.exe
+**/*.db*
+**/.env*
+**/master.key

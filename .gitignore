@@ -1,0 +1,42 @@
+# Сборка
+bin/
+/dist/
+/cover.out
+/cover.func.txt
+*.exe
+*.exe~
+*.test
+# бинарники в корне репозитория (в том числе без расширения)
+/naparnik-admin
+/naparnik-admin.exe
+
+# Данные и секреты: база, мастер-ключ, демо-стенд
+data/
+data-*/
+master.key
+*.db
+*.db-shm
+*.db-wal
+
+# Локальные конфиги (в репозиторий идёт только config.example.yaml)
+config.yaml
+config.test.yaml
+config.ui.yaml
+
+# Логи и временные файлы
+*.log
+.tmp-*
+.tmp/
+screens/
+
+# Ресурсы, генерируемые make icon
+*.syso
+
+# Служебные файлы IDE и ОС
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Резервные копии при сбросе пароля
+.reset-backup/

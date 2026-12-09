@@ -1,0 +1,70 @@
+# Пример конфигурации naparnik-admin.
+data_dir: ./data
+upstream_base: https://code.1c.ai/public/v1
+
+# Публичный id модели: его видят IDE в сниппетах подключения и в GET /v1/models.
+# В API Напарника не уходит — можно задать любое удобное имя.
+model_id: naparnik
+
+# Языки отправляются в API Напарника при создании нового диалога.
+conversation_defaults:
+  ui_language: ru
+  programming_language: 1c
+  script_language: ru
+
+# Явные разрешения и запреты для серверных инструментов 1С.
+# Ключи могут переопределить их в админке. Остальные инструменты разрешены.
+# server_tool_rules:
+#   mcp__web__fetch: false
+# Счётчики вызовов по дням можно включить в разделе «Мониторинг → Инструменты».
+# collect_server_tool_stats: true
+
+listeners:
+  # Шлюз для IDE. Для доступа из локальной сети замените на 0.0.0.0:47831.
+  - addr: 127.0.0.1:47831
+    kind: gateway
+  # Админка. Держите на loopback, если не нужен удалённый доступ.
+  - addr: 127.0.0.1:47830
+    kind: admin
+  # Prometheus: включите отдельный слушатель, чтобы открыть GET /metrics.
+  # - addr: 127.0.0.1:47835
+  #   kind: metrics
+  # Слушатель можно выключить, не удаляя: порт не открывается, запись остаётся.
+  # - addr: 0.0.0.0:47832
+  #   kind: gateway
+  #   disabled: true
+  # HTTPS: нужны оба пути — сертификат и ключ в PEM (ключ без пароля).
+  # Пути можно задать и из админки: кнопка с замком в строке слушателя.
+  # - addr: 0.0.0.0:47834
+  #   kind: gateway
+  #   cert_file: C:\certs\server.crt
+  #   key_file: C:\certs\server.key
+
+# final — отдавать весь ответ одним куском в конце,
+# deltas — каждое подтверждённое сообщение сразу, по мере готовности.
+# Черновики Напарника (content_delta) клиенту не транслируются: сервер вправе
+# их отфильтровать или переписать, поэтому источник истины — финальный пакет.
+stream_mode: final
+
+# Порог авто-компактизации контекста (доля от max_context_length).
+auto_compact_at: 0.85
+
+# Период опроса бюджета ключей (бесплатные запросы, лимит не расходуют).
+budget_poll_interval: 5m
+
+# Время жизни привязки сессии к диалогу Напарника.
+session_ttl: 2h
+
+# Таймаут одного запроса к Напарнику.
+request_timeout: 10m
+
+# Пороги для бейджей и webhook-алертов.
+warn_percent: 80
+crit_percent: 95
+alert_webhook: ""
+# Каналы уведомлений можно настроить в админке или здесь.
+# alert_telegram_token: ""
+# alert_telegram_chat_id: "-1001234567890"
+# alert_mattermost_webhook: ""
+# alert_yandex_token: ""
+# alert_yandex_chat_id: "0/0/…"
