@@ -1,0 +1,33 @@
+name: Prune Packages
+
+on: workflow_dispatch
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  packages: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-26.04
+    steps:
+    - name: Prune gdev/svc1
+      uses: actions/delete-package-versions@v5
+      with:
+        package-name: "gdev/svc1"
+        package-type: "container"
+        min-versions-to-keep: 2
+    - name: Prune gdev/svc2
+      uses: actions/delete-package-versions@v5
+      with:
+        package-name: "gdev/svc2"
+        package-type: "container"
+        min-versions-to-keep: 2
+    - name: Prune gdev/ent-blog
+      uses: actions/delete-package-versions@v5
+      with:
+        package-name: "gdev/ent-blog"
+        package-type: "container"
+        min-versions-to-keep: 2

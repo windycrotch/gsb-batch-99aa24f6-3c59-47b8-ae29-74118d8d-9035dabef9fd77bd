@@ -1,0 +1,21 @@
+go 1.27.4
+
+use (
+	.
+	./addons/bootstrap/input
+	./addons/containerd
+	./addons/docker
+	./addons/gcs
+	./addons/gocache
+	./addons/gocache/gcs
+	./addons/gocache/s3
+	./addons/k3s
+	./addons/k8s
+	./addons/mariadb
+	./addons/postgres
+	./addons/valkey
+	./examples/full-stack
+	./examples/gdev
+	./examples/stack
+	./magefiles
+)
