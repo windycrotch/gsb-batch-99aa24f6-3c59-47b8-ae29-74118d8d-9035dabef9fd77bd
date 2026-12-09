@@ -5,7 +5,7 @@ metadata:
   name: manager-role
 rules:
 - apiGroups:
-  - iam.datumapis.com
+  - iam.miloapis.com
   resources:
   - users
   verbs:
@@ -13,13 +13,31 @@ rules:
   - list
   - watch
 - apiGroups:
-  - resourcemanager.datumapis.com
+  - resourcemanager.miloapis.com
   resources:
   - organizations
   verbs:
+  - get
+  - list
+  - watch
   - create
+  - update
+  - patch
+  - delete
 - apiGroups:
-  - resourcemanager.datumapis.com
+  - resourcemanager.miloapis.com
+  resources:
+  - organizationmemberships
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - resourcemanager.miloapis.com
   resources:
   - projects
   verbs:
@@ -29,3 +47,4 @@ rules:
   - patch
   - update
   - watch
+  - delete
