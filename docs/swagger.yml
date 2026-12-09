@@ -1,0 +1,77 @@
+swagger: "2.0"
+info:
+  description: Inbox is a WebRTC signaling server, use it to exchange offer and answer and ICE Candidates between WebRTC peers, to know more about how it works visit https://github.com/emad-elsaid/inbox
+  version: 1.0.0
+  title: WebRTC Inbox
+
+tags:
+- name: inbox
+  description: To exchange WebRTC connection offer/answer/ice candidates messages
+
+schemes:
+- https
+- http
+
+securityDefinitions:
+  basicAuth:
+    type: basic
+
+security:
+  - basicAuth: []
+
+paths:
+  /inbox:
+    get:
+      tags:
+      - inbox
+      summary: Register new inbox or get a message from existing inbox
+      description: |
+          It creates an inbox with username and password if it doesn't exist, or returns a message from the inbox if it exists and the password is correct,
+          if long polling is enabled the endpoint will wait until a message is available the responds to the client,
+          if long polling is disabled and a message is not available you'll get an empty respond
+      produces:
+      - plain/text
+      responses:
+        200:
+          description: Inbox is created successfully if it doesn't exist, and a message will be returned as body if a message exist in this inbox
+          headers:
+            X-From:
+              description: The sender inbox ID for this message
+              type: string
+        401:
+          $ref: '#/responses/UnauthorizedError'
+        204:
+          description: Inbox is empty
+    post:
+      tags:
+      - inbox
+      summary: Send a message to an existing inbox
+      description: This will store the request body as a message from the current peer to another peer inbox, messages are stored in a queue where the oldest message served first
+      produces:
+      - plain/text
+      parameters:
+      - name: to
+        in: query
+        description: The other peer inbox ID
+        required: true
+        type: string
+      responses:
+        200:
+          description: Sender Inbox is created successfully if it doesn't exist, and message is sent to receiver inbox
+        401:
+          $ref: '#/responses/UnauthorizedError'
+        404:
+          description: Receiver inbox doesn't exist
+        204:
+          description: Inbox is empty or message is empty
+        413:
+          description: Reading request body encountered an error mostly because the body exceed max body size allowed by the server
+        503:
+          description: The inbox your trying to send to is full, try later when the user pull the message.
+
+responses:
+  UnauthorizedError:
+    description: Authentication information is missing or username exists and password is incorrect
+    headers:
+      WWW_Authenticate:
+        type: string
