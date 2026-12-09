@@ -1,0 +1,241 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+      - '*.x'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  # Reversible half: keep the Release PR current. Stands down only while a release is
+  # already pending, because until that one is tagged there is no release commit to stop
+  # the walk at and it would propose the same commits again in a second Release PR.
+  release-pr:
+    name: Release PR
+    needs: detect
+    # Gate on the explicit value. If detect fails or is skipped the output is empty, and
+    # anything short of a definite "nothing pending" has to hold this job back, or it
+    # proposes a second Release PR on top of one that may still be untagged.
+    if: needs.detect.outputs.pending == 'false'
+    runs-on: { group: github-public-amd64 }
+    timeout-minutes: 5
+    # The org no longer lets GITHUB_TOKEN create pull requests, so release-please opens the
+    # Release PR as getstream-sdk-bot. Its key lives only in the sdk-bot environment, which
+    # deploys from the default branch only. On a hotfix branch the job runs without the key on
+    # a read-only GITHUB_TOKEN: a push with nothing to release stays green, one with changes
+    # fails until the sdk-bot environment allows that branch.
+    environment: ${{ github.ref_name == github.event.repository.default_branch && 'sdk-bot' || '' }}
+    permissions:
+      contents: read
+    steps:
+      - id: app
+        if: github.ref_name == github.event.repository.default_branch
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: Iv23lioh9qYGjBIp9nsK
+          private-key: ${{ secrets.SDK_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+        with:
+          token: ${{ steps.app.outputs.token || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          target-branch: ${{ github.ref_name }}
+          skip-github-release: true
+
+  # The tag is irreversible and, for Go, permanent: proxy.golang.org caches it forever, so they run only on the push that merged the Release PR: `ready` requires the pending release's merge commit to be this run's commit. A release from the default branch has no test run, because the Release PR adds only the version bump and changelog to already-tested code; a hotfix release from `N.x` runs the unit lane first, because hotfix commits are pushed without a PR.
+  detect:
+    name: Detect pending release
+    if: github.ref_name == 'main' || endsWith(github.ref_name, '.x')
+    runs-on: { group: github-public-amd64 }
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # write, not read: a stuck release is announced on its own Release PR, because
+      # nothing else reaches a person without them opening the run first.
+      pull-requests: write
+      issues: read
+    outputs:
+      pending: ${{ steps.find.outputs.pending }}
+      ready: ${{ steps.find.outputs.ready }}
+      sha: ${{ steps.find.outputs.sha }}
+    steps:
+      - name: Find a merged Release PR waiting to be tagged
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          pending=false
+          ready=false
+          lookup_failed=false
+
+          # Query the label directly, and page: release-please applies the label when it
+          # opens the Release PR, not when it merges, so every Release PR closed without
+          # merging keeps it forever and holds a slot in this listing. One page would
+          # eventually stop containing the genuinely pending release, which reads as
+          # "nothing to release" and passes. merged_at comes back in the listing, so
+          # filtering on it here keeps the per-PR lookups below to real candidates.
+          # --paginate makes this N requests, so guard it too, and remember that a failure
+          # here means "unknown", never "nothing to release".
+          if ! nums="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues" \
+            -X GET -f state=closed -f labels='autorelease: pending' -f per_page=100 \
+            --jq '.[] | select(.pull_request.merged_at != null) | .number')"; then
+            echo "::warning::Could not list pending releases."
+            nums=""
+            lookup_failed=true
+          fi
+
+          # The base branch is not in that listing, so each candidate still needs a
+          # lookup: a hotfix branch can hold its own pending release, and taking the
+          # newest label match would drop this branch's release until the other clears.
+          num=""
+          sha=""
+          for n in $nums; do
+            # Under `bash -e` an unguarded assignment from a non-2xx would abort the
+            # step, which would fail detect and skip release-pr with it.
+            if ! sha="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${n}" \
+              --jq 'select(.merged_at != null and .base.ref == env.BASE) | .merge_commit_sha // empty')"; then
+              echo "::warning::Could not read PR #${n}; skipping it."
+              sha=""
+              lookup_failed=true
+              continue
+            fi
+            if [ -n "$sha" ]; then
+              num="$n"
+              break
+            fi
+          done
+
+          if [ -z "$sha" ] && [ "$lookup_failed" = true ]; then
+            # Unknown is not the same as nothing. Releasing on a guess is how a second
+            # Release PR lands on top of one that was never tagged.
+            pending=true
+            echo "::warning::Could not determine whether a release is pending on ${BASE}; standing down."
+          elif [ -z "$sha" ]; then
+            echo "No pending release on ${BASE}."
+          elif [ "$sha" != "$HEAD_SHA" ]; then
+            # Reached when an earlier release run failed after the Release PR merged.
+            # Finishing it from a later push would retry a deterministic failure (a refused major tag, a broken build) on every push, so stand down and say why.
+            pending=true
+            echo "::warning::Release PR #${num} is still pending at ${sha}, which is not this run's commit ${HEAD_SHA}. Re-run the workflow run for ${sha} to finish that release."
+            {
+              echo "### Release stuck"
+              echo
+              echo "Release PR #${num} merged at \`${sha}\` and was never tagged, so no Release PR will be opened or refreshed until it clears."
+              echo
+              echo "Re-run the \`Release\` run for \`${sha}\`. If that commit is genuinely broken, remove the \`autorelease: pending\` label from #${num} by hand and release forward."
+            } >> "$GITHUB_STEP_SUMMARY"
+            # A warning annotation and a step summary are both only visible to someone who
+            # already opened the run. Tell the Release PR's subscribers once per stuck sha.
+            marker="<!-- release-stuck:${sha} -->"
+            seen="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${num}/comments" --paginate --jq '.[].body' || echo "")"
+            if ! printf '%s' "$seen" | grep -qF "$marker"; then
+              {
+                echo "$marker"
+                echo "This release is stuck: #${num} merged at \`${sha}\` and was never tagged, so no Release PR is opened or refreshed until it clears."
+                echo
+                echo "Re-run the \`Release\` run for \`${sha}\`. If that commit is genuinely broken, remove the \`autorelease: pending\` label here by hand and release forward."
+              } > "${RUNNER_TEMP}/release-stuck.md"
+              gh pr comment "$num" --repo "$GITHUB_REPOSITORY" --body-file "${RUNNER_TEMP}/release-stuck.md" \
+                || echo "::warning::Could not comment on #${num}."
+            fi
+          else
+            pending=true
+            ready=true
+            echo "Pending release #${num} will be tagged at ${sha}."
+          fi
+
+          {
+            echo "pending=${pending}"
+            echo "ready=${ready}"
+            echo "sha=${sha}"
+          } >> "$GITHUB_OUTPUT"
+
+      # Go resolves a v2+ module only if go.mod carries the matching /vN suffix,
+      # release-please never rewrites it, and proxy.golang.org caches a tag permanently,
+      # so a mismatch here would publish an uninstallable major.
+      - name: Verify go.mod major matches the release about to be tagged
+        if: steps.find.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.find.outputs.sha }}
+        run: |
+          at_sha() {
+            gh api "repos/${GITHUB_REPOSITORY}/contents/$1?ref=${SHA}" -H "Accept: application/vnd.github.raw"
+          }
+          version="$(at_sha .release-please-manifest.json | jq -r '.["."]')"
+          expected="${version%%.*}"
+          module_path="$(at_sha go.mod | sed -n 's/^module //p')"
+          module_major="$(printf '%s' "$module_path" | sed -n 's|.*/v\([0-9][0-9]*\)$|\1|p')"
+          [ -n "$module_major" ] || module_major=1
+          if [ "$module_major" != "$expected" ]; then
+            echo "::error::Release $version would be tagged at $SHA, where go.mod declares '$module_path' (major v$module_major)."
+            echo "::error::That tag would be uninstallable and permanent. Migrate go.mod and every self-import to /v$expected BEFORE merging the major Release PR. See CONTRIBUTING.md."
+            exit 1
+          fi
+          echo "Release $version will be tagged at $SHA, where go.mod is $module_path."
+
+  tests:
+    name: Tests (hotfix only)
+    needs: detect
+    if: needs.detect.outputs.ready == 'true' && github.ref_name != github.event.repository.default_branch
+    uses: ./.github/workflows/run_tests.yml
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  # Irreversible half.
+  release:
+    name: 🚀 Tag and release
+    needs: [detect, tests]
+    if: >-
+      ${{ !cancelled() && needs.detect.result == 'success' && needs.detect.outputs.ready == 'true'
+      && (needs.tests.result == 'success' || needs.tests.result == 'skipped') }}
+    runs-on: { group: github-public-amd64 }
+    timeout-minutes: 5
+    # A person approves every release before it is tagged, since the Go module proxy fetches a tag as soon as it exists and caches it for good.
+    environment: release
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          target-branch: ${{ github.ref_name }}
+          skip-github-pull-request: true
+      # release-please copies the notes from the Release PR body, which also carries its own footer and whatever a bot appends below it. release_pr_body.yml keeps the body clean; this is the backstop. A re-run skips this step once the release exists, so a failure names the manual fix.
+      - name: Publish the changelog section as the release notes
+        if: steps.release.outputs.release_created == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          manual="Fix it by hand: gh release edit $TAG --repo $GITHUB_REPOSITORY --notes-file notes.md, with the $VERSION section of CHANGELOG.md at $TAG in notes.md."
+          retry() { for i in 1 2 3; do "$@" && return; [ "$i" = 3 ] || sleep 10; done; return 1; }
+          fetch() { gh api "repos/${GITHUB_REPOSITORY}/contents/CHANGELOG.md?ref=${TAG}" -H "Accept: application/vnd.github.raw" > "${RUNNER_TEMP}/changelog.md"; }
+          retry fetch || { echo "::error::Could not read CHANGELOG.md at ${TAG}. $manual"; exit 1; }
+          awk -v v="$VERSION" '/^##+ \[/ { if (p) exit; p = index($0, "[" v "]") > 0 } p' "${RUNNER_TEMP}/changelog.md" > "${RUNNER_TEMP}/notes.md"
+          if [ ! -s "${RUNNER_TEMP}/notes.md" ]; then
+            echo "::error::CHANGELOG.md at ${TAG} has no section for ${VERSION}, so the release keeps the notes from the Release PR body. $manual"
+            exit 1
+          fi
+          retry gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "${RUNNER_TEMP}/notes.md" || { echo "::error::Could not update the ${TAG} notes. $manual"; exit 1; }
