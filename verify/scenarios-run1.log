@@ -1,0 +1,11 @@
+  PASS  A1: A marks room read -> all non-A live messages readed + receipt broadcast (both protocols) (2961ms)
+  FAIL  A2: deleted message keeps empty content + deletedAt marker and is never rewritten by read (1147ms)
+        createRoom failed: 500 {"error":"Internal Server Errors","message":"Error retrieving user by email"}
+  PASS  A3: same email on 3 connections appears once; removal only after last disconnect + broadcast (1742ms)
+  FAIL  A6: failed send (bad enum + missing room) rolls back: no residue, room last message valid (18ms)
+        createRoom failed: 500 {"error":"Internal Server Errors","message":"Error retrieving user by email"}
+  FAIL  A7: 50 concurrent sends to one room -> count, last message and read state self-consistent (12ms)
+        createRoom failed: 500 {"error":"Internal Server Errors","message":"Error retrieving user by email"}
+  PASS  A8: baseline single connection/message read+delete+online behaves correctly (1239ms)
+
+[SwiftChat acceptance [runmxghxxet]] 3/6 passed

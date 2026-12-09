@@ -1,0 +1,23 @@
+##### EXTRA ITER 4 04:00:26 #####
+  FAIL  A1: A marks room read -> all non-A live messages readed + receipt broadcast (both protocols) (12470ms)
+        ack timeout for sendMessage
+  PASS  A2: deleted message keeps empty content + deletedAt marker and is never rewritten by read (7328ms)
+  PASS  A3: same email on 3 connections appears once; removal only after last disconnect + broadcast (1824ms)
+  PASS  A6: failed send (bad enum + missing room) rolls back: no residue, room last message valid (2915ms)
+        (50 concurrent sends completed in 307ms)
+  PASS  A7: 50 concurrent sends to one room -> count, last message and read state self-consistent (1149ms)
+  PASS  A8: baseline single connection/message read+delete+online behaves correctly (1853ms)
+
+[SwiftChat acceptance [extra4-040026]] 5/6 passed
+ITER 4 FAILED
+##### EXTRA ITER 5 04:01:20 #####
+  PASS  A1: A marks room read -> all non-A live messages readed + receipt broadcast (both protocols) (940ms)
+  PASS  A2: deleted message keeps empty content + deletedAt marker and is never rewritten by read (1856ms)
+  PASS  A3: same email on 3 connections appears once; removal only after last disconnect + broadcast (1695ms)
+  PASS  A6: failed send (bad enum + missing room) rolls back: no residue, room last message valid (1527ms)
+        (50 concurrent sends completed in 390ms)
+  PASS  A7: 50 concurrent sends to one room -> count, last message and read state self-consistent (2231ms)
+  PASS  A8: baseline single connection/message read+delete+online behaves correctly (1233ms)
+
+[SwiftChat acceptance [extra5-040120]] 6/6 passed
+DONE

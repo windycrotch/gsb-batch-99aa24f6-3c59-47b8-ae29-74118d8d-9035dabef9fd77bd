@@ -1,0 +1,16 @@
+{
+  "name": "swiftchat-verify-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Real Socket.IO client + HTTP verification harness for SwiftChat concurrency fixes",
+  "type": "module",
+  "scripts": {
+    "smoke": "node smoke.mjs",
+    "all": "node run-all.mjs",
+    "stress-presence": "node stress-presence.mjs",
+    "scenarios": "node scenarios.mjs"
+  },
+  "dependencies": {
+    "socket.io-client": "^4.8.1"
+  }
+}

@@ -13,6 +13,25 @@ import (
 // secretKey is used for signing and verifying JWT tokens.
 var secretKey []byte
 
+// init loads the JWT signing key from the environment as soon as the package is
+// loaded. The previous implementation only assigned secretKey inside
+// GenerateToken, which meant VerifyToken/GetClaims (used by SignUp and the
+// JWT auth middleware) ran with a nil key in a fresh process unless a Google
+// login had already exercised GenerateToken.
+func init() {
+	secretKey = []byte(os.Getenv("JWT_SECRET_KEY"))
+}
+
+// jwtSecret returns the configured JWT key, re-reading the environment so that
+// tests or embedded launchers that set the variable after package init still
+// work.
+func jwtSecret() []byte {
+	if len(secretKey) == 0 {
+		secretKey = []byte(os.Getenv("JWT_SECRET_KEY"))
+	}
+	return secretKey
+}
+
 // region "GenerateToken" creates a new JWT token with the given claims.
 func GenerateToken(jwtClaims jwt.MapClaims) (string, error) {
 	// Load the JWT secret key from environment variables.
@@ -40,7 +59,7 @@ func GenerateToken(jwtClaims jwt.MapClaims) (string, error) {
 func VerifyToken(tokenString string) error {
 	// Parse the token and use the secret key for verification.
 	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-		return secretKey, nil // Return the secret key for signing method verification.
+		return jwtSecret(), nil // Return the secret key for signing method verification.
 	})
 
 	if err != nil {

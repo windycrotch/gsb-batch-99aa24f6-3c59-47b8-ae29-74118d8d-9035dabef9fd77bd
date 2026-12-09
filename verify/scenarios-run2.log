@@ -1,0 +1,9 @@
+  PASS  A1: A marks room read -> all non-A live messages readed + receipt broadcast (both protocols) (58790ms)
+  PASS  A2: deleted message keeps empty content + deletedAt marker and is never rewritten by read (13041ms)
+  PASS  A3: same email on 3 connections appears once; removal only after last disconnect + broadcast (1679ms)
+  PASS  A6: failed send (bad enum + missing room) rolls back: no residue, room last message valid (3238ms)
+        (50 concurrent sends completed in 223ms)
+  PASS  A7: 50 concurrent sends to one room -> count, last message and read state self-consistent (1072ms)
+  PASS  A8: baseline single connection/message read+delete+online behaves correctly (1206ms)
+
+[SwiftChat acceptance [runmxgi0d1h]] 6/6 passed

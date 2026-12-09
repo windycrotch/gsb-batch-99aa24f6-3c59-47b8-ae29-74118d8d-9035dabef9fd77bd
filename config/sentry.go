@@ -12,6 +12,6 @@ func InitSentry() {
 		EnableTracing:    true,
 		TracesSampleRate: 1.0,
 	}); err != nil {
-		log.Fatalf("Sentry initialization failed: %w", err)
+		log.Fatalf("Sentry initialization failed: %v", err)
 	}
 }

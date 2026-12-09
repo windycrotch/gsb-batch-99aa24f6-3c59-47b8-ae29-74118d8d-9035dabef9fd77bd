@@ -1,0 +1,9 @@
+[stress] tag=stressmxgjhhga N=100 churnRounds=200 probeCycles=200
+[stress] registered 100 users in 359ms
+[stress] connected 100 workers in 380ms
+[stress] baseline roster size=101
+[stress] probe cycle 50/200 connectP95=46.5ms disconnectP95=35.6ms
+[stress] fatal: Error: waitFor timeout: probe disconnect 86
+    at waitFor (file:///D:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/verify/e2e/lib.mjs:212:9)
+    at async main (file:///D:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/verify/e2e/stress-presence.mjs:96:5)
+STRESS EXIT: 2

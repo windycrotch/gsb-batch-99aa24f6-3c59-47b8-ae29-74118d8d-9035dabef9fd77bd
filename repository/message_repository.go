@@ -82,12 +82,22 @@ func (r *messageRepository) Delete(whereMessage *models.Message) error {
 
 // endregion
 
-// region "ReadMessageByRoomId" marks a message as read for a specific user and room
+// region "ReadMessageByRoomId" marks messages as read for a specific user and room.
+//
+// The update is a single atomic statement over the room's LIVE messages:
+//   - messages sent by the reader are excluded (a sender's own messages are
+//     read by the other participant, not by themselves);
+//   - soft-deleted messages are explicitly excluded ("deletedAt" IS NULL) so a
+//     deletion can never be overwritten by a later read receipt (H1);
+//   - an optional messageId narrows the update to one message, and the same
+//     deleted filter applies to that path as well.
 func (r *messageRepository) ReadMessageByRoomId(connectedUserID, roomId string, messageId *string) error {
-	query := r.DB.Model(&models.Message{}).Unscoped().Where("sender_id != ? AND room_id = ?", connectedUserID, roomId)
+	query := r.DB.Model(&models.Message{}).
+		Where("sender_id != ? AND room_id = ?", connectedUserID, roomId).
+		Where(`"deletedAt" IS NULL`)
 
-	if messageId != nil {
-		query = query.Where("message_id = ?", *messageId) // Filter by message ID if provided
+	if messageId != nil && *messageId != "" { // Filter by message ID if provided.
+		query = query.Where("message_id = ?", *messageId)
 	}
 
 	if err := query.UpdateColumns(&models.Message{MessageReadStatus: types.Readed}).Error; err != nil {

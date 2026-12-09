@@ -1,0 +1,6 @@
+[stress] tag=stressmxgj1vi6 N=100 churnRounds=200 probeCycles=200
+[stress] registered 100 users in 650ms
+[stress] fatal: Error: socket w10 connect timeout
+    at Timeout._onTimeout (file:///D:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/verify/e2e/lib.mjs:136:14)
+    at listOnTimeout (node:internal/timers:635:17)
+    at process.processTimers (node:internal/timers:571:7)

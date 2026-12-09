@@ -1,0 +1,28 @@
+Connected to database:  true
+[GIN-debug] [WARNING] Running in "debug" mode. Switch to "release" mode in production.
+ - using env:	export GIN_MODE=release
+ - using code:	gin.SetMode(gin.ReleaseMode)
+
+[GIN-debug] PATCH  /api/v1/user/username     --> github.com/kwa0x2/swiftchat-backend/controller.IUserController.UpdateUsername-fm (5 handlers)
+[GIN-debug] PATCH  /api/v1/user/profile-photo --> github.com/kwa0x2/swiftchat-backend/controller.IUserController.UploadProfilePhoto-fm (5 handlers)
+[GIN-debug] GET    /api/v1/auth/login/google --> github.com/kwa0x2/swiftchat-backend/controller.IAuthController.GoogleLogin-fm (4 handlers)
+[GIN-debug] GET    /api/v1/auth/login/google/callback --> github.com/kwa0x2/swiftchat-backend/controller.IAuthController.GoogleCallback-fm (4 handlers)
+[GIN-debug] POST   /api/v1/auth/logout       --> github.com/kwa0x2/swiftchat-backend/controller.IAuthController.Logout-fm (4 handlers)
+[GIN-debug] POST   /api/v1/auth/signup       --> github.com/kwa0x2/swiftchat-backend/controller.IAuthController.SignUp-fm (4 handlers)
+[GIN-debug] GET    /api/v1/auth/status       --> github.com/kwa0x2/swiftchat-backend/controller.IAuthController.CheckAuth-fm (5 handlers)
+[GIN-debug] POST   /api/v1/messages/history  --> github.com/kwa0x2/swiftchat-backend/controller.IMessageController.GetMessageHistory-fm (5 handlers)
+[GIN-debug] GET    /api/v1/friends           --> github.com/kwa0x2/swiftchat-backend/controller.IFriendController.GetFriends-fm (5 handlers)
+[GIN-debug] GET    /api/v1/friends/blocked   --> github.com/kwa0x2/swiftchat-backend/controller.IFriendController.GetBlockedUsers-fm (5 handlers)
+[GIN-debug] PATCH  /api/v1/friends/block     --> github.com/kwa0x2/swiftchat-backend/controller.IFriendController.Block-fm (5 handlers)
+[GIN-debug] DELETE /api/v1/friends           --> github.com/kwa0x2/swiftchat-backend/controller.IFriendController.Delete-fm (5 handlers)
+[GIN-debug] POST   /api/v1/friend-requests   --> github.com/kwa0x2/swiftchat-backend/controller.IRequestController.SendFriend-fm (5 handlers)
+[GIN-debug] GET    /api/v1/friend-requests   --> github.com/kwa0x2/swiftchat-backend/controller.IRequestController.GetRequests-fm (5 handlers)
+[GIN-debug] PATCH  /api/v1/friend-requests   --> github.com/kwa0x2/swiftchat-backend/controller.IRequestController.Patch-fm (5 handlers)
+[GIN-debug] POST   /api/v1/rooms/check       --> github.com/kwa0x2/swiftchat-backend/controller.IRoomController.GetOrCreateRoom-fm (5 handlers)
+[GIN-debug] GET    /api/v1/rooms/chat-list   --> github.com/kwa0x2/swiftchat-backend/controller.IRoomController.GetChatList-fm (5 handlers)
+[GIN-debug] POST   /api/v1/files/upload      --> github.com/kwa0x2/swiftchat-backend/controller.IFileController.UploadFile-fm (5 handlers)
+[GIN-debug] GET    /socket.io/*any           --> github.com/gin-gonic/gin.WrapH.func1 (5 handlers)
+[GIN-debug] POST   /socket.io/*any           --> github.com/gin-gonic/gin.WrapH.func1 (5 handlers)
+[GIN-debug] [WARNING] You trusted all proxies, this is NOT safe. We recommend you to set a value.
+Please check https://pkg.go.dev/github.com/gin-gonic/gin#readme-don-t-trust-all-proxies for details.
+[GIN-debug] Listening and serving HTTP on :9000

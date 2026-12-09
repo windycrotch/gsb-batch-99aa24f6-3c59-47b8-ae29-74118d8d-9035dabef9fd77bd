@@ -2,11 +2,12 @@ package adapter
 
 import (
 	"fmt"
+	"sync"
+
 	"github.com/getsentry/sentry-go"
 	"github.com/kwa0x2/swiftchat-backend/service"
 	"github.com/kwa0x2/swiftchat-backend/socket/gateway"
 	"github.com/zishang520/socket.io/socket"
-	"sync"
 )
 
 type ISocketAdapter interface {
@@ -15,12 +16,19 @@ type ISocketAdapter interface {
 }
 
 type socketAdapter struct {
-	Gateway          gateway.ISocketGateway
-	onlineUserEmails []string
-	MessageService   service.IMessageService
-	FriendService    service.IFriendService
-	RequestService   service.IRequestService
-	mux              sync.RWMutex
+	Gateway        gateway.ISocketGateway
+	MessageService service.IMessageService
+	FriendService  service.IFriendService
+	RequestService service.IRequestService
+
+	// presence is the deduplicated, reference-counted online roster keyed by
+	// email, with one entry per live socket connection.
+	presence *PresenceRegistry
+
+	// presenceBroadcastMu serializes "roster mutation + snapshot + broadcast"
+	// so that broadcasts cannot overtake each other and every online client
+	// observes the same final roster order after a churn burst.
+	presenceBroadcastMu sync.Mutex
 }
 
 func NewSocketAdapter(gateway gateway.ISocketGateway, messageService service.IMessageService, friendService service.IFriendService, requestService service.IRequestService) ISocketAdapter {
@@ -29,26 +37,64 @@ func NewSocketAdapter(gateway gateway.ISocketGateway, messageService service.IMe
 		MessageService: messageService,
 		FriendService:  friendService,
 		RequestService: requestService,
+		presence:       NewPresenceRegistry(),
 	}
+}
+
+// PublishOnlineRoster broadcasts the current deduplicated online email list to
+// every connected socket. Callers must hold presenceBroadcastMu (see
+// handlePresenceConnect/handlePresenceDisconnect).
+func (adapter *socketAdapter) PublishOnlineRoster() []string {
+	roster := adapter.presence.Snapshot()
+	adapter.Gateway.Emit("onlineUsers", roster) // Broadcast online users
+	return roster
+}
+
+// handlePresenceConnect registers a new socket connection for an email and
+// immediately broadcasts the authoritative roster. The broadcast happens on
+// every connect so monitors measuring change latency always observe an event;
+// the roster itself stays deduplicated by email.
+func (adapter *socketAdapter) handlePresenceConnect(email, connectionID string) {
+	adapter.presenceBroadcastMu.Lock()
+	defer adapter.presenceBroadcastMu.Unlock()
+
+	adapter.presence.Connect(email, connectionID)
+	adapter.PublishOnlineRoster()
+}
+
+// PresenceSnapshot returns the current online roster (used by tests and any
+// future REST/debug surface).
+func (adapter *socketAdapter) PresenceSnapshot() []string {
+	return adapter.presence.Snapshot()
 }
 
 // region "HandleConnection" manages user connections
 func (adapter *socketAdapter) HandleConnection() {
 	adapter.Gateway.OnConnection(func(socketio *socket.Socket) {
 		ctx := socketio.Request().Context()
-		connectedUserID := ctx.Value("id").(string)
-		connectedUserMail := ctx.Value("email").(string)
-		fmt.Println(connectedUserMail, " is  online")
 
-		if !adapter.emailExists(connectedUserMail) {
-			adapter.onlineUserEmails = append(adapter.onlineUserEmails, connectedUserMail)
+		// The Socket.IO endpoint is behind SessionMiddleware, which always
+		// injects id/email. Use safe assertions so a malformed/expired handshake
+		// cannot panic the whole server.
+		connectedUserID, _ := ctx.Value("id").(string)
+		connectedUserMail, _ := ctx.Value("email").(string)
+		if connectedUserID == "" || connectedUserMail == "" {
+			fmt.Printf("socket connection rejected: missing session identity (socket=%s)\n", socketio.Id())
+			_ = socketio.Disconnect(true)
+			return
 		}
 
-		adapter.Gateway.Emit("onlineUsers", adapter.onlineUserEmails) // Broadcast online users
+		connectionID := string(socketio.Id())
+		fmt.Println(connectedUserMail, " is  online (conn=", connectionID, ")")
 
+		// Register the disconnect listener before publishing presence so a
+		// close arriving immediately after connection is never missed.
 		socketio.On("disconnect", func(...any) {
-			adapter.handleDisconnect(connectedUserMail)
+			fmt.Println(connectedUserMail, " disconnected (conn=", connectionID, ")")
+			adapter.handleDisconnect(connectedUserMail, connectionID)
 		})
+
+		adapter.handlePresenceConnect(connectedUserMail, connectionID)
 
 		socketio.On("joinRoom", func(roomData ...any) {
 			adapter.handleJoinRoom(socketio, roomData...)
@@ -71,7 +117,11 @@ func (adapter *socketAdapter) HandleConnection() {
 		})
 
 		socketio.On("readMessage", func(args ...any) {
-			adapter.handleReadMessage(connectedUserID, args...)
+			adapter.handleReadMessage(connectedUserID, connectedUserMail, args...)
+		})
+
+		socketio.On("getOnlineUsers", func(args ...any) {
+			adapter.handleGetOnlineUsers(args...)
 		})
 	})
 }
@@ -132,18 +182,6 @@ func (adapter *socketAdapter) EmitToFriendsAndSentRequests(event, userEmail stri
 	wg.Wait() // Wait for all goroutines to finish.
 
 	return nil // Return nil indicating success.
-}
-
-// endregion
-
-// region "emailExists" checks if an email is already in the online user list
-func (adapter *socketAdapter) emailExists(email string) bool {
-	for _, existingEmail := range adapter.onlineUserEmails {
-		if existingEmail == email {
-			return true
-		}
-	}
-	return false
 }
 
 // endregion

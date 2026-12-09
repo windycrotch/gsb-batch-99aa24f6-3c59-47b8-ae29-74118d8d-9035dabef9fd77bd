@@ -6,6 +6,7 @@ import (
 
 	"github.com/getsentry/sentry-go"
 	"github.com/go-playground/validator/v10"
+	"github.com/joho/godotenv"
 	"github.com/spf13/viper"
 )
 
@@ -32,6 +33,14 @@ type Config struct {
 var Env Config
 
 func LoadEnv() {
+	// Load .env into the process environment so that direct os.Getenv callers
+	// (database DSN, Redis store, JWT, ...) see the same values as viper.
+	// Existing environment variables take precedence (godotenv.Load does not
+	// override them); a missing .env is fine in container/CI deployments.
+	if err := godotenv.Load(); err != nil && !os.IsNotExist(err) {
+		log.Printf("warning: could not load .env: %v", err)
+	}
+
 	viper.SetConfigFile(".env")
 	if err := viper.ReadInConfig(); err != nil {
 		sentry.CaptureException(err)

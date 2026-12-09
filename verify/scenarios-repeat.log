@@ -1,0 +1,42 @@
+########## SCENARIO ITERATION 1 03:08:12 ##########
+  PASS  A1: A marks room read -> all non-A live messages readed + receipt broadcast (both protocols) (1146ms)
+file:///D:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/verify/e2e/lib.mjs:129
+    socket.on('connect_error', (err) => { clearTimeout(t); reject(new Error(`socket ${name} connect_error: ${err.message}`)); });
+                                                                  ^
+
+Error: socket B:A2 connect_error: xhr poll error
+    at Socket.<anonymous> (file:///D:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/verify/e2e/lib.mjs:129:67)
+    at Emitter.emit (D:\userfeedback\workspace\12-08\68444\A\attempt-1\repo\verify\e2e\node_modules\@socket.io\component-emitter\lib\cjs\index.js:143:20)
+    at Socket.onerror (file:///D:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/verify/e2e/node_modules/socket.io-client/build/esm-debug/socket.js:450:18)
+    at Emitter.emit (D:\userfeedback\workspace\12-08\68444\A\attempt-1\repo\verify\e2e\node_modules\@socket.io\component-emitter\lib\cjs\index.js:143:20)
+    at Manager.onerror (file:///D:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/verify/e2e/node_modules/socket.io-client/build/esm-debug/manager.js:227:14)
+    at Emitter.emit (D:\userfeedback\workspace\12-08\68444\A\attempt-1\repo\verify\e2e\node_modules\@socket.io\component-emitter\lib\cjs\index.js:143:20)
+    at Socket._onError (file:///D:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/verify/e2e/node_modules/engine.io-client/build/esm-debug/socket.js:631:14)
+    at Emitter.emit (D:\userfeedback\workspace\12-08\68444\A\attempt-1\repo\verify\e2e\node_modules\@socket.io\component-emitter\lib\cjs\index.js:143:20)
+    at XHR.onError (file:///D:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/verify/e2e/node_modules/engine.io-client/build/esm-debug/transport.js:41:15)
+    at Request.<anonymous> (file:///D:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/verify/e2e/node_modules/engine.io-client/build/esm-debug/transports/polling-xhr.js:58:18)
+
+Node.js v24.19.0
+ITER 1 EXIT: 1
+########## SCENARIO ITERATION 2 03:08:17 ##########
+  PASS  A1: A marks room read -> all non-A live messages readed + receipt broadcast (both protocols) (968ms)
+  PASS  A2: deleted message keeps empty content + deletedAt marker and is never rewritten by read (1649ms)
+  PASS  A3: same email on 3 connections appears once; removal only after last disconnect + broadcast (1707ms)
+  PASS  A6: failed send (bad enum + missing room) rolls back: no residue, room last message valid (1500ms)
+        (50 concurrent sends completed in 247ms)
+  PASS  A7: 50 concurrent sends to one room -> count, last message and read state self-consistent (1075ms)
+  PASS  A8: baseline single connection/message read+delete+online behaves correctly (1225ms)
+
+[SwiftChat acceptance [repeat2-030817]] 6/6 passed
+ITER 2 EXIT: 0
+########## SCENARIO ITERATION 3 03:08:26 ##########
+  PASS  A1: A marks room read -> all non-A live messages readed + receipt broadcast (both protocols) (1048ms)
+  PASS  A2: deleted message keeps empty content + deletedAt marker and is never rewritten by read (1867ms)
+  PASS  A3: same email on 3 connections appears once; removal only after last disconnect + broadcast (1748ms)
+  PASS  A6: failed send (bad enum + missing room) rolls back: no residue, room last message valid (1695ms)
+        (50 concurrent sends completed in 206ms)
+  PASS  A7: 50 concurrent sends to one room -> count, last message and read state self-consistent (1028ms)
+  PASS  A8: baseline single connection/message read+delete+online behaves correctly (1216ms)
+
+[SwiftChat acceptance [repeat3-030826]] 6/6 passed
+ITER 3 EXIT: 0

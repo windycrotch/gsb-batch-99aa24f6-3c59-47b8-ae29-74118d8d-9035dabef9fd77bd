@@ -1,0 +1,1008 @@
+Connected to database:  true
+[GIN-debug] [WARNING] Running in "debug" mode. Switch to "release" mode in production.
+ - using env:	export GIN_MODE=release
+ - using code:	gin.SetMode(gin.ReleaseMode)
+
+[GIN-debug] PATCH  /api/v1/user/username     --> github.com/kwa0x2/swiftchat-backend/controller.IUserController.UpdateUsername-fm (5 handlers)
+[GIN-debug] PATCH  /api/v1/user/profile-photo --> github.com/kwa0x2/swiftchat-backend/controller.IUserController.UploadProfilePhoto-fm (5 handlers)
+[GIN-debug] GET    /api/v1/auth/login/google --> github.com/kwa0x2/swiftchat-backend/controller.IAuthController.GoogleLogin-fm (4 handlers)
+[GIN-debug] GET    /api/v1/auth/login/google/callback --> github.com/kwa0x2/swiftchat-backend/controller.IAuthController.GoogleCallback-fm (4 handlers)
+[GIN-debug] POST   /api/v1/auth/logout       --> github.com/kwa0x2/swiftchat-backend/controller.IAuthController.Logout-fm (4 handlers)
+[GIN-debug] POST   /api/v1/auth/signup       --> github.com/kwa0x2/swiftchat-backend/controller.IAuthController.SignUp-fm (4 handlers)
+[GIN-debug] GET    /api/v1/auth/status       --> github.com/kwa0x2/swiftchat-backend/controller.IAuthController.CheckAuth-fm (5 handlers)
+[GIN-debug] POST   /api/v1/messages/history  --> github.com/kwa0x2/swiftchat-backend/controller.IMessageController.GetMessageHistory-fm (5 handlers)
+[GIN-debug] GET    /api/v1/friends           --> github.com/kwa0x2/swiftchat-backend/controller.IFriendController.GetFriends-fm (5 handlers)
+[GIN-debug] GET    /api/v1/friends/blocked   --> github.com/kwa0x2/swiftchat-backend/controller.IFriendController.GetBlockedUsers-fm (5 handlers)
+[GIN-debug] PATCH  /api/v1/friends/block     --> github.com/kwa0x2/swiftchat-backend/controller.IFriendController.Block-fm (5 handlers)
+[GIN-debug] DELETE /api/v1/friends           --> github.com/kwa0x2/swiftchat-backend/controller.IFriendController.Delete-fm (5 handlers)
+[GIN-debug] POST   /api/v1/friend-requests   --> github.com/kwa0x2/swiftchat-backend/controller.IRequestController.SendFriend-fm (5 handlers)
+[GIN-debug] GET    /api/v1/friend-requests   --> github.com/kwa0x2/swiftchat-backend/controller.IRequestController.GetRequests-fm (5 handlers)
+[GIN-debug] PATCH  /api/v1/friend-requests   --> github.com/kwa0x2/swiftchat-backend/controller.IRequestController.Patch-fm (5 handlers)
+[GIN-debug] POST   /api/v1/rooms/check       --> github.com/kwa0x2/swiftchat-backend/controller.IRoomController.GetOrCreateRoom-fm (5 handlers)
+[GIN-debug] GET    /api/v1/rooms/chat-list   --> github.com/kwa0x2/swiftchat-backend/controller.IRoomController.GetChatList-fm (5 handlers)
+[GIN-debug] POST   /api/v1/files/upload      --> github.com/kwa0x2/swiftchat-backend/controller.IFileController.UploadFile-fm (5 handlers)
+[GIN-debug] GET    /socket.io/*any           --> github.com/gin-gonic/gin.WrapH.func1 (5 handlers)
+[GIN-debug] POST   /socket.io/*any           --> github.com/gin-gonic/gin.WrapH.func1 (5 handlers)
+[GIN-debug] [WARNING] You trusted all proxies, this is NOT safe. We recommend you to set a value.
+Please check https://pkg.go.dev/github.com/gin-gonic/gin#readme-don-t-trust-all-proxies for details.
+[GIN-debug] Listening and serving HTTP on :9000
+smoke_1796842620104@test.local  is  online (conn= rLsAxLFp36ttGAAAAAAAAAAB )
+
+2026/12/10 02:57:01 [31;1mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/message_repository.go:37 [35;1mERROR: insert or update on table "MESSAGE" violates foreign key constraint "room_id" (SQLSTATE 23503)
+[0m[33m[7.858ms] [34;1m[rows:0][0m INSERT INTO "MESSAGE" ("message_content","sender_id","room_id","message_read_status","message_type","message_starred","deletedAt") VALUES ('smoke','uid-b65a60adab86b2b784b8b6d6','00000000-0000-0000-0000-000000000001','unread','text',false,NULL) RETURNING "message_id","createdAt","updatedAt"
+[1;31mERROR: insert or update on table "MESSAGE" violates foreign key constraint "room_id" (SQLSTATE 23503)[0m
+smoke_1796842620104@test.local  disconnected (conn= rLsAxLFp36ttGAAAAAAAAAAB )
+smoke_1796842620104@test.local  is offline (last connection closed, conn= rLsAxLFp36ttGAAAAAAAAAAB )
+probe1_1796842765924@test.local  is  online (conn= pqf8I3nBsT6n4wAAAAAAAAAD )
+probe2_1796842765944@test.local  is  online (conn= 4V9ud4agysIiCgAAAAAAAAAF )
+probe1_1796842765924@test.local  disconnected (conn= pqf8I3nBsT6n4wAAAAAAAAAD )
+probe1_1796842765924@test.local  is offline (last connection closed, conn= pqf8I3nBsT6n4wAAAAAAAAAD )
+probe2_1796842765944@test.local  disconnected (conn= 4V9ud4agysIiCgAAAAAAAAAF )
+probe2_1796842765944@test.local  is offline (last connection closed, conn= 4V9ud4agysIiCgAAAAAAAAAF )
+a_runmxghxxet_A1_fwx660@test.local  is  online (conn= yW6Gkf6ZmdWgZgAAAAAAAAAI )
+b_runmxghxxet_A1_fwx660@test.local  is  online (conn= Jj3MsrILW_uJaQAAAAAAAAAJ )
+
+2026/12/10 03:03:42 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[2.596ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='13669a16-9f7d-4a14-88f2-b6528be8bfd1',"updatedAt"='2026-12-09 19:03:42.927' WHERE "ROOM"."room_id" = '5eec291c-0858-445b-b1a3-7f27b5a4ab74' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:03:42 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.513ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6ed97508-f6a0-4b2d-b46c-d1e708f90d4b',"updatedAt"='2026-12-09 19:03:42.935' WHERE "ROOM"."room_id" = '5eec291c-0858-445b-b1a3-7f27b5a4ab74' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:03:42 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.517ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='97c4f116-1e01-4b7a-88dd-6cd4be95bc2e',"updatedAt"='2026-12-09 19:03:42.942' WHERE "ROOM"."room_id" = '5eec291c-0858-445b-b1a3-7f27b5a4ab74' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:03:42 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.531ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='1ecb4112-45ee-4441-bd00-919abedf3017',"updatedAt"='2026-12-09 19:03:42.947' WHERE "ROOM"."room_id" = '5eec291c-0858-445b-b1a3-7f27b5a4ab74' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:03:42 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.637ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='27ce098d-0212-4da0-a8d5-8ce86e2918db',"updatedAt"='2026-12-09 19:03:42.953' WHERE "ROOM"."room_id" = '5eec291c-0858-445b-b1a3-7f27b5a4ab74' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:03:45 [31;1mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/user_repository.go:59 [35;1mrecord not found
+[0m[33m[1.033ms] [34;1m[rows:0][0m SELECT * FROM "USER" WHERE "USER"."user_email" = 'b_runmxghxxet_A2_g7ndwy@test.local' AND "USER"."deletedAt" IS NULL ORDER BY "USER"."user_id" LIMIT 1
+mon_runmxghxxet_A3_jx6oep@test.local  is  online (conn= HaIxlFil3Ahi8QAAAAAAAAAL )
+multi_runmxghxxet_A3_jx6oep@test.local  is  online (conn= TytSns3vYDNy9wAAAAAAAAAN )
+multi_runmxghxxet_A3_jx6oep@test.local  is  online (conn= VQUp-w3co8x01wAAAAAAAAAP )
+multi_runmxghxxet_A3_jx6oep@test.local  is  online (conn= JPje0LvqMY2MRQAAAAAAAAAR )
+multi_runmxghxxet_A3_jx6oep@test.local  disconnected (conn= TytSns3vYDNy9wAAAAAAAAAN )
+multi_runmxghxxet_A3_jx6oep@test.local  still online (other connections remain, conn= TytSns3vYDNy9wAAAAAAAAAN  closed)
+multi_runmxghxxet_A3_jx6oep@test.local  disconnected (conn= VQUp-w3co8x01wAAAAAAAAAP )
+multi_runmxghxxet_A3_jx6oep@test.local  still online (other connections remain, conn= VQUp-w3co8x01wAAAAAAAAAP  closed)
+multi_runmxghxxet_A3_jx6oep@test.local  disconnected (conn= JPje0LvqMY2MRQAAAAAAAAAR )
+multi_runmxghxxet_A3_jx6oep@test.local  is offline (last connection closed, conn= JPje0LvqMY2MRQAAAAAAAAAR )
+
+2026/12/10 03:03:48 [31;1mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/user_repository.go:59 [35;1mrecord not found
+[0m[33m[1.038ms] [34;1m[rows:0][0m SELECT * FROM "USER" WHERE "USER"."user_email" = 'b_runmxghxxet_A6_dqnler@test.local' AND "USER"."deletedAt" IS NULL ORDER BY "USER"."user_id" LIMIT 1
+
+2026/12/10 03:03:48 [31;1mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/user_repository.go:59 [35;1mrecord not found
+[0m[33m[1.021ms] [34;1m[rows:0][0m SELECT * FROM "USER" WHERE "USER"."user_email" = 'b_runmxghxxet_A7_4hphgz@test.local' AND "USER"."deletedAt" IS NULL ORDER BY "USER"."user_id" LIMIT 1
+a8a_runmxghxxet_A8_xlm2u7@test.local  is  online (conn= zALG3NqlEeihKwAAAAAAAAAV )
+a8b_runmxghxxet_A8_xlm2u7@test.local  is  online (conn= kshnMlhQc6eO2AAAAAAAAAAU )
+
+2026/12/10 03:03:48 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.531ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='cf98f193-67c7-4f31-a2c5-3690597b1ec8',"updatedAt"='2026-12-09 19:03:48.889' WHERE "ROOM"."room_id" = '10fffde7-58dd-4a4d-b4ac-44aa1a2c21da' AND "ROOM"."deletedAt" IS NULL
+a8a_runmxghxxet_A8_xlm2u7@test.local  disconnected (conn= zALG3NqlEeihKwAAAAAAAAAV )
+a8a_runmxghxxet_A8_xlm2u7@test.local  is offline (last connection closed, conn= zALG3NqlEeihKwAAAAAAAAAV )
+a_runmxghxxet_A1_fwx660@test.local  disconnected (conn= yW6Gkf6ZmdWgZgAAAAAAAAAI )
+a_runmxghxxet_A1_fwx660@test.local  is offline (last connection closed, conn= yW6Gkf6ZmdWgZgAAAAAAAAAI )
+b_runmxghxxet_A1_fwx660@test.local  disconnected (conn= Jj3MsrILW_uJaQAAAAAAAAAJ )
+mon_runmxghxxet_A3_jx6oep@test.local  disconnected (conn= HaIxlFil3Ahi8QAAAAAAAAAL )
+mon_runmxghxxet_A3_jx6oep@test.local  is offline (last connection closed, conn= HaIxlFil3Ahi8QAAAAAAAAAL )
+b_runmxghxxet_A1_fwx660@test.local  is offline (last connection closed, conn= Jj3MsrILW_uJaQAAAAAAAAAJ )
+a8b_runmxghxxet_A8_xlm2u7@test.local  disconnected (conn= kshnMlhQc6eO2AAAAAAAAAAU )
+a8b_runmxghxxet_A8_xlm2u7@test.local  is offline (last connection closed, conn= kshnMlhQc6eO2AAAAAAAAAAU )
+b_runmxgi0d1h_A1_qs255g@test.local  is  online (conn= KfZt9OtysO9zaAAAAAAAAAAY )
+a_runmxgi0d1h_A1_qs255g@test.local  is  online (conn= OvJjDFwcr1JyyQAAAAAAAAAZ )
+
+2026/12/10 03:05:36 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.517ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6a4a4243-f50b-4ad1-a379-79eadb3c6d94',"updatedAt"='2026-12-09 19:05:36.521' WHERE "ROOM"."room_id" = '1a8278ea-aa48-4ba0-86f1-27f2da731f23' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:05:36 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.522ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='2566470e-b667-4a15-a498-4b9f40127799',"updatedAt"='2026-12-09 19:05:36.525' WHERE "ROOM"."room_id" = '1a8278ea-aa48-4ba0-86f1-27f2da731f23' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:05:36 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.558ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='ca6d82c0-6e09-4396-b049-0fa12a984ee1',"updatedAt"='2026-12-09 19:05:36.529' WHERE "ROOM"."room_id" = '1a8278ea-aa48-4ba0-86f1-27f2da731f23' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:05:36 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.000ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='93eed895-12a1-48d8-8498-312488af0b20',"updatedAt"='2026-12-09 19:05:36.533' WHERE "ROOM"."room_id" = '1a8278ea-aa48-4ba0-86f1-27f2da731f23' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:05:36 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.521ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='afc321cd-1808-46f9-96a3-94f5899e53ed',"updatedAt"='2026-12-09 19:05:36.537' WHERE "ROOM"."room_id" = '1a8278ea-aa48-4ba0-86f1-27f2da731f23' AND "ROOM"."deletedAt" IS NULL
+a_runmxgi0d1h_A1_qs255g@test.local  disconnected (conn= OvJjDFwcr1JyyQAAAAAAAAAZ )
+b_runmxgi0d1h_A1_qs255g@test.local  disconnected (conn= KfZt9OtysO9zaAAAAAAAAAAY )
+a_runmxgi0d1h_A1_qs255g@test.local  is offline (last connection closed, conn= OvJjDFwcr1JyyQAAAAAAAAAZ )
+b_runmxgi0d1h_A1_qs255g@test.local  is offline (last connection closed, conn= KfZt9OtysO9zaAAAAAAAAAAY )
+b_runmxgi0d1h_A2_z8g45e@test.local  is  online (conn= iaWiEfytEadaAwAAAAAAAAAc )
+a_runmxgi0d1h_A2_z8g45e@test.local  is  online (conn= gcruhgxVqjn3rAAAAAAAAAAd )
+
+2026/12/10 03:06:35 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.058ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='3fcac4c3-fae5-4699-a4ac-fc2451d988d0',"updatedAt"='2026-12-09 19:06:35.265' WHERE "ROOM"."room_id" = '4a9ca21b-ee7a-4af1-996f-ea134b8ff121' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:35 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.036ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='f591fdad-03e6-45d3-9978-569967e8a55b',"updatedAt"='2026-12-09 19:06:35.269' WHERE "ROOM"."room_id" = '4a9ca21b-ee7a-4af1-996f-ea134b8ff121' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:35 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.514ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='7f92a301-0693-4131-bb82-77a64c402b90',"updatedAt"='2026-12-09 19:06:35.275' WHERE "ROOM"."room_id" = '4a9ca21b-ee7a-4af1-996f-ea134b8ff121' AND "ROOM"."deletedAt" IS NULL
+mon_runmxgi0d1h_A3_a26d7c@test.local  is  online (conn= SitIplhxiEnT2wAAAAAAAAAf )
+multi_runmxgi0d1h_A3_a26d7c@test.local  is  online (conn= GriEYvVin-P9HQAAAAAAAAAh )
+multi_runmxgi0d1h_A3_a26d7c@test.local  is  online (conn= 0XcAnP6A-kDhRQAAAAAAAAAj )
+multi_runmxgi0d1h_A3_a26d7c@test.local  is  online (conn= yUtDi4ILDvaexwAAAAAAAAAl )
+multi_runmxgi0d1h_A3_a26d7c@test.local  disconnected (conn= GriEYvVin-P9HQAAAAAAAAAh )
+multi_runmxgi0d1h_A3_a26d7c@test.local  still online (other connections remain, conn= GriEYvVin-P9HQAAAAAAAAAh  closed)
+multi_runmxgi0d1h_A3_a26d7c@test.local  disconnected (conn= 0XcAnP6A-kDhRQAAAAAAAAAj )
+multi_runmxgi0d1h_A3_a26d7c@test.local  still online (other connections remain, conn= 0XcAnP6A-kDhRQAAAAAAAAAj  closed)
+multi_runmxgi0d1h_A3_a26d7c@test.local  disconnected (conn= yUtDi4ILDvaexwAAAAAAAAAl )
+multi_runmxgi0d1h_A3_a26d7c@test.local  is offline (last connection closed, conn= yUtDi4ILDvaexwAAAAAAAAAl )
+b_runmxgi0d1h_A6_6mlcvk@test.local  is  online (conn= E13HPvAuMwLLEwAAAAAAAAAo )
+a_runmxgi0d1h_A6_6mlcvk@test.local  is  online (conn= MZFxYUWnCUDO0QAAAAAAAAAp )
+
+2026/12/10 03:06:49 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.513ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='cb6b7f9d-f293-45ae-aa40-f5db7d7f7bb7',"updatedAt"='2026-12-09 19:06:49.966' WHERE "ROOM"."room_id" = '1f4d314a-a2b5-4f73-af66-bafd2c945a81' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:49 [31;1mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/message_repository.go:37 [35;1mERROR: invalid input value for enum message_type: "not_a_real_type" (SQLSTATE 22P02)
+[0m[33m[0.520ms] [34;1m[rows:0][0m INSERT INTO "MESSAGE" ("message_content","sender_id","room_id","message_read_status","message_type","message_starred","deletedAt") VALUES ('A6-bogus-enum-runmxgi0d1h','uid-3cb3fa44b52073ea17a8b572','1f4d314a-a2b5-4f73-af66-bafd2c945a81','unread','not_a_real_type',false,NULL) RETURNING "message_id","createdAt","updatedAt"
+[1;31mERROR: invalid input value for enum message_type: "not_a_real_type" (SQLSTATE 22P02)[0m
+
+2026/12/10 03:06:51 [31;1mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/message_repository.go:37 [35;1mERROR: insert or update on table "MESSAGE" violates foreign key constraint "room_id" (SQLSTATE 23503)
+[0m[33m[1.042ms] [34;1m[rows:0][0m INSERT INTO "MESSAGE" ("message_content","sender_id","room_id","message_read_status","message_type","message_starred","deletedAt") VALUES ('A6-ghost-runmxgi0d1h','uid-3cb3fa44b52073ea17a8b572','11111111-2222-3333-4444-555555555555','unread','text',false,NULL) RETURNING "message_id","createdAt","updatedAt"
+[1;31mERROR: insert or update on table "MESSAGE" violates foreign key constraint "room_id" (SQLSTATE 23503)[0m
+a_runmxgi0d1h_A7_yavsl8@test.local  is  online (conn= 550prhOUX73l8wAAAAAAAAAs )
+b_runmxgi0d1h_A7_yavsl8@test.local  is  online (conn= vDKeMiAD4b5NSgAAAAAAAAAt )
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.049ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='3ae68289-7562-4c0d-99ff-e8e1925a5f44',"updatedAt"='2026-12-09 19:06:53.186' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[2.574ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='f4a84d03-4d38-47d3-8484-20c6d5a5a23d',"updatedAt"='2026-12-09 19:06:53.206' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[3.676ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6ed689ea-1a6c-47c7-b099-095add16d121',"updatedAt"='2026-12-09 19:06:53.209' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[5.199ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='02ecdd13-eecc-4111-a4e5-fe556a9a9279',"updatedAt"='2026-12-09 19:06:53.209' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.000ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='9ea1dc76-3a24-4fab-b7bf-2e59af471d95',"updatedAt"='2026-12-09 19:06:53.216' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[4.164ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='08873a57-df77-4773-89c8-b546a478a23c',"updatedAt"='2026-12-09 19:06:53.221' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[3.658ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='bdb0d9d7-e95b-440a-8fee-ae6d7e8ed178',"updatedAt"='2026-12-09 19:06:53.228' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[3.649ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='103abcfb-ca4a-4f8f-9591-6bb0ed8ca38e',"updatedAt"='2026-12-09 19:06:53.231' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.815ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='f4e6c7c8-e367-4a82-aa0e-af6815cfab66',"updatedAt"='2026-12-09 19:06:53.236' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.532ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='e137b187-6d0e-4054-9efe-bc3e21638447',"updatedAt"='2026-12-09 19:06:53.239' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[6.398ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a35690d2-e09c-49f3-8984-7f8eb3416a1b',"updatedAt"='2026-12-09 19:06:53.235' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[13.265ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='96491f01-0d89-45e9-a322-be78c6bda90b',"updatedAt"='2026-12-09 19:06:53.231' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.568ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='58cfe52c-f2b2-46d0-b432-d0402fd75f80',"updatedAt"='2026-12-09 19:06:53.244' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.034ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='edea2bb4-80ae-4c4b-96ed-84c5f0a6c324',"updatedAt"='2026-12-09 19:06:53.245' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[6.526ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='63b8a8ad-a48c-4833-90ae-adfd32d750c7',"updatedAt"='2026-12-09 19:06:53.242' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[17.595ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a30d0da6-e34f-4d0d-becb-c4cffc5c2a5b',"updatedAt"='2026-12-09 19:06:53.233' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[19.176ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='2c5487a0-67e5-43f2-a194-1d2704481e3e',"updatedAt"='2026-12-09 19:06:53.234' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[10.520ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='bf294f2b-7643-4cc9-a40e-aed2c720ebe1',"updatedAt"='2026-12-09 19:06:53.246' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[19.322ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='b5f1efe6-074a-4a0f-add8-6308cc78417f',"updatedAt"='2026-12-09 19:06:53.243' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[25.053ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='52509ac9-b78b-4bb4-a35d-4912dd5f1eb5',"updatedAt"='2026-12-09 19:06:53.24' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[26.817ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='978de266-aeed-4cf1-ab7c-5c8efd7fd896',"updatedAt"='2026-12-09 19:06:53.244' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[29.492ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='04fb7a10-0dba-4eca-ab76-22f93f40125a',"updatedAt"='2026-12-09 19:06:53.244' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[10.674ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='c377ac97-1dc7-4e68-ba4a-896590f6da3a',"updatedAt"='2026-12-09 19:06:53.264' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[4.846ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='09b46637-2ec6-4885-8530-9c91afb12fc9',"updatedAt"='2026-12-09 19:06:53.273' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[2.595ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='f4838eef-ba99-4675-bf4a-8915d57525f2',"updatedAt"='2026-12-09 19:06:53.282' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[5.184ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='2c687175-c2d5-4938-9e62-804ee7bd2c48',"updatedAt"='2026-12-09 19:06:53.282' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[11.967ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='e3471f62-178c-448d-b9d5-2bf799586b78',"updatedAt"='2026-12-09 19:06:53.278' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.585ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='e282dd47-dc11-4b65-92f0-30477f772881',"updatedAt"='2026-12-09 19:06:53.292' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[19.920ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='baf15e4f-10a0-44cd-b79e-dbe6c056f225',"updatedAt"='2026-12-09 19:06:53.277' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[11.994ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='57a8f2b5-e319-488a-9e96-95422761d4ba',"updatedAt"='2026-12-09 19:06:53.288' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[3.115ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='785cb1cb-da62-4e5d-a989-3c1fc9e2c274',"updatedAt"='2026-12-09 19:06:53.299' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[4.484ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='8bafcf51-10bb-4339-b8f3-c976533d265c',"updatedAt"='2026-12-09 19:06:53.299' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.568ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a3b90f47-cd03-4636-a207-1b6ab71e1aca',"updatedAt"='2026-12-09 19:06:53.305' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.568ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='d10041ec-56bc-4cf8-b7a6-11623b91e14f',"updatedAt"='2026-12-09 19:06:53.307' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[5.822ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='8d5c5cb9-d75c-4c4e-a5a5-d5f6f64f657b',"updatedAt"='2026-12-09 19:06:53.305' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[78.089ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='9b5916ad-3272-4fc4-9c9b-1ca032a958a7',"updatedAt"='2026-12-09 19:06:53.234' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[2.588ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='75ccdcd4-9751-4e82-8d49-f7c7bd6e7869',"updatedAt"='2026-12-09 19:06:53.311' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[33.148ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='b76a4641-7ade-4597-8305-4fd8e1c03f8c',"updatedAt"='2026-12-09 19:06:53.282' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[33.138ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='34e005ac-7bfd-4de3-a665-4ceb3f574b01',"updatedAt"='2026-12-09 19:06:53.284' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[48.403ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a1abb594-24a6-4d9e-afc7-0c0b0be47b4c',"updatedAt"='2026-12-09 19:06:53.27' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[20.219ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='28d6f119-88d3-4f52-acdc-0532d7c4801d',"updatedAt"='2026-12-09 19:06:53.3' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[18.438ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='3a8da937-c528-4338-a63b-94930fa95ec5',"updatedAt"='2026-12-09 19:06:53.303' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[21.766ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='1b86a32b-ccf8-4f8b-beef-48645683b6b7',"updatedAt"='2026-12-09 19:06:53.301' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[48.419ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='f40bfb35-4479-4bc9-92e5-0cfed8e979f2',"updatedAt"='2026-12-09 19:06:53.276' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[33.153ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='b321b271-263c-49b2-ad2a-03e612a102f0',"updatedAt"='2026-12-09 19:06:53.293' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[98.651ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='b70df0bd-51b4-4ff8-aff5-2d4a4119b3ba',"updatedAt"='2026-12-09 19:06:53.293' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[113.260ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='0e6bb94e-1099-4d40-ae72-38096295726b',"updatedAt"='2026-12-09 19:06:53.281' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[93.774ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='22871557-2ae5-4421-805b-224868164211',"updatedAt"='2026-12-09 19:06:53.303' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[92.715ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a80232c2-f6b9-491d-a33b-ce3f761f3c06',"updatedAt"='2026-12-09 19:06:53.307' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:06:53 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[109.645ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6cf6a4fb-dfbe-4125-a37e-3e1e6337665c',"updatedAt"='2026-12-09 19:06:53.292' WHERE "ROOM"."room_id" = '9a1bd379-8caa-42b6-9b5f-e0c88a0cfc39' AND "ROOM"."deletedAt" IS NULL
+a8b_runmxgi0d1h_A8_esg3za@test.local  is  online (conn= T8KnEHARWNjGcwAAAAAAAAAw )
+a8a_runmxgi0d1h_A8_esg3za@test.local  is  online (conn= JQrPM-gMkI4g1wAAAAAAAAAx )
+
+2026/12/10 03:06:54 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.520ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='66644718-68dc-4f61-91ef-8a14773b48fa',"updatedAt"='2026-12-09 19:06:54.378' WHERE "ROOM"."room_id" = 'a648241e-dd18-4d91-8e46-b864f8b1b877' AND "ROOM"."deletedAt" IS NULL
+a8a_runmxgi0d1h_A8_esg3za@test.local  disconnected (conn= JQrPM-gMkI4g1wAAAAAAAAAx )
+a8a_runmxgi0d1h_A8_esg3za@test.local  is offline (last connection closed, conn= JQrPM-gMkI4g1wAAAAAAAAAx )
+a_runmxgi0d1h_A2_z8g45e@test.local  disconnected (conn= gcruhgxVqjn3rAAAAAAAAAAd )
+a_runmxgi0d1h_A2_z8g45e@test.local  is offline (last connection closed, conn= gcruhgxVqjn3rAAAAAAAAAAd )
+b_runmxgi0d1h_A2_z8g45e@test.local  disconnected (conn= iaWiEfytEadaAwAAAAAAAAAc )
+b_runmxgi0d1h_A2_z8g45e@test.local  is offline (last connection closed, conn= iaWiEfytEadaAwAAAAAAAAAc )
+mon_runmxgi0d1h_A3_a26d7c@test.local  disconnected (conn= SitIplhxiEnT2wAAAAAAAAAf )
+mon_runmxgi0d1h_A3_a26d7c@test.local  is offline (last connection closed, conn= SitIplhxiEnT2wAAAAAAAAAf )
+a_runmxgi0d1h_A6_6mlcvk@test.local  disconnected (conn= MZFxYUWnCUDO0QAAAAAAAAAp )
+a_runmxgi0d1h_A6_6mlcvk@test.local  is offline (last connection closed, conn= MZFxYUWnCUDO0QAAAAAAAAAp )
+b_runmxgi0d1h_A6_6mlcvk@test.local  disconnected (conn= E13HPvAuMwLLEwAAAAAAAAAo )
+b_runmxgi0d1h_A6_6mlcvk@test.local  is offline (last connection closed, conn= E13HPvAuMwLLEwAAAAAAAAAo )
+a_runmxgi0d1h_A7_yavsl8@test.local  disconnected (conn= 550prhOUX73l8wAAAAAAAAAs )
+a_runmxgi0d1h_A7_yavsl8@test.local  is offline (last connection closed, conn= 550prhOUX73l8wAAAAAAAAAs )
+b_runmxgi0d1h_A7_yavsl8@test.local  disconnected (conn= vDKeMiAD4b5NSgAAAAAAAAAt )
+b_runmxgi0d1h_A7_yavsl8@test.local  is offline (last connection closed, conn= vDKeMiAD4b5NSgAAAAAAAAAt )
+a8b_runmxgi0d1h_A8_esg3za@test.local  disconnected (conn= T8KnEHARWNjGcwAAAAAAAAAw )
+a8b_runmxgi0d1h_A8_esg3za@test.local  is offline (last connection closed, conn= T8KnEHARWNjGcwAAAAAAAAAw )
+b_repeat1-030812_A1_iyx8na@test.local  is  online (conn= GOOHi8wfwsgBGAAAAAAAAAA0 )
+a_repeat1-030812_A1_iyx8na@test.local  is  online (conn= UOJHCdDgvsPSMwAAAAAAAAA1 )
+
+2026/12/10 03:08:17 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.515ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='d87054a8-51ac-4459-8ec8-c805c55bc24d',"updatedAt"='2026-12-09 19:08:17.217' WHERE "ROOM"."room_id" = 'c28b6c05-7f1e-4ff2-9823-6cedfedb1b6e' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:17 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.519ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='5de8cb6c-2f72-469a-b8c4-b119a539ec60',"updatedAt"='2026-12-09 19:08:17.222' WHERE "ROOM"."room_id" = 'c28b6c05-7f1e-4ff2-9823-6cedfedb1b6e' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:17 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.005ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='5b7e988e-b10f-4bc3-a443-4ecb5547ffe4',"updatedAt"='2026-12-09 19:08:17.226' WHERE "ROOM"."room_id" = 'c28b6c05-7f1e-4ff2-9823-6cedfedb1b6e' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:17 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.515ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='3df0e638-588d-44f8-9fe1-ac1115bbdd1a',"updatedAt"='2026-12-09 19:08:17.231' WHERE "ROOM"."room_id" = 'c28b6c05-7f1e-4ff2-9823-6cedfedb1b6e' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:17 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.540ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a47ba8b1-cf04-4f41-ac0d-e7b139215f38',"updatedAt"='2026-12-09 19:08:17.235' WHERE "ROOM"."room_id" = 'c28b6c05-7f1e-4ff2-9823-6cedfedb1b6e' AND "ROOM"."deletedAt" IS NULL
+a_repeat1-030812_A2_r5pvid@test.local  is  online (conn= E9f8c9za1KKMAgAAAAAAAAA4 )
+b_repeat1-030812_A1_iyx8na@test.local  disconnected (conn= GOOHi8wfwsgBGAAAAAAAAAA0 )
+b_repeat1-030812_A1_iyx8na@test.local  is offline (last connection closed, conn= GOOHi8wfwsgBGAAAAAAAAAA0 )
+a_repeat1-030812_A1_iyx8na@test.local  disconnected (conn= UOJHCdDgvsPSMwAAAAAAAAA1 )
+a_repeat1-030812_A1_iyx8na@test.local  is offline (last connection closed, conn= UOJHCdDgvsPSMwAAAAAAAAA1 )
+b_repeat2-030817_A1_b0rd67@test.local  is  online (conn= SufhwAaGr_IdrgAAAAAAAAA8 )
+a_repeat2-030817_A1_b0rd67@test.local  is  online (conn= gD1ZOP-Zk5-nnwAAAAAAAAA7 )
+
+2026/12/10 03:08:18 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.514ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='38675a0d-493d-4aaa-b423-5efe97defe87',"updatedAt"='2026-12-09 19:08:18.465' WHERE "ROOM"."room_id" = '41832751-296a-43fc-881a-03da3aa34925' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:18 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.006ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='38be9ccb-1cd3-4a10-82a2-bfba323962eb',"updatedAt"='2026-12-09 19:08:18.468' WHERE "ROOM"."room_id" = '41832751-296a-43fc-881a-03da3aa34925' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:18 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.514ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='e3ce3c8a-6894-41c7-8376-bc0ec433affc',"updatedAt"='2026-12-09 19:08:18.472' WHERE "ROOM"."room_id" = '41832751-296a-43fc-881a-03da3aa34925' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:18 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.510ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='3d0f2b68-8baf-40f6-be51-886b481c7464',"updatedAt"='2026-12-09 19:08:18.475' WHERE "ROOM"."room_id" = '41832751-296a-43fc-881a-03da3aa34925' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:18 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.000ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='c53251b5-ed89-4c39-bbb8-547dd7b6d43f',"updatedAt"='2026-12-09 19:08:18.478' WHERE "ROOM"."room_id" = '41832751-296a-43fc-881a-03da3aa34925' AND "ROOM"."deletedAt" IS NULL
+a_repeat2-030817_A2_hk5m6c@test.local  is  online (conn= owou_i1rxLTqqAAAAAAAAAA_ )
+b_repeat2-030817_A2_hk5m6c@test.local  is  online (conn= zcq6hlq6Vmc43AAAAAAAAABA )
+
+2026/12/10 03:08:19 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.522ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='5b089dd2-b39a-43a1-9602-9198f2bf960a',"updatedAt"='2026-12-09 19:08:19.382' WHERE "ROOM"."room_id" = 'e7fd7fb9-61aa-4e48-8c75-a9c5306236b4' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:19 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.513ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='ac3a82d3-6739-48e3-b89c-b2b899f63e98',"updatedAt"='2026-12-09 19:08:19.386' WHERE "ROOM"."room_id" = 'e7fd7fb9-61aa-4e48-8c75-a9c5306236b4' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:19 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.000ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='222c6fca-161d-43f3-ba73-390ee8a47335',"updatedAt"='2026-12-09 19:08:19.39' WHERE "ROOM"."room_id" = 'e7fd7fb9-61aa-4e48-8c75-a9c5306236b4' AND "ROOM"."deletedAt" IS NULL
+mon_repeat2-030817_A3_fuy24e@test.local  is  online (conn= JPzSmK2WBZ7vBwAAAAAAAABC )
+multi_repeat2-030817_A3_fuy24e@test.local  is  online (conn= v8Ve2M98j3dpawAAAAAAAABE )
+multi_repeat2-030817_A3_fuy24e@test.local  is  online (conn= dKLKwFpoMz6uuQAAAAAAAABG )
+multi_repeat2-030817_A3_fuy24e@test.local  is  online (conn= jyWSs1LkTQoqQwAAAAAAAABI )
+multi_repeat2-030817_A3_fuy24e@test.local  disconnected (conn= v8Ve2M98j3dpawAAAAAAAABE )
+multi_repeat2-030817_A3_fuy24e@test.local  still online (other connections remain, conn= v8Ve2M98j3dpawAAAAAAAABE  closed)
+multi_repeat2-030817_A3_fuy24e@test.local  disconnected (conn= dKLKwFpoMz6uuQAAAAAAAABG )
+multi_repeat2-030817_A3_fuy24e@test.local  still online (other connections remain, conn= dKLKwFpoMz6uuQAAAAAAAABG  closed)
+multi_repeat2-030817_A3_fuy24e@test.local  disconnected (conn= jyWSs1LkTQoqQwAAAAAAAABI )
+multi_repeat2-030817_A3_fuy24e@test.local  is offline (last connection closed, conn= jyWSs1LkTQoqQwAAAAAAAABI )
+a_repeat2-030817_A6_gg8a0d@test.local  is  online (conn= IrzjQMg1gQ9DggAAAAAAAABL )
+b_repeat2-030817_A6_gg8a0d@test.local  is  online (conn= XpG9FcG6ZFC9fwAAAAAAAABM )
+
+2026/12/10 03:08:22 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.516ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='95537881-f9de-4d19-8af0-aab2fe1132f0',"updatedAt"='2026-12-09 19:08:22.756' WHERE "ROOM"."room_id" = 'db054d02-a3d0-428e-98b2-16940dd206b8' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:22 [31;1mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/message_repository.go:37 [35;1mERROR: invalid input value for enum message_type: "not_a_real_type" (SQLSTATE 22P02)
+[0m[33m[0.514ms] [34;1m[rows:0][0m INSERT INTO "MESSAGE" ("message_content","sender_id","room_id","message_read_status","message_type","message_starred","deletedAt") VALUES ('A6-bogus-enum-repeat2-030817','uid-70ba051171787018ac59be5a','db054d02-a3d0-428e-98b2-16940dd206b8','unread','not_a_real_type',false,NULL) RETURNING "message_id","createdAt","updatedAt"
+[1;31mERROR: invalid input value for enum message_type: "not_a_real_type" (SQLSTATE 22P02)[0m
+
+2026/12/10 03:08:23 [31;1mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/message_repository.go:37 [35;1mERROR: insert or update on table "MESSAGE" violates foreign key constraint "room_id" (SQLSTATE 23503)
+[0m[33m[1.027ms] [34;1m[rows:0][0m INSERT INTO "MESSAGE" ("message_content","sender_id","room_id","message_read_status","message_type","message_starred","deletedAt") VALUES ('A6-ghost-repeat2-030817','uid-70ba051171787018ac59be5a','11111111-2222-3333-4444-555555555555','unread','text',false,NULL) RETURNING "message_id","createdAt","updatedAt"
+[1;31mERROR: insert or update on table "MESSAGE" violates foreign key constraint "room_id" (SQLSTATE 23503)[0m
+a_repeat2-030817_A7_49ewxi@test.local  is  online (conn= eH7D-5RiSHO9PgAAAAAAAABP )
+b_repeat2-030817_A7_49ewxi@test.local  is  online (conn= gNHLQk48S-sT3wAAAAAAAABQ )
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.037ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a0b05f2c-791c-4335-953c-79c343b1cd26',"updatedAt"='2026-12-09 19:08:24.237' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.073ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='c8e0c53f-347e-432a-b6d7-700ec2446aec',"updatedAt"='2026-12-09 19:08:24.241' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.514ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='3e30693f-5f79-4b44-8a0e-e4135fcbb176',"updatedAt"='2026-12-09 19:08:24.243' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.041ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='1b42e421-8f32-4fdf-af2c-6f386ac986c4',"updatedAt"='2026-12-09 19:08:24.255' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[3.075ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='f74d0d94-3bd8-486e-b057-a7bf2ed11867',"updatedAt"='2026-12-09 19:08:24.256' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[2.059ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='35820aed-518e-48ba-99de-74598de63be5',"updatedAt"='2026-12-09 19:08:24.267' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[3.539ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='8672400d-d89b-41e8-8fe6-eb16d633184d',"updatedAt"='2026-12-09 19:08:24.269' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[3.609ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6f468ec6-7c77-4816-9a40-2b9ed85c3aea',"updatedAt"='2026-12-09 19:08:24.279' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[6.498ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='b3a45472-fe5c-4e97-be25-31a0515a9a0c',"updatedAt"='2026-12-09 19:08:24.281' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[9.606ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='68b33e98-919c-4a16-a08a-a15ea3cf9d83',"updatedAt"='2026-12-09 19:08:24.287' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.593ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='752b6e38-9ffa-4cae-baab-656d4f637298',"updatedAt"='2026-12-09 19:08:24.3' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[5.663ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='836c92a5-457c-46e6-b301-d150f447dc09',"updatedAt"='2026-12-09 19:08:24.3' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[2.217ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='ccf0c8de-3f3a-423f-bbc5-a81586b25b28',"updatedAt"='2026-12-09 19:08:24.308' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[32.962ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='dc201717-9587-4b1e-a45a-f78f45a53812',"updatedAt"='2026-12-09 19:08:24.291' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[6.218ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='b1db1907-adaf-4bdb-b4cb-2b684c04dcba',"updatedAt"='2026-12-09 19:08:24.328' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[14.327ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='45c801f1-d681-4ddc-9ce6-b442a0d17100',"updatedAt"='2026-12-09 19:08:24.329' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[63.245ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6f30b93b-7844-4d7a-86a9-f673922a0b72',"updatedAt"='2026-12-09 19:08:24.301' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[39.910ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='8c44b5b0-e9d1-4252-ad8d-303bed146d7d',"updatedAt"='2026-12-09 19:08:24.335' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[3.621ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='971b8949-c5b4-415b-a288-1d348244fa20',"updatedAt"='2026-12-09 19:08:24.376' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[7.291ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='58d68d70-c81d-4037-88a5-c0b8b3697f4f',"updatedAt"='2026-12-09 19:08:24.397' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[17.593ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='26142348-960e-49a6-b68b-308228259869',"updatedAt"='2026-12-09 19:08:24.39' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[11.861ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='06a351b5-7c89-4c22-8635-eedce3502969',"updatedAt"='2026-12-09 19:08:24.398' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[5.098ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='5f5c42bf-b7a3-44fa-aa69-5f5e8450a6a1',"updatedAt"='2026-12-09 19:08:24.408' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[117.019ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='42887c5c-1a16-49fc-a90e-f22e937c423c',"updatedAt"='2026-12-09 19:08:24.3' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[9.094ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='b72bea84-fd9b-46c9-ae70-0bb1e3c7d62d',"updatedAt"='2026-12-09 19:08:24.411' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[56.559ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='c40a5927-f209-46f2-bb73-2e5d8d5333d5',"updatedAt"='2026-12-09 19:08:24.367' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[50.395ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='9b95c374-6407-4712-b3a9-d4e88d8c177c',"updatedAt"='2026-12-09 19:08:24.375' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[51.434ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='fc84f0a3-ed2e-4a0d-9409-e7d41729eaf9',"updatedAt"='2026-12-09 19:08:24.376' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[70.998ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='98bbfdbe-93da-4d18-9012-b8f1a4537ac0',"updatedAt"='2026-12-09 19:08:24.359' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[109.821ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='dff97d90-ef16-4c58-91c5-64f9cd8b5264',"updatedAt"='2026-12-09 19:08:24.323' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[46.211ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='4d64daee-e4d8-4032-8687-77dae0e47e81',"updatedAt"='2026-12-09 19:08:24.388' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[28.662ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='c3107f3f-9160-4b8e-9f82-d592d73efe0e',"updatedAt"='2026-12-09 19:08:24.408' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[104.697ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a824b6b2-bb8a-4f6a-bd7c-7a21d2d220e6',"updatedAt"='2026-12-09 19:08:24.335' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[35.346ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6a59c46b-c090-4f3b-bf47-24a6d11f7188',"updatedAt"='2026-12-09 19:08:24.405' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[122.221ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a52faa21-4e38-427c-9e95-f697d5eece0e',"updatedAt"='2026-12-09 19:08:24.323' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[43.202ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='80b6e108-a8e8-4f0d-b6ea-02773cbbb670',"updatedAt"='2026-12-09 19:08:24.402' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[81.684ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='b426d4a2-d7d0-4b7c-b60e-b3ff866c68be',"updatedAt"='2026-12-09 19:08:24.366' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[85.839ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='e9ab5f17-1865-4021-a420-99671007c1a8',"updatedAt"='2026-12-09 19:08:24.364' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[105.213ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='cff609d5-04f9-49fe-a50a-bd4b5343eb2b',"updatedAt"='2026-12-09 19:08:24.347' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[88.433ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='53fca71d-015b-487d-9792-58b56bd3489f',"updatedAt"='2026-12-09 19:08:24.366' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[44.647ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='71f18b78-07a0-40b5-a721-4a7cca919564',"updatedAt"='2026-12-09 19:08:24.411' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[53.285ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='cf3a311b-98d9-4b4c-9144-9196f8e8f1ff',"updatedAt"='2026-12-09 19:08:24.405' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[107.650ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='0cb674e5-0bd0-44d2-8924-e49a5184574c',"updatedAt"='2026-12-09 19:08:24.352' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[107.120ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='d7314318-6869-40ba-8f2e-6f2aab6584d4',"updatedAt"='2026-12-09 19:08:24.355' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[159.016ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='d708662a-ab37-4546-9b5a-94de49fb572f',"updatedAt"='2026-12-09 19:08:24.305' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[93.086ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='aa8f0eea-7734-496f-a9be-d75275feb763',"updatedAt"='2026-12-09 19:08:24.373' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[93.137ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='b70924c4-ab84-4c41-adc4-96b31a6425ac',"updatedAt"='2026-12-09 19:08:24.375' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[84.372ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='9fa518ec-6c27-48e8-818f-0eadcb78c78f',"updatedAt"='2026-12-09 19:08:24.386' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[62.723ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='893d2a17-eff7-4481-8dbb-a531c77d3312',"updatedAt"='2026-12-09 19:08:24.41' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:24 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[119.456ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='e3b796a6-2056-402e-83f5-c8e8ebcc3e67',"updatedAt"='2026-12-09 19:08:24.355' WHERE "ROOM"."room_id" = 'b1c3b4d5-a835-4f7d-a5a5-38b7a3395f84' AND "ROOM"."deletedAt" IS NULL
+a8b_repeat2-030817_A8_wq7rht@test.local  is  online (conn= aF8bMoDPIn7nUQAAAAAAAABT )
+a8a_repeat2-030817_A8_wq7rht@test.local  is  online (conn= 7UsKaO7F4zCM2QAAAAAAAABU )
+
+2026/12/10 03:08:25 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.519ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='aca5843e-8285-4bb6-afc7-16508d1dc5c7',"updatedAt"='2026-12-09 19:08:25.423' WHERE "ROOM"."room_id" = 'f1d4f0de-e578-4ed8-8e0e-54053b1cb7ee' AND "ROOM"."deletedAt" IS NULL
+a8a_repeat2-030817_A8_wq7rht@test.local  disconnected (conn= 7UsKaO7F4zCM2QAAAAAAAABU )
+a8a_repeat2-030817_A8_wq7rht@test.local  is offline (last connection closed, conn= 7UsKaO7F4zCM2QAAAAAAAABU )
+b_repeat2-030817_A1_b0rd67@test.local  disconnected (conn= SufhwAaGr_IdrgAAAAAAAAA8 )
+b_repeat2-030817_A1_b0rd67@test.local  is offline (last connection closed, conn= SufhwAaGr_IdrgAAAAAAAAA8 )
+a_repeat2-030817_A1_b0rd67@test.local  disconnected (conn= gD1ZOP-Zk5-nnwAAAAAAAAA7 )
+mon_repeat2-030817_A3_fuy24e@test.local  disconnected (conn= JPzSmK2WBZ7vBwAAAAAAAABC )
+b_repeat2-030817_A2_hk5m6c@test.local  disconnected (conn= zcq6hlq6Vmc43AAAAAAAAABA )
+a_repeat2-030817_A6_gg8a0d@test.local  disconnected (conn= IrzjQMg1gQ9DggAAAAAAAABL )
+a_repeat2-030817_A2_hk5m6c@test.local  disconnected (conn= owou_i1rxLTqqAAAAAAAAAA_ )
+a_repeat2-030817_A1_b0rd67@test.local  is offline (last connection closed, conn= gD1ZOP-Zk5-nnwAAAAAAAAA7 )
+mon_repeat2-030817_A3_fuy24e@test.local  is offline (last connection closed, conn= JPzSmK2WBZ7vBwAAAAAAAABC )
+a_repeat2-030817_A7_49ewxi@test.local  disconnected (conn= eH7D-5RiSHO9PgAAAAAAAABP )
+b_repeat2-030817_A6_gg8a0d@test.local  disconnected (conn= XpG9FcG6ZFC9fwAAAAAAAABM )
+b_repeat2-030817_A7_49ewxi@test.local  disconnected (conn= gNHLQk48S-sT3wAAAAAAAABQ )
+b_repeat2-030817_A2_hk5m6c@test.local  is offline (last connection closed, conn= zcq6hlq6Vmc43AAAAAAAAABA )
+a8b_repeat2-030817_A8_wq7rht@test.local  disconnected (conn= aF8bMoDPIn7nUQAAAAAAAABT )
+a_repeat2-030817_A6_gg8a0d@test.local  is offline (last connection closed, conn= IrzjQMg1gQ9DggAAAAAAAABL )
+a_repeat2-030817_A2_hk5m6c@test.local  is offline (last connection closed, conn= owou_i1rxLTqqAAAAAAAAAA_ )
+a_repeat2-030817_A7_49ewxi@test.local  is offline (last connection closed, conn= eH7D-5RiSHO9PgAAAAAAAABP )
+b_repeat2-030817_A6_gg8a0d@test.local  is offline (last connection closed, conn= XpG9FcG6ZFC9fwAAAAAAAABM )
+b_repeat2-030817_A7_49ewxi@test.local  is offline (last connection closed, conn= gNHLQk48S-sT3wAAAAAAAABQ )
+a8b_repeat2-030817_A8_wq7rht@test.local  is offline (last connection closed, conn= aF8bMoDPIn7nUQAAAAAAAABT )
+a_repeat3-030826_A1_i5uok5@test.local  is  online (conn= BV7rPHENR19emgAAAAAAAABX )
+b_repeat3-030826_A1_i5uok5@test.local  is  online (conn= MKRQP5oBnB707gAAAAAAAABY )
+
+2026/12/10 03:08:27 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.510ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6b481ecc-4601-4d52-a270-912a7b56dd80',"updatedAt"='2026-12-09 19:08:27.134' WHERE "ROOM"."room_id" = '80fc752f-93aa-4919-b960-0d60e02d886c' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:27 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.503ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='3a3b6846-0da3-4eeb-8d3d-bf06abfc576a',"updatedAt"='2026-12-09 19:08:27.142' WHERE "ROOM"."room_id" = '80fc752f-93aa-4919-b960-0d60e02d886c' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:27 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.024ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='7f19e4aa-3581-435c-a34d-49deda276b63',"updatedAt"='2026-12-09 19:08:27.148' WHERE "ROOM"."room_id" = '80fc752f-93aa-4919-b960-0d60e02d886c' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:27 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.539ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='13b66280-21a0-4194-bb8f-7c1a7d88c1c2',"updatedAt"='2026-12-09 19:08:27.154' WHERE "ROOM"."room_id" = '80fc752f-93aa-4919-b960-0d60e02d886c' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:27 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.020ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a1473757-425d-45eb-8366-cd3597061f1c',"updatedAt"='2026-12-09 19:08:27.164' WHERE "ROOM"."room_id" = '80fc752f-93aa-4919-b960-0d60e02d886c' AND "ROOM"."deletedAt" IS NULL
+a_repeat3-030826_A2_1oxu7y@test.local  is  online (conn= izUnyj6f-w01FgAAAAAAAABb )
+b_repeat3-030826_A2_1oxu7y@test.local  is  online (conn= lK28bfCKhrAoUQAAAAAAAABc )
+
+2026/12/10 03:08:28 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.076ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='f8223eb4-9970-4371-846b-b85f55e9a62d',"updatedAt"='2026-12-09 19:08:28.194' WHERE "ROOM"."room_id" = 'bb7d79f2-72c4-4ffe-bf7f-7b6c2d79448a' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:28 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.025ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='accb8c1f-d3ea-4f96-bc6a-dbb0194b9099',"updatedAt"='2026-12-09 19:08:28.203' WHERE "ROOM"."room_id" = 'bb7d79f2-72c4-4ffe-bf7f-7b6c2d79448a' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:28 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[1.506ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='f59b9f7e-c471-4205-ac61-708a63f6cefd',"updatedAt"='2026-12-09 19:08:28.209' WHERE "ROOM"."room_id" = 'bb7d79f2-72c4-4ffe-bf7f-7b6c2d79448a' AND "ROOM"."deletedAt" IS NULL
+mon_repeat3-030826_A3_51r2xr@test.local  is  online (conn= IAwa5jg7cyQV_QAAAAAAAABe )
+multi_repeat3-030826_A3_51r2xr@test.local  is  online (conn= wONs_ZAkZVf2TwAAAAAAAABg )
+multi_repeat3-030826_A3_51r2xr@test.local  is  online (conn= fZdzuf0ez4bxLwAAAAAAAABi )
+multi_repeat3-030826_A3_51r2xr@test.local  is  online (conn= labvxe67DFM2GAAAAAAAAABk )
+multi_repeat3-030826_A3_51r2xr@test.local  disconnected (conn= wONs_ZAkZVf2TwAAAAAAAABg )
+multi_repeat3-030826_A3_51r2xr@test.local  still online (other connections remain, conn= wONs_ZAkZVf2TwAAAAAAAABg  closed)
+multi_repeat3-030826_A3_51r2xr@test.local  disconnected (conn= fZdzuf0ez4bxLwAAAAAAAABi )
+multi_repeat3-030826_A3_51r2xr@test.local  still online (other connections remain, conn= fZdzuf0ez4bxLwAAAAAAAABi  closed)
+multi_repeat3-030826_A3_51r2xr@test.local  disconnected (conn= labvxe67DFM2GAAAAAAAAABk )
+multi_repeat3-030826_A3_51r2xr@test.local  is offline (last connection closed, conn= labvxe67DFM2GAAAAAAAAABk )
+a_repeat3-030826_A6_7l1d55@test.local  is  online (conn= oJgp-0TndYY08AAAAAAAAABo )
+b_repeat3-030826_A6_7l1d55@test.local  is  online (conn= C6IsyCvnHa_OcAAAAAAAAABn )
+
+2026/12/10 03:08:31 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.509ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='9822e341-1b15-4de9-9735-b29d7eca49ad',"updatedAt"='2026-12-09 19:08:31.802' WHERE "ROOM"."room_id" = '1dc50067-8fa7-41c5-833b-1356af85ed02' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:31 [31;1mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/message_repository.go:37 [35;1mERROR: invalid input value for enum message_type: "not_a_real_type" (SQLSTATE 22P02)
+[0m[33m[1.024ms] [34;1m[rows:0][0m INSERT INTO "MESSAGE" ("message_content","sender_id","room_id","message_read_status","message_type","message_starred","deletedAt") VALUES ('A6-bogus-enum-repeat3-030826','uid-d22af643e343999a6980d5cd','1dc50067-8fa7-41c5-833b-1356af85ed02','unread','not_a_real_type',false,NULL) RETURNING "message_id","createdAt","updatedAt"
+[1;31mERROR: invalid input value for enum message_type: "not_a_real_type" (SQLSTATE 22P02)[0m
+
+2026/12/10 03:08:32 [31;1mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/message_repository.go:37 [35;1mERROR: insert or update on table "MESSAGE" violates foreign key constraint "room_id" (SQLSTATE 23503)
+[0m[33m[0.509ms] [34;1m[rows:0][0m INSERT INTO "MESSAGE" ("message_content","sender_id","room_id","message_read_status","message_type","message_starred","deletedAt") VALUES ('A6-ghost-repeat3-030826','uid-d22af643e343999a6980d5cd','11111111-2222-3333-4444-555555555555','unread','text',false,NULL) RETURNING "message_id","createdAt","updatedAt"
+[1;31mERROR: insert or update on table "MESSAGE" violates foreign key constraint "room_id" (SQLSTATE 23503)[0m
+a_repeat3-030826_A7_r9dpab@test.local  is  online (conn= Llcf5bC8DvvzggAAAAAAAABr )
+b_repeat3-030826_A7_r9dpab@test.local  is  online (conn= WfjWsuV62v5kkQAAAAAAAABs )
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.521ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6b569282-c631-479f-aef0-c36c08b30625',"updatedAt"='2026-12-09 19:08:33.468' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[3.718ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='1182ba74-e413-477f-b00c-81eb7b43d9fe',"updatedAt"='2026-12-09 19:08:33.468' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.000ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='9363e90d-c559-44f3-84ae-8311db43400b',"updatedAt"='2026-12-09 19:08:33.481' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.506ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='2eb4bc1a-0b5d-4b74-a5f3-b0200230fb6c',"updatedAt"='2026-12-09 19:08:33.487' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[3.340ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='0f0fae12-441b-479b-860f-92dcadac304f',"updatedAt"='2026-12-09 19:08:33.491' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[4.685ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='0d573d22-5907-4ddb-be0e-7fb1edd18f88',"updatedAt"='2026-12-09 19:08:33.498' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[2.591ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='91530af2-5f7f-4bef-825a-f7f0889221c3',"updatedAt"='2026-12-09 19:08:33.505' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[2.117ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='0dceffe6-172f-41a6-a404-3373b372fe2c',"updatedAt"='2026-12-09 19:08:33.511' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[18.869ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a4afa2b4-07cb-41bc-8803-05828f773de7',"updatedAt"='2026-12-09 19:08:33.501' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[14.530ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='c6f41fc0-96bb-42cc-babb-6707aee10f4a',"updatedAt"='2026-12-09 19:08:33.52' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[24.513ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='e59cd31c-ce95-4524-8d78-580a4b33d7a4',"updatedAt"='2026-12-09 19:08:33.525' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[15.321ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='d2c09869-0320-409a-acc5-ddb82287695e',"updatedAt"='2026-12-09 19:08:33.544' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[3.170ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='131184e0-86f5-44dd-bfcc-3ae8f1c83631',"updatedAt"='2026-12-09 19:08:33.568' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[32.700ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='4f11bc5e-ac87-426a-8138-db3bda1bef70',"updatedAt"='2026-12-09 19:08:33.543' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[38.984ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='30ef8455-00c2-4693-ab6f-5cc927b99b26',"updatedAt"='2026-12-09 19:08:33.544' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[59.954ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='02c4452a-8bec-4fc8-abb3-856aa2db32cc',"updatedAt"='2026-12-09 19:08:33.525' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[29.915ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='d970264e-9152-49d5-824b-1e78523be4b9',"updatedAt"='2026-12-09 19:08:33.562' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[7.765ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='9550ca3b-3cf4-40b9-ac49-cd2490eef7bc',"updatedAt"='2026-12-09 19:08:33.587' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[57.743ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='5b78a0e3-eba6-48fa-a1ad-fdd254d0c46c',"updatedAt"='2026-12-09 19:08:33.54' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[7.930ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='713c89c8-db9a-4b81-8269-f378067b795e',"updatedAt"='2026-12-09 19:08:33.595' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[20.392ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='371ad6c0-3a87-43c5-83a0-5672d73dde79',"updatedAt"='2026-12-09 19:08:33.584' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[53.480ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='0d669292-2117-496c-941a-97ee9c87450b',"updatedAt"='2026-12-09 19:08:33.553' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[32.840ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='32ddbfca-a9b5-4309-a729-56bae009aeb3',"updatedAt"='2026-12-09 19:08:33.576' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[68.643ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='a4c81424-5e9e-4995-bb5a-b9700c201357',"updatedAt"='2026-12-09 19:08:33.542' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[62.302ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='7ddc09bb-c096-4ad0-91dc-eafdc8dd553d',"updatedAt"='2026-12-09 19:08:33.55' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[13.969ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='50f89e55-b34f-4ffc-973a-facd58147834',"updatedAt"='2026-12-09 19:08:33.601' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[102.565ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='c7df4d09-39fa-4a9c-8a07-30158e038740',"updatedAt"='2026-12-09 19:08:33.516' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[39.101ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='74532aba-9345-4c7e-89b0-09636fc2bca4',"updatedAt"='2026-12-09 19:08:33.581' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[34.241ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='203f0f62-5b97-41b8-a905-43c2e9a7f140',"updatedAt"='2026-12-09 19:08:33.589' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[57.307ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='019d172e-b795-46bf-ad33-a6be8e166470',"updatedAt"='2026-12-09 19:08:33.568' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[37.857ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='756c5bf5-feee-4687-8d69-e7639973ab3f',"updatedAt"='2026-12-09 19:08:33.589' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[116.298ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='4e099c19-276c-4729-ab1d-34679f9e6a67',"updatedAt"='2026-12-09 19:08:33.513' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[41.936ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='214c8165-681b-457c-bed6-3cd92464b728',"updatedAt"='2026-12-09 19:08:33.589' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[46.034ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='aee1d911-5c7c-49d9-b3ee-93b15da09765',"updatedAt"='2026-12-09 19:08:33.587' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[43.984ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6ed4525c-2ca3-425e-a3f4-a1a6b5948eeb',"updatedAt"='2026-12-09 19:08:33.592' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[77.535ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='c01e5d4f-8e20-4d7e-a40f-a4ec949d8ace',"updatedAt"='2026-12-09 19:08:33.559' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[81.105ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6ac0b8a1-f4bc-4b0f-87be-95faa812ba19',"updatedAt"='2026-12-09 19:08:33.558' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[83.168ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='b1aa938a-a66c-4056-b818-e59c14a95752',"updatedAt"='2026-12-09 19:08:33.558' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[85.750ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='d156b468-7174-4e28-8ad6-8843d2905997',"updatedAt"='2026-12-09 19:08:33.558' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[56.181ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='f163f11b-be26-408a-a2da-616c9301b5ac',"updatedAt"='2026-12-09 19:08:33.59' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[69.252ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='11d58048-06da-4441-bf49-695f04c5e980',"updatedAt"='2026-12-09 19:08:33.579' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[62.868ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='dbfb61ba-1c99-42b4-9a79-68a67e433c86',"updatedAt"='2026-12-09 19:08:33.587' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[64.438ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='b1f72497-1069-4e8c-b68e-ae80a759b701',"updatedAt"='2026-12-09 19:08:33.587' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[74.942ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='114cbb54-4712-4d8d-8fed-04b051cb3f89',"updatedAt"='2026-12-09 19:08:33.579' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[60.821ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6b4aed9c-7eeb-46e4-bdb8-879a907442c4',"updatedAt"='2026-12-09 19:08:33.595' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[100.107ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='c22c0830-490f-40bb-bf0d-d2742e42f20c',"updatedAt"='2026-12-09 19:08:33.558' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[93.883ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='d375e8ca-1573-4548-a343-301229f7a96c',"updatedAt"='2026-12-09 19:08:33.567' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[104.593ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='6b72f202-f756-4a50-ac24-de06e71b1231',"updatedAt"='2026-12-09 19:08:33.558' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[140.218ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='444022b4-1b93-483d-a3c6-bb5143084e8a',"updatedAt"='2026-12-09 19:08:33.524' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+
+2026/12/10 03:08:33 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[73.599ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='9c0312dc-8739-4217-ae2b-1305547ec1d2',"updatedAt"='2026-12-09 19:08:33.593' WHERE "ROOM"."room_id" = '9c39b2f0-5387-4f4d-8c9f-2b1e189a6515' AND "ROOM"."deletedAt" IS NULL
+a8a_repeat3-030826_A8_lmcepu@test.local  is  online (conn= 3rDNXKTOGHfjdgAAAAAAAABv )
+a8b_repeat3-030826_A8_lmcepu@test.local  is  online (conn= 7Q3sxFwF7cL1YAAAAAAAAABw )
+
+2026/12/10 03:08:34 [32mD:/userfeedback/workspace/12-08/68444/A/attempt-1/repo/repository/room_repository.go:49
+[0m[33m[0.514ms] [34;1m[rows:1][0m UPDATE "ROOM" SET "last_message_id"='25211d3b-807b-476a-baa8-55e0f1068b30',"updatedAt"='2026-12-09 19:08:34.611' WHERE "ROOM"."room_id" = '61f61e4a-bdf1-4ca5-be48-1ef10dd2d058' AND "ROOM"."deletedAt" IS NULL
+a8a_repeat3-030826_A8_lmcepu@test.local  disconnected (conn= 3rDNXKTOGHfjdgAAAAAAAABv )
+a8a_repeat3-030826_A8_lmcepu@test.local  is offline (last connection closed, conn= 3rDNXKTOGHfjdgAAAAAAAABv )
+a_repeat3-030826_A1_i5uok5@test.local  disconnected (conn= BV7rPHENR19emgAAAAAAAABX )
+a_repeat3-030826_A1_i5uok5@test.local  is offline (last connection closed, conn= BV7rPHENR19emgAAAAAAAABX )
+b_repeat3-030826_A1_i5uok5@test.local  disconnected (conn= MKRQP5oBnB707gAAAAAAAABY )
+a_repeat3-030826_A2_1oxu7y@test.local  disconnected (conn= izUnyj6f-w01FgAAAAAAAABb )
+b_repeat3-030826_A2_1oxu7y@test.local  disconnected (conn= lK28bfCKhrAoUQAAAAAAAABc )
+mon_repeat3-030826_A3_51r2xr@test.local  disconnected (conn= IAwa5jg7cyQV_QAAAAAAAABe )
+b_repeat3-030826_A1_i5uok5@test.local  is offline (last connection closed, conn= MKRQP5oBnB707gAAAAAAAABY )
+a_repeat3-030826_A6_7l1d55@test.local  disconnected (conn= oJgp-0TndYY08AAAAAAAAABo )
+b_repeat3-030826_A6_7l1d55@test.local  disconnected (conn= C6IsyCvnHa_OcAAAAAAAAABn )
+a_repeat3-030826_A2_1oxu7y@test.local  is offline (last connection closed, conn= izUnyj6f-w01FgAAAAAAAABb )
+a_repeat3-030826_A7_r9dpab@test.local  disconnected (conn= Llcf5bC8DvvzggAAAAAAAABr )
+b_repeat3-030826_A2_1oxu7y@test.local  is offline (last connection closed, conn= lK28bfCKhrAoUQAAAAAAAABc )
+b_repeat3-030826_A7_r9dpab@test.local  disconnected (conn= WfjWsuV62v5kkQAAAAAAAABs )
+a8b_repeat3-030826_A8_lmcepu@test.local  disconnected (conn= 7Q3sxFwF7cL1YAAAAAAAAABw )
+mon_repeat3-030826_A3_51r2xr@test.local  is offline (last connection closed, conn= IAwa5jg7cyQV_QAAAAAAAABe )
+a_repeat3-030826_A6_7l1d55@test.local  is offline (last connection closed, conn= oJgp-0TndYY08AAAAAAAAABo )
+b_repeat3-030826_A6_7l1d55@test.local  is offline (last connection closed, conn= C6IsyCvnHa_OcAAAAAAAAABn )
+a_repeat3-030826_A7_r9dpab@test.local  is offline (last connection closed, conn= Llcf5bC8DvvzggAAAAAAAABr )
+b_repeat3-030826_A7_r9dpab@test.local  is offline (last connection closed, conn= WfjWsuV62v5kkQAAAAAAAABs )
+a8b_repeat3-030826_A8_lmcepu@test.local  is offline (last connection closed, conn= 7Q3sxFwF7cL1YAAAAAAAAABw )
+a_repeat1-030812_A2_r5pvid@test.local  disconnected (conn= E9f8c9za1KKMAgAAAAAAAAA4 )
+a_repeat1-030812_A2_r5pvid@test.local  is offline (last connection closed, conn= E9f8c9za1KKMAgAAAAAAAAA4 )
+mon_stressmxgj1vi6@test.local  is  online (conn= x4jtocnyhZYAKQAAAAAAAABy )
+u9_stressmxgj1vi6@test.local  is  online (conn= 5aax3pSzk7IPSgAAAAAAAAB5 )
+u3_stressmxgj1vi6@test.local  is  online (conn= vrWIkTYyCB5RtwAAAAAAAAB- )
+u5_stressmxgj1vi6@test.local  is  online (conn= n7I0QyWBwaNekAAAAAAAAAB9 )
+u2_stressmxgj1vi6@test.local  is  online (conn= o-0JCV9DbXqpAQAAAAAAAACB )
+u11_stressmxgj1vi6@test.local  is  online (conn= 3YVv--YOnnw7IQAAAAAAAACG )
+u4_stressmxgj1vi6@test.local  is  online (conn= 1rMC3lu2bGJImQAAAAAAAACH )
+u0_stressmxgj1vi6@test.local  is  online (conn= 4YAc49omQDQWLAAAAAAAAACJ )
+u1_stressmxgj1vi6@test.local  is  online (conn= qB9KhX_z8EjiPwAAAAAAAACK )
+u8_stressmxgj1vi6@test.local  is  online (conn= 3tA-ESrejezxZAAAAAAAAACL )
+u6_stressmxgj1vi6@test.local  is  online (conn= AKWcsTzYA6kAQgAAAAAAAACM )
+u13_stressmxgj1vi6@test.local  is  online (conn= WsgPhd61IeixUwAAAAAAAACN )
+u12_stressmxgj1vi6@test.local  is  online (conn= G4nZK1__H0nVOwAAAAAAAACO )
+u7_stressmxgj1vi6@test.local  is  online (conn= C-FcOI9brcxxkAAAAAAAAACP )
+u14_stressmxgj1vi6@test.local  is  online (conn= 5eVupcDYtWj6gAAAAAAAAACQ )
+u15_stressmxgj1vi6@test.local  is  online (conn= 1scIB-L9nIzUcQAAAAAAAACS )
+u16_stressmxgj1vi6@test.local  is  online (conn= QSkkv9lAHXxiewAAAAAAAACW )
+u17_stressmxgj1vi6@test.local  is  online (conn= t-IlXb6V-l3KMgAAAAAAAACY )
+u18_stressmxgj1vi6@test.local  is  online (conn= i9sBAH4XMnSUwAAAAAAAAACa )
+u19_stressmxgj1vi6@test.local  is  online (conn= vcLxBHQ_zJrZiAAAAAAAAACf )
+u20_stressmxgj1vi6@test.local  is  online (conn= T8QCojESCX9DQAAAAAAAAACk )
+u22_stressmxgj1vi6@test.local  is  online (conn= dfRj5t7uNeTDQAAAAAAAAACl )
+u23_stressmxgj1vi6@test.local  is  online (conn= JBr0dY7ufx39rAAAAAAAAACn )
+u21_stressmxgj1vi6@test.local  is  online (conn= DY5iAhICQfMS2QAAAAAAAACo )
+u24_stressmxgj1vi6@test.local  is  online (conn= DUuVVqE0uQJnSwAAAAAAAACp )
+u25_stressmxgj1vi6@test.local  is  online (conn= rWEsQs3yxSVgxwAAAAAAAACq )
+u27_stressmxgj1vi6@test.local  is  online (conn= 0kMLNxy8RZV7mgAAAAAAAACt )
+u26_stressmxgj1vi6@test.local  is  online (conn= ndMeL51p3PwyAwAAAAAAAACu )
+u29_stressmxgj1vi6@test.local  is  online (conn= TKWpoVbLG_nurAAAAAAAAACr )
+u28_stressmxgj1vi6@test.local  is  online (conn= FQ3hQsiuFw5NLQAAAAAAAACs )
+u30_stressmxgj1vi6@test.local  is  online (conn= YOA4kuqlu6olRgAAAAAAAACv )
+u33_stressmxgj1vi6@test.local  is  online (conn= JqbWhqz481wD2wAAAAAAAAC0 )
+u31_stressmxgj1vi6@test.local  is  online (conn= 4BlVyfYh0NwKpQAAAAAAAAC1 )
+u34_stressmxgj1vi6@test.local  is  online (conn= 9nV8yBPgoAXu6QAAAAAAAAC2 )
+u35_stressmxgj1vi6@test.local  is  online (conn= SPfZcK89IqUlwgAAAAAAAAC3 )
+u36_stressmxgj1vi6@test.local  is  online (conn= NIjiVsEPcItEvgAAAAAAAADC )
+u37_stressmxgj1vi6@test.local  is  online (conn= NsI9i89hCDn2bgAAAAAAAADD )
+u39_stressmxgj1vi6@test.local  is  online (conn= jt389stpkQw9YwAAAAAAAADE )
+u42_stressmxgj1vi6@test.local  is  online (conn= p0zJox0c0IyN5wAAAAAAAADF )
+u43_stressmxgj1vi6@test.local  is  online (conn= Pnf9e9uslVYgsQAAAAAAAADG )
+u38_stressmxgj1vi6@test.local  is  online (conn= 4ySBLdBBQRk_4wAAAAAAAADH )
+u41_stressmxgj1vi6@test.local  is  online (conn= q80qEJpOWkVT5wAAAAAAAADI )
+u45_stressmxgj1vi6@test.local  is  online (conn= OHfOMgqz_cDf2wAAAAAAAADJ )
+u40_stressmxgj1vi6@test.local  is  online (conn= PQrVFgJwzin2iwAAAAAAAADK )
+u44_stressmxgj1vi6@test.local  is  online (conn= YXa1F-Q2IIx54gAAAAAAAADL )
+u32_stressmxgj1vi6@test.local  is  online (conn= UU057jzqIHq3WQAAAAAAAADO )
+u46_stressmxgj1vi6@test.local  is  online (conn= UZ5r2gplkG7xpAAAAAAAAADb )
+u49_stressmxgj1vi6@test.local  is  online (conn= qfucHmVENx2-RAAAAAAAAADc )
+u47_stressmxgj1vi6@test.local  is  online (conn= rM8w5sH13Vyw_AAAAAAAAADd )
+u48_stressmxgj1vi6@test.local  is  online (conn= 1BOB93ghcV5UtQAAAAAAAADe )
+u54_stressmxgj1vi6@test.local  is  online (conn= d_lC2jObqhxurgAAAAAAAADf )
+u53_stressmxgj1vi6@test.local  is  online (conn= _QuloDqM5j6ohwAAAAAAAADh )
+u56_stressmxgj1vi6@test.local  is  online (conn= TchnCW1U0euuVwAAAAAAAADi )
+u52_stressmxgj1vi6@test.local  is  online (conn= Bc_0x0EM5xKiIgAAAAAAAADj )
+u50_stressmxgj1vi6@test.local  is  online (conn= 9PqpcPHTtf_c9wAAAAAAAADk )
+u57_stressmxgj1vi6@test.local  is  online (conn= KjvaCjPkv41XqAAAAAAAAADl )
+u59_stressmxgj1vi6@test.local  is  online (conn= zH71NPuR19ElPgAAAAAAAADm )
+u55_stressmxgj1vi6@test.local  is  online (conn= Ll1-rsIsNs-2YwAAAAAAAADn )
+u51_stressmxgj1vi6@test.local  is  online (conn= JaJzU9Fh0NHJUwAAAAAAAADo )
+u58_stressmxgj1vi6@test.local  is  online (conn= BFnzSl80YkslrgAAAAAAAADp )
+u60_stressmxgj1vi6@test.local  is  online (conn= rRG_Bl6olbHxFgAAAAAAAADv )
+u61_stressmxgj1vi6@test.local  is  online (conn= T-sZtdFVOzMEjwAAAAAAAAD5 )
+u63_stressmxgj1vi6@test.local  is  online (conn= 8i_rcYbopjIhLwAAAAAAAAD7 )
+u64_stressmxgj1vi6@test.local  is  online (conn= EMHWUgmGMw0JVgAAAAAAAAD6 )
+u62_stressmxgj1vi6@test.local  is  online (conn= w0JPWUvIezzJmwAAAAAAAAD8 )
+u68_stressmxgj1vi6@test.local  is  online (conn= eeqWquD2achAXQAAAAAAAAD9 )
+u65_stressmxgj1vi6@test.local  is  online (conn= AbAaLPsubXoywQAAAAAAAAD- )
+u67_stressmxgj1vi6@test.local  is  online (conn= tn7iAJSsm2VqnQAAAAAAAAD_ )
+u66_stressmxgj1vi6@test.local  is  online (conn= -WUr_OrAGuWh5AAAAAAAAAEA )
+u71_stressmxgj1vi6@test.local  is  online (conn= _zGY3bihajgHZwAAAAAAAAEB )
+u70_stressmxgj1vi6@test.local  is  online (conn= zNgcIIAi6I3ivwAAAAAAAAEC )
+u72_stressmxgj1vi6@test.local  is  online (conn= S0t7v8-LeYGU8QAAAAAAAAED )
+u73_stressmxgj1vi6@test.local  is  online (conn= XUEPng8L_xjqrwAAAAAAAAEE )
+u69_stressmxgj1vi6@test.local  is  online (conn= LwN59dK7z9QyywAAAAAAAAEF )
+u74_stressmxgj1vi6@test.local  is  online (conn= d4Qnabxf6eWGxQAAAAAAAAEI )
+u75_stressmxgj1vi6@test.local  is  online (conn= -zroC9zwmm8-vgAAAAAAAAEL )
+u76_stressmxgj1vi6@test.local  is  online (conn= YgMK1PzfZvy0FgAAAAAAAAEP )
+u77_stressmxgj1vi6@test.local  is  online (conn= o2AdcFwhF2DjAQAAAAAAAAEY )
+u78_stressmxgj1vi6@test.local  is  online (conn= knw0OguR42RgLAAAAAAAAAEZ )
+u79_stressmxgj1vi6@test.local  is  online (conn= Lg1QKTi3aYeLKwAAAAAAAAEb )
+u81_stressmxgj1vi6@test.local  is  online (conn= Rci-HFTuN_bsQQAAAAAAAAEc )
+u80_stressmxgj1vi6@test.local  is  online (conn= 6-z_W9fit4I5RAAAAAAAAAEd )
+u82_stressmxgj1vi6@test.local  is  online (conn= aR7S9tOWddDXSQAAAAAAAAEe )
+u83_stressmxgj1vi6@test.local  is  online (conn= kac2lnHfwTQCHQAAAAAAAAEf )
+u85_stressmxgj1vi6@test.local  is  online (conn= Me5ftZt7iLpTxwAAAAAAAAEg )
+u84_stressmxgj1vi6@test.local  is  online (conn= eB41k4wYfxjsrgAAAAAAAAEi )
+u87_stressmxgj1vi6@test.local  is  online (conn= rhiKqjheJ0XLnQAAAAAAAAEh )
+u86_stressmxgj1vi6@test.local  is  online (conn= 61mod5F9TDI6vAAAAAAAAAEj )
+u88_stressmxgj1vi6@test.local  is  online (conn= STKbaJsMhkJYtAAAAAAAAAEk )
+u89_stressmxgj1vi6@test.local  is  online (conn= c6o9gtKprrV3sAAAAAAAAAEl )
+u90_stressmxgj1vi6@test.local  is  online (conn= aj8IdP0Odj4ZSAAAAAAAAAEp )
+u91_stressmxgj1vi6@test.local  is  online (conn= 0MWG7-SXFvucXAAAAAAAAAEq )
+u92_stressmxgj1vi6@test.local  is  online (conn= eJej9WUrFtdVZgAAAAAAAAEy )
+u96_stressmxgj1vi6@test.local  is  online (conn= agQbKaORy3PutQAAAAAAAAEz )
+u93_stressmxgj1vi6@test.local  is  online (conn= cbMrFEBqcV3wkwAAAAAAAAE0 )
+u94_stressmxgj1vi6@test.local  is  online (conn= 3Rzimiz3ulv5_gAAAAAAAAE1 )
+u95_stressmxgj1vi6@test.local  is  online (conn= pksWL6o4YsH61AAAAAAAAAE2 )
+u98_stressmxgj1vi6@test.local  is  online (conn= uZ0qf3NQ2PqrFwAAAAAAAAE3 )
+u99_stressmxgj1vi6@test.local  is  online (conn= c-P_GUg9slfcJgAAAAAAAAE4 )
+u97_stressmxgj1vi6@test.local  is  online (conn= RTfRf0tVdUvQAQAAAAAAAAE5 )
+u16_stressmxgj1vi6@test.local  disconnected (conn= QSkkv9lAHXxiewAAAAAAAACW )
+u16_stressmxgj1vi6@test.local  is offline (last connection closed, conn= QSkkv9lAHXxiewAAAAAAAACW )
+u13_stressmxgj1vi6@test.local  disconnected (conn= WsgPhd61IeixUwAAAAAAAACN )
+u14_stressmxgj1vi6@test.local  disconnected (conn= 5eVupcDYtWj6gAAAAAAAAACQ )
+mon_stressmxgj1vi6@test.local  disconnected (conn= x4jtocnyhZYAKQAAAAAAAABy )
+u4_stressmxgj1vi6@test.local  disconnected (conn= 1rMC3lu2bGJImQAAAAAAAACH )
+u5_stressmxgj1vi6@test.local  disconnected (conn= n7I0QyWBwaNekAAAAAAAAAB9 )
+u0_stressmxgj1vi6@test.local  disconnected (conn= 4YAc49omQDQWLAAAAAAAAACJ )
+u1_stressmxgj1vi6@test.local  disconnected (conn= qB9KhX_z8EjiPwAAAAAAAACK )
+u2_stressmxgj1vi6@test.local  disconnected (conn= o-0JCV9DbXqpAQAAAAAAAACB )
+u3_stressmxgj1vi6@test.local  disconnected (conn= vrWIkTYyCB5RtwAAAAAAAAB- )
+u6_stressmxgj1vi6@test.local  disconnected (conn= AKWcsTzYA6kAQgAAAAAAAACM )
+u8_stressmxgj1vi6@test.local  disconnected (conn= 3tA-ESrejezxZAAAAAAAAACL )
+u7_stressmxgj1vi6@test.local  disconnected (conn= C-FcOI9brcxxkAAAAAAAAACP )
+u9_stressmxgj1vi6@test.local  disconnected (conn= 5aax3pSzk7IPSgAAAAAAAAB5 )
+u11_stressmxgj1vi6@test.local  disconnected (conn= 3YVv--YOnnw7IQAAAAAAAACG )
+u12_stressmxgj1vi6@test.local  disconnected (conn= G4nZK1__H0nVOwAAAAAAAACO )
+u15_stressmxgj1vi6@test.local  disconnected (conn= 1scIB-L9nIzUcQAAAAAAAACS )
+u17_stressmxgj1vi6@test.local  disconnected (conn= t-IlXb6V-l3KMgAAAAAAAACY )
+u18_stressmxgj1vi6@test.local  disconnected (conn= i9sBAH4XMnSUwAAAAAAAAACa )
+u19_stressmxgj1vi6@test.local  disconnected (conn= vcLxBHQ_zJrZiAAAAAAAAACf )
+u20_stressmxgj1vi6@test.local  disconnected (conn= T8QCojESCX9DQAAAAAAAAACk )
+u21_stressmxgj1vi6@test.local  disconnected (conn= DY5iAhICQfMS2QAAAAAAAACo )
+u22_stressmxgj1vi6@test.local  disconnected (conn= dfRj5t7uNeTDQAAAAAAAAACl )
+u23_stressmxgj1vi6@test.local  disconnected (conn= JBr0dY7ufx39rAAAAAAAAACn )
+u25_stressmxgj1vi6@test.local  disconnected (conn= rWEsQs3yxSVgxwAAAAAAAACq )
+u24_stressmxgj1vi6@test.local  disconnected (conn= DUuVVqE0uQJnSwAAAAAAAACp )
+u27_stressmxgj1vi6@test.local  disconnected (conn= 0kMLNxy8RZV7mgAAAAAAAACt )
+u26_stressmxgj1vi6@test.local  disconnected (conn= ndMeL51p3PwyAwAAAAAAAACu )
+u28_stressmxgj1vi6@test.local  disconnected (conn= FQ3hQsiuFw5NLQAAAAAAAACs )
+u29_stressmxgj1vi6@test.local  disconnected (conn= TKWpoVbLG_nurAAAAAAAAACr )
+u30_stressmxgj1vi6@test.local  disconnected (conn= YOA4kuqlu6olRgAAAAAAAACv )
+u31_stressmxgj1vi6@test.local  disconnected (conn= 4BlVyfYh0NwKpQAAAAAAAAC1 )
+u32_stressmxgj1vi6@test.local  disconnected (conn= UU057jzqIHq3WQAAAAAAAADO )
+u34_stressmxgj1vi6@test.local  disconnected (conn= 9nV8yBPgoAXu6QAAAAAAAAC2 )
+u33_stressmxgj1vi6@test.local  disconnected (conn= JqbWhqz481wD2wAAAAAAAAC0 )
+u35_stressmxgj1vi6@test.local  disconnected (conn= SPfZcK89IqUlwgAAAAAAAAC3 )
+u36_stressmxgj1vi6@test.local  disconnected (conn= NIjiVsEPcItEvgAAAAAAAADC )
+u37_stressmxgj1vi6@test.local  disconnected (conn= NsI9i89hCDn2bgAAAAAAAADD )
+u38_stressmxgj1vi6@test.local  disconnected (conn= 4ySBLdBBQRk_4wAAAAAAAADH )
+u39_stressmxgj1vi6@test.local  disconnected (conn= jt389stpkQw9YwAAAAAAAADE )
+u40_stressmxgj1vi6@test.local  disconnected (conn= PQrVFgJwzin2iwAAAAAAAADK )
+u41_stressmxgj1vi6@test.local  disconnected (conn= q80qEJpOWkVT5wAAAAAAAADI )
+u42_stressmxgj1vi6@test.local  disconnected (conn= p0zJox0c0IyN5wAAAAAAAADF )
+u44_stressmxgj1vi6@test.local  disconnected (conn= YXa1F-Q2IIx54gAAAAAAAADL )
+u43_stressmxgj1vi6@test.local  disconnected (conn= Pnf9e9uslVYgsQAAAAAAAADG )
+u45_stressmxgj1vi6@test.local  disconnected (conn= OHfOMgqz_cDf2wAAAAAAAADJ )
+u46_stressmxgj1vi6@test.local  disconnected (conn= UZ5r2gplkG7xpAAAAAAAAADb )
+u48_stressmxgj1vi6@test.local  disconnected (conn= 1BOB93ghcV5UtQAAAAAAAADe )
+u49_stressmxgj1vi6@test.local  disconnected (conn= qfucHmVENx2-RAAAAAAAAADc )
+u47_stressmxgj1vi6@test.local  disconnected (conn= rM8w5sH13Vyw_AAAAAAAAADd )
+u50_stressmxgj1vi6@test.local  disconnected (conn= 9PqpcPHTtf_c9wAAAAAAAADk )
+u51_stressmxgj1vi6@test.local  disconnected (conn= JaJzU9Fh0NHJUwAAAAAAAADo )
+u52_stressmxgj1vi6@test.local  disconnected (conn= Bc_0x0EM5xKiIgAAAAAAAADj )
+u54_stressmxgj1vi6@test.local  disconnected (conn= d_lC2jObqhxurgAAAAAAAADf )
+u53_stressmxgj1vi6@test.local  disconnected (conn= _QuloDqM5j6ohwAAAAAAAADh )
+u56_stressmxgj1vi6@test.local  disconnected (conn= TchnCW1U0euuVwAAAAAAAADi )
+u55_stressmxgj1vi6@test.local  disconnected (conn= Ll1-rsIsNs-2YwAAAAAAAADn )
+u58_stressmxgj1vi6@test.local  disconnected (conn= BFnzSl80YkslrgAAAAAAAADp )
+u57_stressmxgj1vi6@test.local  disconnected (conn= KjvaCjPkv41XqAAAAAAAAADl )
+u59_stressmxgj1vi6@test.local  disconnected (conn= zH71NPuR19ElPgAAAAAAAADm )
+u60_stressmxgj1vi6@test.local  disconnected (conn= rRG_Bl6olbHxFgAAAAAAAADv )
+u61_stressmxgj1vi6@test.local  disconnected (conn= T-sZtdFVOzMEjwAAAAAAAAD5 )
+u63_stressmxgj1vi6@test.local  disconnected (conn= 8i_rcYbopjIhLwAAAAAAAAD7 )
+u62_stressmxgj1vi6@test.local  disconnected (conn= w0JPWUvIezzJmwAAAAAAAAD8 )
+u64_stressmxgj1vi6@test.local  disconnected (conn= EMHWUgmGMw0JVgAAAAAAAAD6 )
+u65_stressmxgj1vi6@test.local  disconnected (conn= AbAaLPsubXoywQAAAAAAAAD- )
+u67_stressmxgj1vi6@test.local  disconnected (conn= tn7iAJSsm2VqnQAAAAAAAAD_ )
+u66_stressmxgj1vi6@test.local  disconnected (conn= -WUr_OrAGuWh5AAAAAAAAAEA )
+u13_stressmxgj1vi6@test.local  is offline (last connection closed, conn= WsgPhd61IeixUwAAAAAAAACN )
+u68_stressmxgj1vi6@test.local  disconnected (conn= eeqWquD2achAXQAAAAAAAAD9 )
+u69_stressmxgj1vi6@test.local  disconnected (conn= LwN59dK7z9QyywAAAAAAAAEF )
+u70_stressmxgj1vi6@test.local  disconnected (conn= zNgcIIAi6I3ivwAAAAAAAAEC )
+u71_stressmxgj1vi6@test.local  disconnected (conn= _zGY3bihajgHZwAAAAAAAAEB )
+u72_stressmxgj1vi6@test.local  disconnected (conn= S0t7v8-LeYGU8QAAAAAAAAED )
+u73_stressmxgj1vi6@test.local  disconnected (conn= XUEPng8L_xjqrwAAAAAAAAEE )
+u74_stressmxgj1vi6@test.local  disconnected (conn= d4Qnabxf6eWGxQAAAAAAAAEI )
+u76_stressmxgj1vi6@test.local  disconnected (conn= YgMK1PzfZvy0FgAAAAAAAAEP )
+u75_stressmxgj1vi6@test.local  disconnected (conn= -zroC9zwmm8-vgAAAAAAAAEL )
+u77_stressmxgj1vi6@test.local  disconnected (conn= o2AdcFwhF2DjAQAAAAAAAAEY )
+u78_stressmxgj1vi6@test.local  disconnected (conn= knw0OguR42RgLAAAAAAAAAEZ )
+u80_stressmxgj1vi6@test.local  disconnected (conn= 6-z_W9fit4I5RAAAAAAAAAEd )
+u81_stressmxgj1vi6@test.local  disconnected (conn= Rci-HFTuN_bsQQAAAAAAAAEc )
+u82_stressmxgj1vi6@test.local  disconnected (conn= aR7S9tOWddDXSQAAAAAAAAEe )
+u79_stressmxgj1vi6@test.local  disconnected (conn= Lg1QKTi3aYeLKwAAAAAAAAEb )
+u84_stressmxgj1vi6@test.local  disconnected (conn= eB41k4wYfxjsrgAAAAAAAAEi )
+u83_stressmxgj1vi6@test.local  disconnected (conn= kac2lnHfwTQCHQAAAAAAAAEf )
+u85_stressmxgj1vi6@test.local  disconnected (conn= Me5ftZt7iLpTxwAAAAAAAAEg )
+u86_stressmxgj1vi6@test.local  disconnected (conn= 61mod5F9TDI6vAAAAAAAAAEj )
+u87_stressmxgj1vi6@test.local  disconnected (conn= rhiKqjheJ0XLnQAAAAAAAAEh )
+u89_stressmxgj1vi6@test.local  disconnected (conn= c6o9gtKprrV3sAAAAAAAAAEl )
+u88_stressmxgj1vi6@test.local  disconnected (conn= STKbaJsMhkJYtAAAAAAAAAEk )
+u90_stressmxgj1vi6@test.local  disconnected (conn= aj8IdP0Odj4ZSAAAAAAAAAEp )
+u91_stressmxgj1vi6@test.local  disconnected (conn= 0MWG7-SXFvucXAAAAAAAAAEq )
+u92_stressmxgj1vi6@test.local  disconnected (conn= eJej9WUrFtdVZgAAAAAAAAEy )
+u93_stressmxgj1vi6@test.local  disconnected (conn= cbMrFEBqcV3wkwAAAAAAAAE0 )
+u94_stressmxgj1vi6@test.local  disconnected (conn= 3Rzimiz3ulv5_gAAAAAAAAE1 )
+u95_stressmxgj1vi6@test.local  disconnected (conn= pksWL6o4YsH61AAAAAAAAAE2 )
+u96_stressmxgj1vi6@test.local  disconnected (conn= agQbKaORy3PutQAAAAAAAAEz )
+u98_stressmxgj1vi6@test.local  disconnected (conn= uZ0qf3NQ2PqrFwAAAAAAAAE3 )
+u97_stressmxgj1vi6@test.local  disconnected (conn= RTfRf0tVdUvQAQAAAAAAAAE5 )
+u99_stressmxgj1vi6@test.local  disconnected (conn= c-P_GUg9slfcJgAAAAAAAAE4 )

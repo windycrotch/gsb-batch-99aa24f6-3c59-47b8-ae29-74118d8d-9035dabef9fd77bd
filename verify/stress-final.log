@@ -1,0 +1,24 @@
+[stress] tag=stressmxglk40h N=100 churnRounds=200 probeCycles=200
+[stress] registered 100 users in 511ms
+[stress] connected 100 workers in 386ms
+[stress] baseline roster size=101 (broadcast + ack agree)
+[stress] probe cycle 50/200 connectP95=31.6ms disconnectP95=31.5ms misses=0
+[stress] probe cycle 100/200 connectP95=31.5ms disconnectP95=31.4ms misses=0
+[stress] probe cycle 150/200 connectP95=38.2ms disconnectP95=31.5ms misses=0
+[stress] probe cycle 200/200 connectP95=37.7ms disconnectP95=31.4ms misses=0
+[stress] PROBE connect   p50=30.7 p95=37.7 max=85.4ms n=200
+[stress] PROBE disconnect p50=29.9 p95=31.4 max=141.1ms n=200 broadcastMisses=0
+[stress] churn round 50/200 (908ms)
+[stress] churn round 100/200 (1855ms)
+[stress] churn round 150/200 (2899ms)
+[stress] churn round 200/200 (4059ms)
+[stress] churn done in 4059ms; settling
+
+[stress] RESULT
+  expected distinct emails: 101 (100 workers + monitor)
+  monitor last broadcast size: 101; authoritative ack size: 101
+  worker ack rosters agreeing: 100/100
+  worker captured final broadcasts agreeing: 100/100
+  latency P95 connect=37.70ms disconnect=31.37ms (gate 200ms); broadcast misses=0
+[stress] PASS
+STRESS FINAL EXIT: 0

@@ -17,7 +17,16 @@ func (adapter *socketAdapter) handleSendMessage(connectedUserID, connectedUserMa
 		return
 	}
 
-	roomID, err := uuid.Parse(data["room_id"].(string))
+	roomIDStr, okRoom := socketDataString(data, "room_id")
+	content, okContent := socketDataString(data, "message_content")
+	messageType, okType := socketDataString(data, "message_type")
+	receiverMail, okReceiver := socketDataString(data, "user_email")
+	if !okRoom || !okContent || !okType || !okReceiver {
+		utils.LogError(callback, "invalid or missing message fields")
+		return
+	}
+
+	roomID, err := uuid.Parse(roomIDStr)
 	if err != nil {
 		utils.LogError(callback, "invalid room_id format")
 		return
@@ -26,18 +35,31 @@ func (adapter *socketAdapter) handleSendMessage(connectedUserID, connectedUserMa
 	// Create a message object with sender ID, message content, and room ID.
 	messageObj := models.Message{
 		SenderID:       connectedUserID,
-		MessageContent: data["message_content"].(string),
+		MessageContent: content,
 		RoomID:         roomID,
-		MessageType:    types.MessageType(data["message_type"].(string)),
+		MessageType:    types.MessageType(messageType),
 	}
 
-	addedMessageId, sendErr := adapter.SendMessage(&messageObj, connectedUserMail, data["user_email"].(string))
+	addedMessageId, sendErr := adapter.SendMessage(&messageObj, connectedUserMail, receiverMail)
 	if sendErr != nil {
 		utils.LogError(callback, sendErr.Error())
 		return
 	}
 
 	utils.LogSuccess(callback, addedMessageId)
+}
+
+// socketDataString safely extracts a string field from a Socket.IO payload map.
+func socketDataString(data map[string]interface{}, key string) (string, bool) {
+	value, exists := data[key]
+	if !exists {
+		return "", false
+	}
+	str, ok := value.(string)
+	if !ok || str == "" {
+		return "", false
+	}
+	return str, true
 }
 
 // endregion
@@ -68,8 +90,14 @@ func (adapter *socketAdapter) SendMessage(messageObj *models.Message, senderMail
 		"message_type":    addedMessageData.MessageType,
 	}
 
-	// Emit new message event to the chat room.
+	// Emit new message event to the chat room using the legacy room-id-named
+	// envelope protocol (event name = room id, payload {action, data}), which
+	// the original web client listens for.
 	adapter.Gateway.EmitToRoomId("new_message", messageObj.RoomID.String(), addedMessageData)
+	// Also emit a canonical room-scoped "new_message" event to every socket
+	// that joined the room via joinRoom(roomId), so clients using the explicit
+	// event protocol receive the message directly.
+	adapter.Gateway.EmitRoom(messageObj.RoomID.String(), "new_message", addedMessageData)
 	// Emit notification of the new message to the recipient.
 	adapter.Gateway.EmitToNotificationRoom("new_message", receiverMail, notifyData)
 	return addedMessageData.MessageID.String(), nil
@@ -111,11 +139,15 @@ func (adapter *socketAdapter) DeleteMessage(connectedUserMail, roomId string, me
 
 	notifyData := map[string]interface{}{
 		"room_id":    roomId,
-		"message_id": messageId,
+		"message_id": messageId.String(),
 	}
 
-	// Emit message deletion event to the chat room.
+	// Emit message deletion event to the chat room via the legacy
+	// room-id-named envelope protocol (data is the bare message id).
 	adapter.Gateway.EmitToRoomId("delete_message", roomId, messageId)
+	// Canonical room-scoped delete receipt for clients listening on
+	// "delete_message" after joinRoom(roomId).
+	adapter.Gateway.EmitRoom(roomId, "delete_message", notifyData)
 	// Emit notification of the deleted message to the user.
 	adapter.Gateway.EmitToNotificationRoom("delete_message", connectedUserMail, notifyData)
 	return nil
@@ -165,6 +197,7 @@ func (adapter *socketAdapter) EditMessage(connectedUserMail, roomId, editedMessa
 
 	// Emit message edit event to the chat room.
 	adapter.Gateway.EmitToRoomId("edit_message", roomId, notifyData)
+	adapter.Gateway.EmitRoom(roomId, "edit_message", notifyData)
 	// Emit notification of the edited message to the user.
 	adapter.Gateway.EmitToNotificationRoom("edit_message", connectedUserMail, notifyData)
 	return nil
@@ -212,22 +245,28 @@ func (adapter *socketAdapter) UpdateMessageStarred(roomId string, messageId uuid
 	}
 
 	adapter.Gateway.EmitToRoomId("updated_message_starred", roomId, notifyData)
+	adapter.Gateway.EmitRoom(roomId, "updated_message_starred", notifyData)
 	return nil
 }
 
 // endregion
 
 // region "handleReadMessage" processes marking messages as read.
-func (adapter *socketAdapter) handleReadMessage(connectedUserID string, args ...any) {
+func (adapter *socketAdapter) handleReadMessage(connectedUserID, connectedUserMail string, args ...any) {
 	data, callback := utils.ExtractArgs(args)
 	if data == nil || callback == nil {
 		utils.SendResponse(callback, "error", "Invalid arguments")
 		return
 	}
 	messageId, okMessage := data["message_id"].(string)
+	roomID, okRoom := data["room_id"].(string)
+	if !okRoom || roomID == "" {
+		utils.LogError(callback, "invalid room_id format")
+		return
+	}
 
-	if !okMessage || messageId == "" { // If no message ID is provided.
-		err := adapter.ReadMessage(connectedUserID, data["room_id"].(string), nil) // Read the room without specific message.
+	if !okMessage || messageId == "" { // If no message ID is provided: mark the whole room read.
+		err := adapter.ReadMessage(connectedUserID, connectedUserMail, roomID, nil) // Read the room without specific message.
 		if err != nil {
 			sentry.CaptureException(err)
 			utils.LogError(callback, err.Error())
@@ -238,7 +277,7 @@ func (adapter *socketAdapter) handleReadMessage(connectedUserID string, args ...
 	}
 
 	// Attempt to read the specific message.
-	err := adapter.ReadMessage(connectedUserID, data["room_id"].(string), &messageId)
+	err := adapter.ReadMessage(connectedUserID, connectedUserMail, roomID, &messageId)
 	if err != nil {
 		sentry.CaptureException(err)
 		utils.LogError(callback, err.Error())
@@ -250,7 +289,16 @@ func (adapter *socketAdapter) handleReadMessage(connectedUserID string, args ...
 // endregion
 
 // region "ReadMessage" marks message(s) as read in the database and notifies clients.
-func (adapter *socketAdapter) ReadMessage(connectedUserID, roomId string, messageId *string) error {
+//
+// The repository update marks every LIVE message in the room that was not sent
+// by the reader as read (deleted messages are excluded there). After the
+// transactional update succeeds, a read receipt is broadcast to every online
+// member of the room via two wire protocols:
+//   - legacy: event named <roomId> with envelope {action:"read_message",
+//     data:{room_id}} (used by the original web client);
+//   - canonical: event "read_message" delivered to the Socket.IO room <roomId>
+//     (clients that called joinRoom(roomId) receive {room_id, read_by}).
+func (adapter *socketAdapter) ReadMessage(connectedUserID, connectedUserMail, roomId string, messageId *string) error {
 	if err := adapter.MessageService.ReadMessageByRoomId(connectedUserID, roomId, messageId); err != nil {
 		return err
 	}
@@ -259,7 +307,15 @@ func (adapter *socketAdapter) ReadMessage(connectedUserID, roomId string, messag
 		"room_id": roomId,
 	}
 
+	// Legacy room-id-named envelope broadcast to the whole namespace.
 	adapter.Gateway.EmitToRoomId("read_message", roomId, notifyData)
+
+	// Canonical receipt delivered only to sockets that joined the room.
+	receipt := map[string]interface{}{
+		"room_id": roomId,
+		"read_by": connectedUserMail,
+	}
+	adapter.Gateway.EmitRoom(roomId, "read_message", receipt)
 	return nil
 }
 

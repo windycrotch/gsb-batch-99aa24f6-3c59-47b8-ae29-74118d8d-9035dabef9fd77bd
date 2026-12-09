@@ -81,7 +81,7 @@ func (r *roomRepository) GetChatList(userId, userEmail string) ([]*ChatList, err
 	var chatLists []*ChatList
 
 	if err := r.DB.Model(&models.Room{}).
-		Select(`DISTINCT ON ("ROOM".room_id) "ROOM".room_id, "ROOM".last_message_id, "ROOM"."updatedAt", "USER".user_name, "USER".user_photo,"USER"."createdAt", "USER".user_email, "FRIEND".friend_status, "MESSAGE".message_content AS last_message_content, "MESSAGE".message_type, "MESSAGE"."deletedAt" AS message_deleted_at`).
+		Select(`DISTINCT ON ("ROOM".room_id) "ROOM".room_id, "ROOM".last_message_id, "ROOM"."updatedAt", "USER".user_name, "USER".user_photo,"USER"."createdAt", "USER".user_email, "FRIEND".friend_status, CASE WHEN "MESSAGE"."deletedAt" IS NOT NULL THEN '' ELSE "MESSAGE".message_content END AS last_message_content, "MESSAGE".message_type, "MESSAGE"."deletedAt" AS message_deleted_at`).
 		Joins(`INNER JOIN "USER_ROOM" ON "ROOM".room_id = "USER_ROOM".room_id`).
 		Joins(`LEFT JOIN "USER_ROOM" ur2 ON "ROOM".room_id = ur2.room_id AND ur2.user_id != ?`, userId).
 		Joins(`LEFT JOIN "USER" ON ur2.user_id = "USER".user_id`).
