@@ -2156,6 +2156,7 @@
 
     const acceptBtn = e.target.closest(".js-accept-answer");
     if (acceptBtn) {
+      if (acceptBtn.dataset.busy === "1") return;
       const replyID = Number(acceptBtn.dataset.replyId || 0);
       const ok = await showConfirmModal({
         title: replyID > 0 ? "采纳为最佳答案" : "取消最佳答案",
@@ -2167,11 +2168,14 @@
         danger: false,
       });
       if (!ok) return;
+      acceptBtn.dataset.busy = "1";
       try {
         await apiFetch(`/api/v1/threads/${acceptBtn.dataset.threadId}/accept`, "POST", { reply_id: replyID });
         flashTip(replyID > 0 ? "已采纳为最佳答案！" : "已取消最佳答案标记", "success");
         window.location.reload();
-      } catch {}
+      } catch {
+        delete acceptBtn.dataset.busy;
+      }
       return;
     }
 

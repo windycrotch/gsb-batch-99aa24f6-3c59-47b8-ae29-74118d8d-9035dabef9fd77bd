@@ -212,7 +212,10 @@ CREATE TABLE IF NOT EXISTS `coin_logs` (
   `created_at`    DATETIME        NOT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_coin_logs_user_id` (`user_id`, `id` DESC),
-  KEY `idx_coin_logs_biz` (`biz_type`, `biz_id`)
+  KEY `idx_coin_logs_biz` (`biz_type`, `biz_id`),
+  -- 每帖一次性结算类流水（悬赏托管/发放/退还、首次采纳奖励及其收回）防重复发放的唯一兜底：
+  -- 对这五类 biz_type，同一 biz_id 全库只允许一条记录，其余类型不参与该约束（表达式结果为 NULL，可重复）
+  UNIQUE KEY `uk_coin_logs_settle_once` ((CASE WHEN `biz_type` IN ('bounty_escrow','bounty_win','bounty_refund','best_answer','best_answer_revoke') AND `biz_id` IS NOT NULL THEN CONCAT(`biz_type`, '-', `biz_id`) END))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='酷币收支流水账本表';
 
 -- -----------------------------------------------------------------------------

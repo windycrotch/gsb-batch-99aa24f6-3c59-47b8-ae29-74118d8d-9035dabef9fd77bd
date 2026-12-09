@@ -969,8 +969,15 @@ func (s *ForumService) DeleteOwnReply(ctx context.Context, userID, replyID uint6
 }
 
 // AcceptBestAnswer 由楼主在事务内采纳或取消最佳答案，自动结算悬赏或首次采纳奖励并通知答主。
+//
+// 并发与重复提交安全性（通过主题行级锁 SELECT ... FOR UPDATE 串行化保证）：
+//   - 悬赏帖赏金全帖只发放一次；已发放后不允许取消或改采纳对象，明确返回冲突错误；
+//   - 普通主题首次采纳奖励全帖只发一次，取消采纳时自动收回，重新采纳他人不重复发放；
+//   - 同一回复的重复采纳请求为幂等空操作，不产生重复赏金、流水、通知或未读计数偏差；
+//   - 并发提交时只有第一个请求生效，其余请求收到冲突错误且无任何余额/明细副作用。
 func (s *ForumService) AcceptBestAnswer(ctx context.Context, userID, threadID, replyID uint64) (bool, error) {
 	now := time.Now()
+	cfg := s.siteCfg(ctx)
 	var rewardedUserID uint64
 	var rewarded bool
 
@@ -983,15 +990,40 @@ func (s *ForumService) AcceptBestAnswer(ctx context.Context, userID, threadID, r
 		if t.UserID != userID {
 			return fmt.Errorf("%w: 仅楼主可以采纳最佳答案", ErrForbidden)
 		}
-		if t.BountyCoins > 0 && t.BountyPaid {
-			return fmt.Errorf("%w: 该悬赏帖已发放赏金，不可取消或更改最佳答案", ErrConflict)
-		}
+
+		// 取消采纳（reply_id = 0）
 		if replyID == 0 {
+			if t.AcceptedReplyID == nil {
+				return nil // 幂等：当前没有最佳答案
+			}
+			if t.BountyCoins > 0 && t.BountyPaid {
+				return fmt.Errorf("%w: 该悬赏帖已发放赏金，不可取消或更改最佳答案", ErrConflict)
+			}
+			// 普通主题：取消时收回已发放的首次采纳奖励，保证前答主余额回到采纳前水平
+			if err := revokeBestAnswerRewardTx(tx, &t, now); err != nil {
+				return err
+			}
 			return tx.Model(&model.Thread{}).Where("id = ?", t.ID).Updates(map[string]any{
 				"accepted_reply_id": nil,
 				"updated_at":        now,
 			}).Error
 		}
+
+		// 已存在最佳答案时的重复/变更请求
+		if t.AcceptedReplyID != nil {
+			if *t.AcceptedReplyID == replyID {
+				return nil // 幂等：同一回复的重复采纳，无任何副作用
+			}
+			if t.BountyCoins > 0 && t.BountyPaid {
+				return fmt.Errorf("%w: 该悬赏帖已发放赏金，不可取消或更改最佳答案", ErrConflict)
+			}
+			return fmt.Errorf("%w: 已采纳其他回复为最佳答案，如需更换请先取消采纳", ErrConflict)
+		}
+		if t.BountyCoins > 0 && t.BountyPaid {
+			// 数据兜底：已结悬赏但无最佳答案的异常状态不允许再次结算
+			return fmt.Errorf("%w: 该悬赏帖已发放赏金，不可取消或更改最佳答案", ErrConflict)
+		}
+
 		var r model.Reply
 		if err := tx.Where("id = ? AND thread_id = ? AND deleted_at IS NULL", replyID, threadID).First(&r).Error; err != nil {
 			return ErrNotFound
@@ -1004,7 +1036,6 @@ func (s *ForumService) AcceptBestAnswer(ctx context.Context, userID, threadID, r
 			"accepted_reply_id": r.ID,
 			"updated_at":        now,
 		}
-		cfg := s.siteCfg(ctx)
 		var notifyContent string
 		if t.BountyCoins > 0 {
 			updates["bounty_paid"] = true
@@ -1017,7 +1048,9 @@ func (s *ForumService) AcceptBestAnswer(ctx context.Context, userID, threadID, r
 		} else {
 			// Normal thread: award configured coins & reputation only once per thread
 			var already int64
-			_ = tx.Model(&model.CoinLog{}).Where("biz_type = ? AND biz_id = ?", "best_answer", t.ID).Count(&already).Error
+			if err := tx.Model(&model.CoinLog{}).Where("biz_type = ? AND biz_id = ?", "best_answer", t.ID).Count(&already).Error; err != nil {
+				return err
+			}
 			if already == 0 && (cfg.AcceptAnswerCoins > 0 || cfg.AcceptAnswerRep > 0) {
 				if cfg.AcceptAnswerCoins > 0 {
 					if _, err := adjustCoinsTx(tx, r.UserID, cfg.AcceptAnswerCoins, "best_answer", &t.ID, fmt.Sprintf("回复被采纳为《%s》最佳答案", t.Title), now); err != nil {
@@ -1028,8 +1061,10 @@ func (s *ForumService) AcceptBestAnswer(ctx context.Context, userID, threadID, r
 					_, _ = grantReputationTx(ctx, tx, s.rdb, r.UserID, cfg.AcceptAnswerRep, 0, now)
 				}
 				rewarded = true
+				notifyContent = fmt.Sprintf("感谢你的热心解答，该回复已置顶高亮展示（首次采纳奖励 +%d 酷币、+%d 威望）。", cfg.AcceptAnswerCoins, cfg.AcceptAnswerRep)
+			} else {
+				notifyContent = "感谢你的热心解答，该回复已被楼主采纳为最佳答案并置顶高亮展示。"
 			}
-			notifyContent = fmt.Sprintf("感谢你的热心解答，该回复已置顶高亮展示（首次采纳奖励 +%d 酷币、+%d 威望）。", cfg.AcceptAnswerCoins, cfg.AcceptAnswerRep)
 		}
 
 		if err := tx.Model(&model.Thread{}).Where("id = ?", t.ID).Updates(updates).Error; err != nil {
@@ -1055,6 +1090,43 @@ func (s *ForumService) AcceptBestAnswer(ctx context.Context, userID, threadID, r
 		invalidateUnreadCache(ctx, s.rdb, rewardedUserID)
 	}
 	return rewarded, nil
+}
+
+// revokeBestAnswerRewardTx 在事务内收回普通主题已发放的首次采纳酷币奖励。
+// 通过 best_answer 发放记录定位获奖用户与实际金额（不受后台配置调整影响），
+// 并以 best_answer_revoke 流水保证全帖只收回一次；获奖用户余额不足时按剩余余额收回。
+func revokeBestAnswerRewardTx(tx *gorm.DB, t *model.Thread, now time.Time) error {
+	var grant model.CoinLog
+	if err := tx.Where("biz_type = ? AND biz_id = ?", "best_answer", t.ID).
+		Order("id").First(&grant).Error; err != nil {
+		return nil // 从未发放过首次采纳奖励
+	}
+	if grant.Delta <= 0 {
+		return nil
+	}
+	var revoked int64
+	if err := tx.Model(&model.CoinLog{}).
+		Where("biz_type = ? AND biz_id = ?", "best_answer_revoke", t.ID).
+		Count(&revoked).Error; err != nil {
+		return err
+	}
+	if revoked > 0 {
+		return nil // 已收回过，幂等返回
+	}
+	var u model.User
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Select("id", "coins").First(&u, grant.UserID).Error; err != nil {
+		return err
+	}
+	deduct := grant.Delta
+	if uint(deduct) > u.Coins {
+		deduct = int(u.Coins)
+	}
+	if _, err := adjustCoinsTx(tx, grant.UserID, -deduct, "best_answer_revoke", &t.ID,
+		fmt.Sprintf("取消《%s》最佳答案，收回首次采纳奖励", t.Title), now); err != nil {
+		return err
+	}
+	return nil
 }
 
 // CountUserContent 统计指定用户未删除的主题总数与回复总数。
