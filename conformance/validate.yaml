@@ -1,0 +1,565 @@
+# Project files in, diagnostics out. `files` are paths inside a project.
+# `expect: []` means the project is valid.
+cases:
+  - name: tags-only project is complete
+    files:
+      config/tags/a.yaml: |
+        a:
+          temp: { source: "modbus://10.0.0.5/holding/0", type: float32, unit: "°C", range: [0, 200] }
+    expect: []
+
+  - name: alarm limit outside range
+    files:
+      config/tags/a.yaml: |
+        a:
+          temp:
+            source: "modbus://10.0.0.5/holding/0"
+            type: float32
+            range: [0, 200]
+            alarms: { high_high: { limit: 220, priority: 1, message: m } }
+    expect:
+      - { severity: error, path: a.temp.alarms.high_high.limit, requirement: REQ-TAG-003 }
+
+  - name: alarm limits out of order
+    files:
+      config/tags/a.yaml: |
+        a:
+          temp:
+            source: "modbus://10.0.0.5/holding/0"
+            type: float32
+            range: [0, 200]
+            alarms:
+              high: { limit: 190, priority: 2, message: m }
+              high_high: { limit: 180, priority: 1, message: m }
+    expect:
+      - { severity: error, path: a.temp.alarms, requirement: REQ-TAG-004 }
+
+  - name: both source and derived
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "modbus://10.0.0.5/holding/0", type: float32, range: [0, 1] }
+          y: { source: "modbus://10.0.0.5/holding/2", derived: "a.x * 2", type: float32, range: [0, 2] }
+    expect:
+      - { severity: error, path: a.y, requirement: REQ-TAG-002 }
+
+  - name: neither source nor derived
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { type: bool }
+    expect:
+      - { severity: error, path: a.x, requirement: REQ-TAG-002 }
+
+  - name: unknown source scheme
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "profibus://10.0.0.5/1", type: bool }
+    expect:
+      - { severity: error, path: a.x.source, requirement: REQ-TAG-005 }
+
+  - name: simulated sources of every generator
+    files:
+      config/tags/a.yaml: |
+        a:
+          t: { source: "sim://sine:20:180:60s", type: float32, unit: C, range: [0, 200] }
+          w: { source: "sim://walk:50:0.5:0:100", type: uint16, unit: "%", range: [0, 100] }
+          s: { source: "sim://step:false:true:30s", type: bool }
+          c: { source: "sim://cycle:5s:1:2:3", type: int16, unit: n, range: [0, 5] }
+    expect: []
+
+  - name: a simulated source that is not a generator
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "sim://nonsense", type: float32, unit: C, range: [0, 1] }
+          y: { source: "sim://sine:180:20:60s", type: float32, unit: C, range: [0, 200] }
+    expect:
+      - { severity: error, path: a.x.source, requirement: REQ-DRV-013 }
+      - { severity: error, path: a.y.source, requirement: REQ-DRV-013 }
+
+  - name: a generator whose values do not match the tag type
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "sim://sine:0:1:10s", type: bool }
+          y: { source: "sim://cycle:10s:false:true", type: float32, unit: C, range: [0, 1] }
+          z: { source: "sim://step:0:1:5s", type: bool }
+    expect:
+      - { severity: error, path: a.x.source, requirement: REQ-DRV-014 }
+      - { severity: error, path: a.y.source, requirement: REQ-DRV-014 }
+      - { severity: error, path: a.z.source, requirement: REQ-DRV-014 }
+
+  - name: a device tag's simulate generator is checked like a sim:// source (REQ-DRV-030)
+    files:
+      config/tags/a.yaml: |
+        a:
+          ok: { source: "modbus://10.0.0.5/holding/0", simulate: "walk:24:0.5:18:32", type: float32, unit: C, range: [0, 50] }
+          on: { source: "modbus://10.0.0.5/coil/0", simulate: "cycle:5m:false:true", type: bool }
+          bad: { source: "modbus://10.0.0.5/holding/2", simulate: "sine:9:1:10s", type: float32, unit: C, range: [0, 50] }
+          kind: { source: "modbus://10.0.0.5/coil/1", simulate: "sine:0:1:10s", type: bool }
+          twice: { source: "sim://sine:0:1:10s", simulate: "sine:0:1:10s", type: float32, unit: C, range: [0, 1] }
+          sum: { derived: "a.ok + 1", simulate: "sine:0:1:10s", type: float32, unit: C, range: [0, 60] }
+    expect:
+      - { severity: error, path: a.bad.simulate, requirement: REQ-DRV-013 }
+      - { severity: error, path: a.kind.simulate, requirement: REQ-DRV-014 }
+      - { severity: error, path: a.twice.simulate, requirement: REQ-DRV-030 }
+      - { severity: error, path: a.sum.simulate, requirement: REQ-DRV-030 }
+
+  - name: a duration has one syntax everywhere
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "sim://sine:0:1:10s", type: float32, unit: C, range: [0, 1], scan_rate: .5s }
+          y: { source: "sim://sine:0:1:10s", type: float32, unit: C, range: [0, 1], scan_rate: 1.s }
+          z: { source: "sim://sine:0:1:10s", type: float32, unit: C, range: [0, 1], scan_rate: 4.1m }
+    expect:
+      - { severity: error, path: a.x.scan_rate, requirement: REQ-TAG-014 }
+      - { severity: error, path: a.y.scan_rate, requirement: REQ-TAG-014 }
+
+  - name: reserved name
+    files:
+      config/tags/a.yaml: |
+        _iron:
+          x: { source: "modbus://10.0.0.5/coil/0", type: bool }
+    expect:
+      - { severity: error, path: _iron, requirement: REQ-TAG-007 }
+
+  - name: same tag defined in two files
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "modbus://10.0.0.5/coil/0", type: bool }
+      config/tags/b.yaml: |
+        a:
+          x: { source: "modbus://10.0.0.5/coil/1", type: bool }
+    expect:
+      - { severity: error, path: a.x, requirement: REQ-TAG-006 }
+
+  - name: writable target in a tag file
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "modbus://10.0.0.5/coil/0", target: "modbus://10.0.0.5/coil/0", type: bool }
+    expect:
+      - { severity: error, path: a.x.target, requirement: REQ-RWS-002 }
+
+  - name: datasheet address notation
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "modbus://10.0.0.5/holding/40001", type: uint16, range: [0, 100] }
+    expect:
+      - { severity: error, path: a.x.source, requirement: REQ-DRV-009 }
+
+  - name: expression type mismatch
+    files:
+      config/tags/a.yaml: |
+        a:
+          run: { source: "modbus://10.0.0.5/coil/0", type: bool }
+          amps: { source: "modbus://10.0.0.5/holding/0", type: float32, range: [0, 50] }
+          bad: { derived: "a.run + a.amps", type: float32, range: [0, 50] }
+    expect:
+      - { severity: error, path: a.bad.derived, requirement: REQ-EXP-002 }
+
+  - name: if branches of different types
+    files:
+      config/tags/a.yaml: |
+        a:
+          run: { source: "modbus://10.0.0.5/coil/0", type: bool }
+          amps: { source: "modbus://10.0.0.5/holding/0", type: float32, range: [0, 50] }
+          bad: { derived: "if(a.run, a.amps, false)", type: float32, range: [0, 50] }
+    expect:
+      - { severity: error, path: a.bad.derived, requirement: REQ-EXP-001 }
+
+  - name: unknown reference
+    files:
+      config/tags/a.yaml: |
+        a:
+          y: { derived: "a.missing * 2", type: float32, range: [0, 2] }
+    expect:
+      - { severity: error, path: a.y.derived, requirement: REQ-EXP-005 }
+
+  - name: a derived expression without a tag reference
+    files:
+      config/tags/a.yaml: |
+        a:
+          k: { derived: "2 + 3", type: float32, unit: "1", range: [0, 9] }
+    expect:
+      - { severity: error, path: a.k.derived, requirement: REQ-TAG-015 }
+
+  - name: cycle among derived tags
+    files:
+      config/tags/a.yaml: |
+        a:
+          p: { derived: "a.q + 1", type: float32, range: [0, 9] }
+          q: { derived: "a.p + 1", type: float32, range: [0, 9] }
+    expect:
+      - { severity: error, path: a.p.derived, requirement: REQ-EXP-003 }
+
+  # Both constructs are reported: the anchor where it is defined, the merge
+  # key where it is used.
+  - name: YAML anchors and merge keys are outside the subset
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: &base { source: "modbus://10.0.0.5/holding/0", type: float32, range: [0, 1] }
+          y: { <<: *base, source: "modbus://10.0.0.5/holding/2" }
+    expect:
+      - { severity: error, path: a.x, requirement: REQ-CFG-005 }
+      - { severity: error, path: a.y, requirement: REQ-CFG-005 }
+
+  - name: a numeric alarm must be named for its direction
+    files:
+      config/tags/a.yaml: |
+        a:
+          temp:
+            source: "modbus://10.0.0.5/holding/0"
+            type: float32
+            unit: "°C"
+            range: [0, 200]
+            alarms: { too_hot: { limit: 180, priority: 2, message: m } }
+    expect:
+      - { severity: error, path: a.temp.alarms.too_hot, requirement: REQ-ALM-004 }
+
+  - name: a value wider than its connection's max_block
+    files:
+      config/connections.yaml: |
+        plc_01: { host: 10.0.0.5, max_block: 2 }
+      config/tags/a.yaml: |
+        a:
+          fits: { source: "modbus://plc_01/holding/0", type: float32, range: [0, 1] }
+          wide: { source: "modbus://plc_01/holding/2", type: float64, range: [0, 1] }
+          coil: { source: "modbus://plc_01/coil/0", type: bool }
+    expect:
+      - { severity: error, path: a.wide.source, requirement: REQ-DRV-020 }
+
+  - name: a literal host whose system-tag segment equals a defined alias
+    files:
+      config/connections.yaml: |
+        ip_10_0_0_5: { host: 10.0.0.6 }
+      config/tags/a.yaml: |
+        a:
+          x: { source: "modbus://ip_10_0_0_5/holding/0", type: int16, range: [0, 1] }
+          y: { source: "modbus://10.0.0.5/holding/0", type: int16, range: [0, 1] }
+    expect:
+      - { severity: error, path: a.y.source, requirement: REQ-DRV-019 }
+
+  - name: two literal hosts with the same system-tag segment
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "modbus://plc-a/holding/0", type: int16, range: [0, 1] }
+          y: { source: "modbus://plc.a/holding/0", type: int16, range: [0, 1] }
+          z: { source: "modbus://plc-a/holding/1", type: int16, range: [0, 1] }
+    expect:
+      - { severity: error, path: a.y.source, requirement: REQ-DRV-019 }
+
+  - name: a zero connection timeout
+    files:
+      config/connections.yaml: |
+        plc_01: { host: 10.0.0.5, timeout: 0s }
+    expect:
+      - { severity: error, path: plc_01.timeout, requirement: REQ-DRV-025 }
+
+  - name: a connection alias that is not a path segment
+    files:
+      config/connections.yaml: |
+        plc.01: { host: 10.0.0.5 }
+        Plc_02: { host: 10.0.0.6 }
+        plc-03: { host: 10.0.0.7 }
+        plc_04: { host: 10.0.0.8 }
+    expect:
+      - { severity: error, path: plc.01, requirement: REQ-DRV-028 }
+      - { severity: error, path: Plc_02, requirement: REQ-DRV-028 }
+      - { severity: error, path: plc-03, requirement: REQ-DRV-028 }
+
+  - name: an out-of-range max_block is reported once, not again for each wide tag
+    files:
+      config/connections.yaml: |
+        plc_01: { host: 10.0.0.5, max_block: 0 }
+      config/tags/a.yaml: |
+        a:
+          wide: { source: "modbus://plc_01/holding/0", type: float64, range: [0, 1] }
+    expect:
+      - { severity: error, path: plc_01.max_block }
+
+  - name: the historian configuration is optional and every key has a default
+    files:
+      config/historian.yaml: |
+        retention:
+          raw: 30d
+          aggregates_1d: forever
+    expect: []
+
+  - name: historian retention periods are durations or forever
+    files:
+      config/historian.yaml: |
+        retention:
+          raw: 90d
+          aggregates_1m: 2y
+          aggregates_5m: 0d
+          aggregates_1h: "5"
+          alarms: forever
+          compression: 7d
+        archive: s3
+    expect:
+      - { severity: error, path: retention.aggregates_1m, requirement: REQ-HIS-013 }
+      - { severity: error, path: retention.aggregates_5m, requirement: REQ-HIS-013 }
+      - { severity: error, path: retention.aggregates_1h, requirement: REQ-HIS-013 }
+      - { severity: error, path: retention.compression, requirement: REQ-HIS-013 }
+      - { severity: error, path: archive, requirement: REQ-HIS-013 }
+
+  - name: raw history must outlive the widest rollup bucket
+    files:
+      config/historian.yaml: |
+        retention:
+          raw: 23h
+    expect:
+      - { severity: error, path: retention.raw, requirement: REQ-HIS-014 }
+
+  - name: the notification configuration is optional; a complete one is valid
+    files:
+      config/notifications.yaml: |
+        recipients:
+          shift_operator:
+            telegram: 123456789
+          plant_manager:
+            telegram: -1001234567890
+          announcements:
+            telegram: "@farm_alarms"
+        policies:
+          critical:
+            - notify: [shift_operator]
+            - after: 5m
+              notify: [plant_manager]
+          high:
+            - notify: [shift_operator, announcements]
+        liveness:
+          every: 24h
+          notify: [shift_operator]
+          ping_every: 5m
+        link: https://iron.example.farm
+    expect: []
+
+  - name: notification recipients, policies, steps, and liveness are checked
+    files:
+      config/notifications.yaml: |
+        recipients:
+          shift_operator:
+            telegram: 0123
+          Night_Shift:
+            telegram: 42
+          two_ways:
+            telegram: 42
+            email: a@example.com
+          pager:
+            sms: "+15550100"
+        policies:
+          urgent:
+            - notify: [shift_operator]
+          critical:
+            - notify: [nobody]
+            - after: 5m
+              notify: [shift_operator]
+            - after: 5m
+              notify: [shift_operator]
+            - after: soon
+              notify: [shift_operator]
+            - after: 1h
+              repeat: true
+              notify: [shift_operator]
+          low: []
+        liveness:
+          every: 0s
+          notify: shift_operator
+        link: http://iron.example.farm
+        escalate: yes
+    expect:
+      - { severity: error, path: recipients.shift_operator.telegram, requirement: REQ-NTF-001 }
+      - { severity: error, path: recipients.Night_Shift, requirement: REQ-NTF-001 }
+      - { severity: error, path: recipients.two_ways, requirement: REQ-NTF-001 }
+      - { severity: error, path: recipients.pager.sms, requirement: REQ-NTF-001 }
+      - { severity: error, path: policies.urgent, requirement: REQ-NTF-001 }
+      - { severity: error, path: "policies.critical[0].notify", requirement: REQ-NTF-001 }
+      - { severity: error, path: "policies.critical[2].after", requirement: REQ-NTF-001 }
+      - { severity: error, path: "policies.critical[3].after", requirement: REQ-NTF-001 }
+      - { severity: error, path: "policies.critical[4].repeat", requirement: REQ-NTF-001 }
+      - { severity: error, path: policies.low, requirement: REQ-NTF-001 }
+      - { severity: error, path: liveness.every, requirement: REQ-NTF-001 }
+      - { severity: error, path: liveness.notify, requirement: REQ-NTF-001 }
+      - { severity: error, path: link, requirement: REQ-NTF-001 }
+      - { severity: error, path: escalate, requirement: REQ-NTF-001 }
+
+  - name: a bot token in configuration is refused, wherever it is written
+    files:
+      config/notifications.yaml: |
+        token: "123456:ABC-DEF"
+        recipients:
+          shift_operator:
+            telegram: 123456789
+            token: "123456:ABC-DEF"
+        policies:
+          critical:
+            - notify: [shift_operator]
+    expect:
+      - { severity: error, path: token, requirement: REQ-NTF-002 }
+      - { severity: error, path: recipients.shift_operator.token, requirement: REQ-NTF-002 }
+
+  - name: a command cannot write one bit of a register
+    files:
+      config/commands/c.yaml: |
+        site:
+          flag: { target: "modbus://plc/holding/0x0010?bit=3", type: bool }
+    expect:
+      - { severity: error, path: site.flag.target, requirement: REQ-CMD-012 }
+
+  - name: no driver writes a non-Modbus target
+    files:
+      config/commands/c.yaml: |
+        site:
+          valve: { target: "opcua://plc/ns=2;s=Valve", type: bool }
+    expect:
+      - { severity: error, path: site.valve.target, requirement: REQ-CMD-012 }
+
+  - name: max_step and feedback_tolerance need a feedback tag
+    files:
+      config/commands/c.yaml: |
+        site:
+          setpoint: { target: "modbus://plc/holding/0x0010", type: float32, limits: [0, 100], max_step: 10, feedback_tolerance: 1 }
+    expect:
+      - { severity: error, path: site.setpoint.feedback_tolerance, requirement: REQ-CMD-012 }
+      - { severity: error, path: site.setpoint.max_step, requirement: REQ-CMD-012 }
+
+  - name: a bool feedback tag for a numeric command
+    files:
+      config/tags/t.yaml: |
+        site:
+          running: { source: "modbus://plc/coil/0x0001", type: bool }
+      config/commands/c.yaml: |
+        site:
+          setpoint: { target: "modbus://plc/holding/0x0010", type: float32, feedback_tag: site.running }
+    expect:
+      - { severity: error, path: site.setpoint.feedback_tag, requirement: REQ-CMD-012 }
+
+  - name: limits on a bool command and limits an integer type cannot hold
+    files:
+      config/commands/c.yaml: |
+        site:
+          pump: { target: "modbus://plc/coil/0x0001", type: bool, limits: [0, 1] }
+          speed: { target: "modbus://plc/holding/0x0020", type: uint16, limits: [-5, 70000] }
+    expect:
+      - { severity: error, path: site.pump.limits, requirement: REQ-CMD-012 }
+      - { severity: error, path: site.speed.limits, requirement: REQ-CMD-012 }
+
+  - name: a zero feedback timeout
+    files:
+      config/tags/t.yaml: |
+        site:
+          position: { source: "modbus://plc/holding/0x000E", type: float32, unit: "%", range: [0, 100] }
+      config/commands/c.yaml: |
+        site:
+          setpoint: { target: "modbus://plc/holding/0x0010", type: float32, unit: "%", feedback_tag: site.position, feedback_timeout: 0s }
+    expect:
+      - { severity: error, path: site.setpoint.feedback_timeout, requirement: REQ-CMD-012 }
+
+  - name: a feedback tag in another unit, or scaled, is never converted implicitly
+    files:
+      config/tags/t.yaml: |
+        site:
+          position: { source: "modbus://plc/holding/0x000E", type: float32, unit: "mm", range: [0, 500] }
+          raw_position: { source: "modbus://plc/holding/0x0012", type: float32, unit: "%", range: [0, 100], scaling: { raw: [0, 27648], engineering: [0, 100] } }
+      config/commands/c.yaml: |
+        site:
+          setpoint: { target: "modbus://plc/holding/0x0010", type: float32, unit: "%", feedback_tag: site.position }
+          scaled: { target: "modbus://plc/holding/0x0014", type: float32, unit: "%", feedback_tag: site.raw_position }
+    expect:
+      - { severity: error, path: site.scaled.feedback_tag, requirement: REQ-CMD-012 }
+      - { severity: error, path: site.setpoint.feedback_tag, requirement: REQ-CMD-012 }
+
+  - name: evidence on a tag, an alarm, a command, and a connection, in any language, citing a document not on disk
+    requirement: REQ-CFG-013
+    files:
+      config/connections.yaml: |
+        plc_01:
+          host: 10.0.0.5
+          evidence: { document: "https://archive.example/docs/PLC-01 Modbus map.pdf", at: 3 }
+      config/tags/a.yaml: |
+        a:
+          current:
+            source: "modbus://plc_01/holding/11"
+            type: float32
+            unit: A
+            range: [0, 50]
+            evidence:
+              document: "docs/Паспорта/Насос Н-1, руководство.pdf"
+              at: "с. 47, табл. 5"
+              quote: "Регистр 40012 содержит ток двигателя насоса Н-1 в десятых долях ампера; Регистр 40012 содержит ток двигателя насоса Н-1 в десятых долях ампера; Регистр 40012 содержит ток двигателя насоса Н-1 в десят."
+            alarms:
+              high:
+                limit: 40
+                priority: 2
+                message: "Перегрузка насоса"
+                evidence: { document: "ТМ-101-ЭМ лист 5", at: "поз. 3" }
+      config/commands/a.yaml: |
+        a:
+          start:
+            target: "modbus://plc_01/coil/0"
+            type: bool
+            evidence: { document: io.xlsx, at: "sheet 'IO', row 12" }
+    expect: []
+
+  - name: evidence that is not a mapping
+    requirement: REQ-CFG-012
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "modbus://h/coil/0", type: bool, evidence: "manual p. 4" }
+    expect:
+      - { severity: error, path: a.x.evidence, requirement: REQ-CFG-012 }
+
+  - name: evidence needs a document and knows only document, at, and quote
+    requirement: REQ-CFG-012
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "modbus://h/coil/0", type: bool, evidence: { at: "p. 4", page: 4 } }
+    expect:
+      - { severity: error, path: a.x.evidence, requirement: REQ-CFG-012 }
+      - { severity: error, path: a.x.evidence.page, requirement: REQ-CFG-012 }
+
+  - name: an evidence value is one non-empty scalar
+    requirement: REQ-CFG-012
+    files:
+      config/tags/a.yaml: |
+        a:
+          x: { source: "modbus://h/coil/0", type: bool, evidence: { document: "", at: [4, 5] } }
+      config/commands/a.yaml: |
+        a:
+          start:
+            target: "modbus://h/coil/1"
+            type: bool
+            evidence:
+              document: { name: manual }
+    expect:
+      - { severity: error, path: a.x.evidence.document, requirement: REQ-CFG-012 }
+      - { severity: error, path: a.x.evidence.at, requirement: REQ-CFG-012 }
+      - { severity: error, path: a.start.evidence.document, requirement: REQ-CFG-012 }
+
+  - name: a quote of more than 200 characters
+    requirement: REQ-CFG-012
+    files:
+      config/tags/a.yaml: |
+        a:
+          x:
+            source: "modbus://h/coil/0"
+            type: bool
+            alarms:
+              trip:
+                state: true
+                priority: 1
+                message: m
+                evidence: { document: d, quote: "Регистр 40012 содержит ток двигателя насоса Н-1 в десятых долях ампера; Регистр 40012 содержит ток двигателя насоса Н-1 в десятых долях ампера; Регистр 40012 содержит ток двигателя насоса Н-1 в десяты." }
+    expect:
+      - { severity: error, path: a.x.alarms.trip.evidence.quote, requirement: REQ-CFG-012 }

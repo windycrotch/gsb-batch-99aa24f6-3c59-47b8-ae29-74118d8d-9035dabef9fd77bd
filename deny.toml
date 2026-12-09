@@ -1,0 +1,24 @@
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+[licenses]
+allow = ["Apache-2.0", "MIT", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.8
+exceptions = [
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
+unused-license-exception = "allow"
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

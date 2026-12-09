@@ -1,0 +1,19 @@
+[package]
+name = "iron-sqlite"
+description = "The one way IRON opens a local SQLite store: owner-only creation, a durability profile, an integrity check, numbered migrations, and refusal of a newer schema."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iron-domain = { path = "../iron-domain" }
+log = { version = "0.4.35", default-features = false }
+rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
+
+[dev-dependencies]
+iron-testkit = { path = "../iron-testkit" }

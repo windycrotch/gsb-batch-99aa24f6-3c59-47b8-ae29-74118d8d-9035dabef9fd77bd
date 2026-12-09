@@ -1,0 +1,305 @@
+---
+status: draft
+type: spec
+depends-on: [tag-engine, historian, alarm-engine, read-write-separation, security, visual-system]
+---
+
+# HTTP and WebSocket API
+
+What the server role offers the browser UI and anything else that reads a
+running site: JSON over HTTP for current values, history, the alarm list,
+and alarm operator actions, and one read-only WebSocket for live updates.
+The auto-dashboard ([visual-system.md](visual-system.md)) is built on
+exactly this API and nothing else. The HTTP stack is chosen in
+[ADR 0021](../decisions/0021-http-stack-and-runtime-wiring.md).
+
+> **Status:** served by `iron server --role all` ([cli.md](cli.md#iron-server)).
+> There is no authentication yet, so the API listens on loopback only
+> ([security.md](security.md#until-authentication-exists)). The command
+> endpoint is the Command Service's, served beside this API under the same
+> refusals; outside `--sim` and `iron dev` it refuses every command
+> ([security.md](security.md#until-authentication-exists)). Nothing else
+> here can reach the WRITE path ([read-write-separation.md](read-write-separation.md)).
+
+## Conventions
+
+- Every endpoint is under `/api/v1/`. Bodies are JSON in UTF-8.
+- Times are integers: milliseconds since the Unix epoch, UTC.
+- A **tag state** is `{"value": …, "quality": "GOOD" | "UNCERTAIN" | "BAD",
+  "ts": …, "clock_suspect": …}` — the tag engine's current state
+  ([tag-engine.md](tag-engine.md#current-state)). `value` is a number, a
+  boolean, or `null` when the sample carried none. Where a tag state is
+  expected, `null` means the tag is **unknown**: the server has no current
+  state for it, or it lapsed (`REQ-ENG-013`).
+- An **alarm view** is `{"tag", "alarm", "priority", "message", "cause",
+  "consequence", "operator_action", "state", "active", "unacknowledged",
+  "shelved_until", "out_of_service", "suppressed", "annunciated"}`:
+  the configuration of one alarm and its journal state
+  ([alarm-engine.md](alarm-engine.md#alarm-state-machine-isa-182)), with
+  `state` one of `NORMAL`, `UNACK_ACTIVE`, `ACK_ACTIVE`, `UNACK_RTN`, and
+  `null` for absent rationalization fields and for `shelved_until` when
+  the alarm is not shelved.
+- Every error response MUST carry a 4xx or 5xx status and the body
+  `{"error": {"code": "…", "message": "…"}}` — including the server's own
+  refusals of an unknown path (404, `not_found`), a wrong method (405,
+  `method_not_allowed`), and an oversized body (413, `too_large`). `code`
+  is stable, `message` is for people. `REQ-API-014 integration`
+- A change that removes or renames a field, changes what a field means, or
+  requires a client to send something new MUST get a new version — the
+  `/api/v2/` prefix and a new WebSocket protocol number. Adding a field is
+  not a change of version, and a client ignores fields it does not know. `REQ-API-001 review`
+
+## Requests the server refuses
+
+Until authentication exists the listener is on loopback only
+(`REQ-SEC-002`); once it is built, a listener off loopback serves TLS
+([security.md](security.md#the-listener-and-tls)). A loopback port is
+still reachable by every web page the operator's browser opens, so two
+browser attacks are refused at the door:
+
+- On the plain-HTTP loopback listener, a request whose `Host` header is not `localhost` or a loopback IP
+  address — optionally with the port the server listens on, and no other
+  port — MUST be refused with status 421 and code `host`, and a request in
+  absolute form (`GET http://…/`) with status 400 and code `absolute_uri`,
+  before any handler runs. This defeats DNS rebinding, where a
+  hostile name resolves to `127.0.0.1` to read the API. `REQ-API-002 integration`
+- A `POST` MUST carry `Content-Type: application/json`, or it is refused
+  with status 415. A `POST` or a WebSocket upgrade that carries an `Origin`
+  header MUST be refused with status 403 and code `origin` unless the
+  origin is `http://` followed by the request's own `Host`. A page on
+  another site can therefore neither act on an alarm nor open the live
+  feed. `REQ-API-003 integration`
+
+## Endpoints
+
+| Method and path | Answers |
+|---|---|
+| `GET /api/v1/health` | `{"status": "ok", "api": 1}` |
+| `GET /api/v1/tags` | the configured tags |
+| `GET /api/v1/current` | current state of tags |
+| `GET /api/v1/history` | the historian's raw items or rollup buckets for one tag |
+| `GET /api/v1/alarms` | every configured alarm and the areas in flood |
+| `POST /api/v1/alarms/{tag}/{alarm}/{action}` | an operator action on one alarm |
+| `GET /api/v1/ws` | the WebSocket |
+| `GET /api/v1/dev` | the `iron dev` status; 404 `not_found` from a server that is not `iron dev` |
+| `GET /api/v1/commands` | the declared commands and the latest journal records |
+| `POST /api/v1/commands` | a command request to the Command Service |
+| `GET /api/v1/commands/{id}` | one command's journal record |
+| `GET /api/v1/field` | the field verification checklist and its progress (pending) |
+| `POST /api/v1/field/{tag}/{step}` | a field verification result for one step (pending) |
+| `POST /api/v1/field/report` | write the commissioning report into the project (pending) |
+
+### Tags
+
+- `GET /api/v1/tags` MUST answer `{"site": …, "tags": [...]}` with one entry
+  for every tag the project configures, ordered by path:
+  `{"path", "area", "type", "unit", "description", "range", "origin",
+  "alarms"}`, where `origin` is `source` or `derived`, `range` is
+  `[min, max]` or `null`, `unit` and `description` are `null` when the tag
+  has none, and `alarms` lists `{"name", "priority", "message"}`. It is
+  what a client needs to lay out a screen with zero configuration
+  (`REQ-VIS-001`). `REQ-API-004 integration`
+
+### Current state
+
+- `GET /api/v1/current` MUST answer `{"now": …, "tags": {path: state}}`
+  with the tag engine's current state of each tag named by a `tag` query
+  parameter (repeatable), or of every configured tag when none is named;
+  an unknown tag is `null`. A named tag that is neither configured nor a
+  system tag (`_iron.…`) the server has received a sample for is refused
+  with 404 and code `unknown_tag`. `REQ-API-005 integration`
+
+### History
+
+`GET /api/v1/history?tag=…&from=…&to=…&width=…` reads the historian
+([historian.md](historian.md#raw-range-query)). `width` is `raw` (the
+default), `1m`, `5m`, `1h`, or `1d`.
+
+- With `width=raw` the answer MUST be `{"tag", "from", "to", "width",
+  "items": [...]}` holding exactly the items of the raw range query
+  (`REQ-HIS-010`) in its order: `{"kind": "value", "ts", "value",
+  "quality", "clock_suspect", "carried"}`, `{"kind": "gap", "from", "to"}`,
+  and `{"kind": "lapse", "ts"}`. With a rollup width it MUST be the same
+  envelope with `"buckets": [...]`, each `{"start", "covered", "avg",
+  "min", "max", "last", "count", "quality"}` as the rollup defines them
+  (`REQ-HIS-011`, `REQ-HIS-012`). A value is a number: the historian
+  stores a `bool` tag as 0 or 1. `REQ-API-006 integration`
+- The server MUST refuse with 400 a query whose `from` is not before `to`,
+  a raw query longer than one day, and a rollup query of more than 10,000
+  buckets, and with 404 a tag that is neither configured nor a system tag
+  the server has received a sample for. Bounded queries keep
+  one request from holding the historian's read connection for long. `REQ-API-007 integration`
+
+### Alarms
+
+- `GET /api/v1/alarms` MUST answer `{"alarms": [...], "flood": [...]}`:
+  the alarm view of every configured alarm and of the server's own system
+  alarms (the delivery alarm, [notifications.md](notifications.md#in-the-server)),
+  ordered by tag and alarm name, and the areas in flood (`REQ-ALM-022`). `REQ-API-008 integration`
+- `POST /api/v1/alarms/{tag}/{alarm}/{action}`, with `action` one of
+  `acknowledge`, `shelve`, `unshelve`, `remove-from-service`, and
+  `return-to-service`, and a JSON object body — `{"duration_ms", "reason"}`
+  for `shelve`, `{"reason"}` for `remove-from-service`, `{}` otherwise —
+  MUST hand the action to the alarm journal (`REQ-ALM-016`) with the
+  requester's identity and role ([security.md](security.md#until-authentication-exists)),
+  and answer only after the journal committed it (`REQ-ALM-021`): 200 with
+  the alarm view after it; 409 with the refusal's code (`role`,
+  `not_unacknowledged`, `priority_one`, …) when the journal refuses; 404
+  with code `unknown_alarm`; 400 for a body that does not fit the action. `REQ-API-009 integration`
+
+An operator action changes alarm state, never machine state; it is not a
+command and does not pass the WRITE path
+([alarm-engine.md](alarm-engine.md#alarm-state-machine-isa-182)).
+
+### Commands
+
+The command endpoint belongs to the Command Service
+([command-path.md](command-path.md#the-command-service)). A **command
+record** is `{"id", "request_id", "command", "value", "previous",
+"issued_at", "ttl", "deadline", "awaits_feedback", "identity", "role",
+"confirmed", "state", "final", "reason", "outcome_unknown", "verified",
+"corrections", "events"}`: `verified` is true only for `CONFIRMED`, or an
+`EXECUTED` whose read-back matched, so an in-flight `EXECUTED` with
+`readback_failed` is never mistaken for proof; `state` is the latest of `ISSUED`, `DELIVERED`, `EXECUTED`,
+`CONFIRMED`, `REJECTED`, `FAILED`, `EXPIRED`; `previous` is the feedback
+tag's value when the command was issued; `events` lists every journal
+entry `{"state", "kind", "reason", "observed", "detail", "ts"}` with `kind`
+one of `issued`, `transition`, `final`, `correction`, `ignored`.
+
+- `POST /api/v1/commands` with the JSON body `{"command", "value",
+  "request_id", "confirmed"}` — `value` a number or a boolean,
+  `request_id` 1–64 letters, digits, `-` or `_`, `confirmed` optional and
+  `false` by default, no other field — MUST answer only after the journal
+  committed the request: 202 with `{"command": record, "duplicate": false}`
+  when it was issued, whatever its first state; 200 with `"duplicate":
+  true` and the first record for a `request_id` already used for the same
+  command and value; 409 `request_id_reused` for one used for another;
+  422 with the refusal's code (`out_of_limits`, `max_step`, `role`, …) and
+  the journaled record when the Command Service refuses it; 404
+  `unknown_command` for a command not declared; 400 `bad_body` or
+  `request_id` for a body that does not fit; 503 `journal` when the
+  request could not be journaled, in which case nothing was sent; and 403
+  `commands_disabled` where commands are refused
+  ([security.md](security.md#until-authentication-exists)). The body
+  parser is fuzzed (`fuzz/fuzz_targets/command_request.rs`). `REQ-API-016 integration`
+- `GET /api/v1/commands` MUST answer `{"enabled", "reason",
+  "definitions", "commands", "attention"}`: whether commands are served
+  and, when not, why; every declared command with its effective
+  definition; the 50 latest records, newest first; and the ids among them
+  that carry a correction. `GET /api/v1/commands/{id}` MUST answer
+  `{"command": record}`, or 404 `unknown_command_id`. The live state of a
+  command is read here, never from the WebSocket, which stays read-only
+  (`REQ-RWS-007`). `REQ-API-017 integration`
+
+### Field verification
+
+The checklist behind `/field` ([field-verification.md](field-verification.md#the-checklist-field)).
+A **field tag** is `{"tag", "kind", "signal", "unit", "status", "steps"}`:
+`kind` is `AI` or `DI`, `status` is `verified`, `failed`, `skipped`, or
+`pending`, and each step is `{"step", "instruction", "expected",
+"tolerance", "result"}`, where `result` is `null` or
+`{"result", "expected", "tolerance", "actual", "quality", "at", "by",
+"note"}` and `result` is `pass`, `fail`, or `skip`.
+
+- `GET /api/v1/field` MUST answer `{"tags": [...], "summary": {...}}`:
+  the field tags in path order and the number of tags in each status. `REQ-API-018 integration pending`
+- `POST /api/v1/field/{tag}/{step}` with a JSON object body
+  `{"result": "pass" | "fail" | "skip", "note"?: text}` MUST record the
+  result in the session (`REQ-FLD-007`) and answer only after the session
+  file was replaced: 200 with the field tag after it; 404 with code
+  `unknown_tag` or `unknown_step`; 400 with code `bad_body` for any other
+  body; 503 with code `field` when the session cannot be written. `REQ-API-019 integration pending`
+- `POST /api/v1/field/report` with the body `{}` MUST write the report
+  for every field tag into the project (`REQ-FLD-011`) and answer
+  `{"path", "markdown"}`, or 503 with code `field` when it cannot be
+  written. `REQ-API-020 integration pending`
+
+These requests pass the same `Host`, `Origin`, and content-type checks as
+every other (`REQ-API-002`, `REQ-API-003`). They record what a person saw;
+they change no machine state, and nothing in them is a command.
+
+## The WebSocket
+
+`GET /api/v1/ws` upgrades to a WebSocket carrying JSON text frames. It is
+the real-time feed of [tag-engine.md](tag-engine.md#subscriptions), and it
+is read-only (`REQ-RWS-007`): a client can subscribe and receive, and
+there is no message for anything else.
+
+```
+server → client   {"type": "hello", "protocol": 1, "now": 1700000000000}
+client → server   {"type": "subscribe", "tags": ["zone_1.air_temperature"], "alarms": true}
+server → client   {"type": "snapshot", "now": …, "tags": {"zone_1.air_temperature": {…} | null},
+                   "alarms": [ …alarm views… ], "flood": ["zone_1"]}
+server → client   {"type": "tag", "tag": "…", "state": {…}, "coalesced": 0}
+server → client   {"type": "unknown", "tag": "…", "coalesced": 0}
+server → client   {"type": "alarm", "alarm": { …alarm view… }, "coalesced": 2}
+server → client   {"type": "flood", "area": "zone_1", "in_flood": true, "coalesced": 0}
+server → client   {"type": "error", "code": "unknown_tag", "message": "…", "tags": ["…"]}
+server → client   {"type": "dev", "generation": 2, "config": "…", "status": "invalid",
+                   "diagnostics": [ …diagnostics… ], "message": null}     (iron dev only)
+```
+
+- The server MUST send `hello` first. The only message a client may send
+  is `subscribe`; on any other message, a frame that is not a JSON
+  `subscribe`, or a binary frame, the server MUST close the connection
+  with code 1008 and change nothing. `REQ-API-010 integration`
+- A `subscribe` MUST be answered with one `snapshot` holding the state of
+  every tag it names (`null` for an unknown tag) and, when `alarms` is
+  true, every alarm view and the areas in flood, taken between commits as
+  `REQ-ENG-009` defines; then the changes after it, each in its own
+  message, with none lost between the snapshot and the first change. A
+  change is a committed change of current state: when one intake batch
+  carries several samples of a tag, the feed shows the latest and the
+  historian keeps them all. A
+  later `subscribe` replaces the subscription and gets its own snapshot. A
+  `subscribe` naming a tag that is neither configured nor a system tag the
+  server has received is answered with an `error` of code `unknown_tag`
+  listing up to 20 of them, and the current subscription stays as it was.
+  A subscription therefore never holds more keys than the site has tags. `REQ-API-011 integration`
+- A connection MUST hold at most one pending message per tag, per alarm,
+  and per area, as `REQ-ENG-012` defines: a newer change replaces the
+  pending one, and `coalesced` says how many changes of that key the
+  client did not see. A client that reads slowly receives the latest state
+  of everything it watches, and the server never waits for it. The
+  listener asks the operating system for a 64 KiB send buffer per
+  connection, so a stalled client's backlog is the coalesced pending set,
+  not seconds of stale frames held in the kernel. `REQ-API-012 integration`
+- The server MUST bound what clients can make it hold: a client that has
+  not sent a complete request header within 5 s is disconnected; a
+  request body that has not fully arrived within 10 s is answered with 408
+  and code `timeout`, and one over 64 KiB with 413; at most
+  128 HTTP connections and 32 WebSockets are open at once, and one more is
+  answered with 503 and code `busy`; a WebSocket message or frame larger
+  than 1 MiB closes the connection with code 1009. These are fixed
+  limits, sized for one site's operators, not tuning knobs. `REQ-API-013 integration`
+- When the server shuts down it closes every WebSocket with code 1001;
+  when `iron dev` applies a new configuration, with code 1012. A client
+  reconnects, reads `/api/v1/tags` again, and subscribes again; the new
+  snapshot replaces whatever it showed.
+
+## iron dev status
+
+Under `iron dev` ([cli.md](cli.md#iron-dev)) the server also says which
+configuration it runs and why the files on disk are not running yet. The
+**dev status** is `{"generation", "config", "status", "diagnostics",
+"message"}`: `generation` counts the configurations applied since the
+process started, from 1; `config` is the running configuration's hash;
+`status` is `ok`, `invalid` (the saved files have errors, listed in
+`diagnostics` in the format of `iron validate --json`), or `refused` (the
+files validate but cannot be applied — a `--set` names a tag that is gone,
+the files cannot be read, or the new configuration did not start and the
+last valid one was started again — explained in `message`, with a hint).
+
+- Under `iron dev`, `GET /api/v1/dev` MUST answer the dev status, and
+  every WebSocket MUST receive it as a `dev` message right after `hello`
+  and again whenever it changes; a server that is not `iron dev` answers
+  404 and sends no `dev` message. A client ignores a message type it does
+  not know, so this is not a change of protocol (`REQ-API-001`). `REQ-API-015 integration`
+
+## What the API does not have yet
+
+Authentication ([security.md](security.md#authentication-and-authorization), specified, not built), browsing the
+alarm journal, runtime adjustments
+([config-lifecycle.md](config-lifecycle.md)), and generated client types
+([ADR 0010](../decisions/0010-svelte-for-the-ui.md)). Each arrives with the
+feature that needs it.

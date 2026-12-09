@@ -1,0 +1,28 @@
+[package]
+name = "iron-command"
+description = "The Command Service: the one WRITE path. Validates a command request against config/commands/, journals it durably before handing it to the transport, and tracks it to exactly one final state."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+iron-domain = { path = "../iron-domain" }
+iron-sqlite = { path = "../iron-sqlite" }
+iron-transport = { path = "../iron-transport" }
+log = { version = "0.4.35", default-features = false }
+rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+iron-config = { path = "../iron-config" }
+iron-drivers = { path = "../iron-drivers" }
+iron-edge = { path = "../iron-edge" }
+iron-testkit = { path = "../iron-testkit" }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

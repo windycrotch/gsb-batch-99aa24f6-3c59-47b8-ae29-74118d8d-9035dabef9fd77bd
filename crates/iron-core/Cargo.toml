@@ -1,0 +1,21 @@
+[package]
+name = "iron-core"
+description = "IRON's operations library on top of iron-config: lossless edits, the manifest and explain, the MCP operations registry, scaffolding, and imports. What the CLI and MCP wrap."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iron-config = { path = "../iron-config" }
+iron-domain = { path = "../iron-domain" }
+serde = { version = "1", features = ["derive"] }
+calamine = { version = "0.40.0", default-features = false }
+serde_json = "1"
+
+[dev-dependencies]
+iron-testkit = { path = "../iron-testkit" }

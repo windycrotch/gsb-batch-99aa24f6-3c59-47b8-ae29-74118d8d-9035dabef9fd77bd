@@ -1,0 +1,477 @@
+use iron_config::diag::plural;
+use iron_core::ops::{self, Cli, Kind, Operation};
+use iron_core::{io_list, scaffold};
+use iron_runtime::process_log;
+use serde_json::{Map, Value as Json};
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const OTHER_USAGE: &str = "  iron new NAME [--template blank|greenhouse]
+      scaffold a project in a new directory NAME
+  iron dev [--project DIR] [--port 4000 | --listen 127.0.0.1:4000] [--data-dir DIR] [--set TAG=GENERATOR]... [--log LEVEL]
+      run the site on the simulator with a live dashboard, and apply every saved
+      change to config/ without a restart; `iron dev --help` for more
+  iron test --sim [DIR] [--json]
+      run every simulation scenario
+  iron server [--role all] [--project DIR] [--port 4000 | --listen 127.0.0.1:4000] [--data-dir DIR] [--sim [--set TAG=GENERATOR]...] [--log LEVEL]
+      run the site in one process: acquisition, history, alarms, and the dashboard
+      on http://127.0.0.1:4000 (loopback only until authentication exists);
+      --sim reads only the simulator (sim:// sources and each tag's `simulate:`),
+      --set TAG=GENERATOR simulates one more tag;
+      commands (config/commands/) are served only with --sim, to the simulator; without it
+      every command request is refused until authentication exists;
+      data goes to --data-dir, else $IRON_DATA_DIR, else /var/iron; stop with Ctrl-C;
+      with config/notifications.yaml, alarms also go to Telegram (iron dev too): export
+      the bot's token as IRON_TELEGRAM_TOKEN first (and IRON_PING_URL for a dead-man's switch);
+      the process log goes to stderr, one line per event (journalctl -u iron under systemd):
+      --log off|error|warn|info|debug|trace, else $IRON_LOG, else info (warn for iron dev)
+  iron agent mcp [DIR]
+      serve validate, explain, generate, and probe as MCP tools over stdio
+  iron agent skill
+      print the conventions the scaffold ships as AGENTS.md
+  iron version
+  iron help
+
+DIR defaults to the current directory; explain and generate work in the
+current directory. Other commands in docs/specs/cli.md are not implemented yet.";
+
+const DEV_HELP: &str = "iron dev — the development loop: the site on the simulator, a live dashboard, hot reload
+
+Usage:
+  iron dev [--project DIR] [--port PORT | --listen ADDR:PORT] [--data-dir DIR] [--set TAG=GENERATOR]... [--log LEVEL]
+
+What it does:
+  Runs what `iron server --role all --sim` runs — acquisition, history, alarms, and the
+  dashboard on http://127.0.0.1:4000 — with the simulator as the only source: no device
+  connection is ever opened. A tag reads its `simulate:` generator (or its sim:// source);
+  a tag with neither shows as unknown.
+  It watches config/ and test/sim/scenarios/. A saved file that validates is applied
+  live: the dashboard reconnects and shows the change, history and alarm state are kept.
+  A file with errors is not applied: the site keeps the last good configuration and the
+  diagnostics (code, file:line, hint) appear in the browser and here.
+  Commands from config/commands/ can be sent from the dashboard: the simulator holds the
+  written value and the command's feedback tag moves to it, so you see the whole loop —
+  sent, executed, confirmed or failed — and every request in the command journal
+  (GET /api/v1/commands). No device is ever written.
+
+Options:
+  --project DIR          the project (default: the current directory)
+  --port PORT            listen on 127.0.0.1:PORT (default 4000)
+  --listen ADDR:PORT     listen on a loopback address of your choice
+  --data-dir DIR         history and alarm state (default: DIR/.iron, ignored by Git)
+  --set TAG=GENERATOR    simulate TAG with GENERATOR for this run, such as
+                         --set zone_1.air_temperature=sine:30:42:60s
+                         generators: sine:<min>:<max>:<period>, walk:<start>:<step>[:<min>:<max>],
+                         step:<before>:<after>:<at>, cycle:<dwell>:<v1>:<v2>[:<v>…]
+  --log LEVEL            the process log on stderr: off, error, warn, info, debug, trace
+                         (default: $IRON_LOG, else warn — this terminal already narrates
+                         what info would say; `iron server` defaults to info)
+  --scenario NAME        not implemented yet; run scenarios with `iron test --sim`
+  --plant                not implemented yet
+
+Exit codes: 0 stopped cleanly, 1 the project has errors at start, 2 environment error.";
+
+fn usage() -> String {
+    let ops: String = ops::OPERATIONS.iter().map(|op| format!("  {}\n      {}\n", op.usage(), op.summary)).collect();
+    format!("iron — industrial automation as text in Git\n\nUsage:\n{ops}{OTHER_USAGE}")
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let exit = |result: Result<bool, String>| match result {
+        Ok(passed) => ExitCode::from(u8::from(!passed)),
+        Err(message) => {
+            eprintln!("iron: {message}");
+            ExitCode::from(2)
+        }
+    };
+    let run = |command: fn(&Args) -> Result<bool, String>, flags: &[&str], valued: &[&str]| {
+        exit(Args::parse(&args[1..], flags, valued).and_then(|a| command(&a)))
+    };
+    match args.first().map(String::as_str) {
+        Some(name) if ops::find(name).is_some() => exit(operation(ops::find(name).unwrap_or(&ops::OPERATIONS[0]), &args[1..])),
+        Some("new") => run(new, &[], &["--template"]),
+        Some("agent") => run(agent, &[], &[]),
+        Some("test") => run(test, &["--json", "--sim"], &[]),
+        Some("server") => {
+            match Args::parse(&args[1..], &["--sim"], &["--role", "--project", "--listen", "--port", "--data-dir", "--set", "--log"]) {
+                Ok(a) => server(&a),
+                Err(message) => exit(Err(message)),
+            }
+        }
+        Some("dev") if args[1..].iter().any(|a| a == "--help" || a == "-h") => {
+            println!("{DEV_HELP}");
+            ExitCode::SUCCESS
+        }
+        Some("dev") => {
+            match Args::parse(&args[1..], &["--plant"], &["--project", "--listen", "--port", "--data-dir", "--set", "--scenario", "--log"])
+            {
+                Ok(a) => dev(&a),
+                Err(message) => exit(Err(message)),
+            }
+        }
+        Some("version" | "--version" | "-V") => {
+            println!("iron {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Some("help" | "--help" | "-h") => {
+            println!("{}", usage());
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("iron: {}\n\n{}", other.map_or("no command given".into(), |c| format!("unknown command '{c}'")), usage());
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn operation(op: &Operation, argv: &[String]) -> Result<bool, String> {
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{}", op.help());
+        return Ok(true);
+    }
+    let mut args = Map::new();
+    let mut positional = Vec::new();
+    let mut json = false;
+    let mut argv = argv.iter();
+    while let Some(arg) = argv.next() {
+        let named = op.params.iter().find(|p| matches!(p.cli, Cli::Named(flag) if flag == arg));
+        match (arg.as_str(), named) {
+            ("--json", _) => json = true,
+            (_, Some(p)) if p.kind == Kind::Flag => drop(args.insert(p.name.into(), Json::Bool(true))),
+            (_, Some(p)) => {
+                let value = argv.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                args.insert(p.name.into(), Json::String(value.clone()));
+            }
+            (a, None) if a.starts_with('-') => return Err(format!("unknown option '{a}'; usage: {}", op.usage())),
+            _ => positional.push(arg.clone()),
+        }
+    }
+    let slots: Vec<&str> = op.params.iter().filter(|p| p.cli == Cli::Positional).map(|p| p.name).collect();
+    let root = match (slots.is_empty(), positional.len()) {
+        (true, 0) => PathBuf::from("."),
+        (true, 1) => PathBuf::from(&positional[0]),
+        (false, n) if n <= slots.len() => {
+            slots.iter().zip(&positional).for_each(|(slot, value)| drop(args.insert((*slot).into(), Json::String(value.clone()))));
+            PathBuf::from(".")
+        }
+        _ => return Err(format!("too many arguments; usage: {}", op.usage())),
+    };
+    let context = ops::Context::new(ops::Scope::Cli(&root), Some(iron_runtime::probe::probe));
+    let mut outcome = ops::run(op, &context, &args)?;
+    if outcome.json["status"] == "proposal" && !json {
+        let map = outcome.json["map"].as_str().unwrap_or_default().to_string();
+        if !std::io::stdin().is_terminal() {
+            return Err(format!("no terminal to confirm the columns; pass them explicitly:\n  --map \"{map}\""));
+        }
+        let headers: Vec<String> =
+            outcome.json["headers"].as_array().into_iter().flatten().filter_map(|h| h.as_str().map(str::to_string)).collect();
+        let mapping = confirm(&headers)?;
+        args.insert("map".into(), Json::String(io_list::map_arg(&mapping, &headers)));
+        outcome = ops::run(op, &context, &args)?;
+    }
+    let out = if json { format!("{:#}\n", outcome.json) } else { outcome.text };
+    let _ = std::io::stdout().write_all(out.as_bytes());
+    Ok(outcome.ok)
+}
+
+struct Args {
+    flags: Vec<String>,
+    options: Vec<(String, String)>,
+    positional: Vec<String>,
+}
+
+impl Args {
+    fn parse(args: &[String], known: &[&str], valued: &[&str]) -> Result<Args, String> {
+        let mut parsed = Args { flags: Vec::new(), options: Vec::new(), positional: Vec::new() };
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            if valued.contains(&arg.as_str()) {
+                let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                parsed.options.push((arg.clone(), value.clone()));
+            } else if known.contains(&arg.as_str()) {
+                parsed.flags.push(arg.clone());
+            } else if arg.starts_with('-') {
+                return Err(format!("unknown option '{arg}'"));
+            } else {
+                parsed.positional.push(arg.clone());
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn has(&self, flag: &str) -> bool {
+        self.flags.iter().any(|f| f == flag)
+    }
+
+    fn option(&self, name: &str) -> Option<String> {
+        self.options.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.clone())
+    }
+
+    fn dir(&self) -> Result<PathBuf, String> {
+        match self.positional.as_slice() {
+            [] => Ok(".".into()),
+            [dir] => Ok(dir.into()),
+            _ => Err("expected at most one directory".into()),
+        }
+    }
+
+    fn files(&self) -> Result<iron_core::Files, String> {
+        iron_core::project::load(&self.dir()?).map_err(|e| e.to_string())
+    }
+}
+
+fn new(args: &Args) -> Result<bool, String> {
+    let name = match args.positional.as_slice() {
+        [name] => name,
+        [kind, _] if kind == "plugin" => return Err("`iron new plugin` is not implemented yet".into()),
+        _ => return Err("usage: iron new NAME [--template blank|greenhouse]".into()),
+    };
+    let template = args.option("--template").map_or(Ok(scaffold::Template::DEFAULT), |t| scaffold::Template::parse(&t))?;
+    let files = match scaffold::scaffold(template) {
+        Ok(files) => files,
+        Err(report) => {
+            print!("{}", report.text());
+            return Err(format!("the '{}' template does not validate; nothing written", template.name()));
+        }
+    };
+    iron_core::project::create(Path::new(name), &files).map_err(|e| e.to_string())?;
+    println!("✅ {name}: {} from the '{}' template", plural(files.len(), "file"), template.name());
+    println!("next: cd \"{name}\" && iron dev");
+    Ok(true)
+}
+
+fn agent(args: &Args) -> Result<bool, String> {
+    match args.positional.as_slice() {
+        [what] if what == "skill" => {
+            print!("{}", scaffold::AGENTS_MD);
+            Ok(true)
+        }
+        [what, rest @ ..] if what == "mcp" && rest.len() <= 1 => {
+            let root = rest.first().map_or_else(|| PathBuf::from("."), PathBuf::from);
+            iron_core::project::load(&root).map_err(|e| e.to_string())?;
+            iron_core::mcp::Server::new(&root, Some(iron_runtime::probe::probe))
+                .serve(std::io::stdin().lock(), std::io::stdout().lock())
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+        _ => Err("usage: iron agent skill | iron agent mcp [DIR]".into()),
+    }
+}
+
+fn test(args: &Args) -> Result<bool, String> {
+    if !args.has("--sim") {
+        return Err("only `iron test --sim` is implemented".into());
+    }
+    let json = args.has("--json");
+    let outcomes = match iron_core::sim::test(&args.files()?) {
+        Ok(outcomes) => outcomes,
+        Err(report) => {
+            if json {
+                println!("{:#}", report.to_json());
+            } else {
+                println!("{}scenarios not run: the project is invalid", report.text());
+            }
+            return Ok(false);
+        }
+    };
+    let failed = outcomes.iter().filter(|o| !o.passed).count();
+    if json {
+        let status = if failed == 0 { "ok" } else { "failed" };
+        println!("{:#}", serde_json::json!({ "status": status, "scenarios": outcomes }));
+        return Ok(failed == 0);
+    }
+    for o in &outcomes {
+        println!("{} {}", if o.passed { "✅" } else { "❌" }, o.name);
+        o.failures.iter().for_each(|f| println!("   {f}"));
+    }
+    match (outcomes.len(), failed) {
+        (0, _) => println!("no scenarios in test/sim/scenarios/"),
+        (n, 0) => println!("{n} passed"),
+        (n, f) => println!("{} passed, {f} failed", n - f),
+    }
+    Ok(failed == 0)
+}
+
+fn start_log(args: &Args, default: process_log::LevelFilter) -> Result<(), String> {
+    let level = process_log::level(args.option("--log").as_deref(), default)?;
+    process_log::install(level, process_log::Output::Stderr, process_log::secrets_from_env())
+}
+
+fn server(args: &Args) -> ExitCode {
+    let failed = |message: String, code: u8| {
+        process_log::fatal(&message);
+        ExitCode::from(code)
+    };
+    if let Err(message) = start_log(args, process_log::LevelFilter::Info) {
+        return failed(message, 2);
+    }
+    match args.option("--role").as_deref() {
+        None | Some("all") => {}
+        Some(role @ ("edge" | "server")) => {
+            return failed(format!("--role {role} needs the NATS transport binding, which does not exist yet; use --role all"), 2)
+        }
+        Some(other) => return failed(format!("unknown role '{other}'; roles: all, edge, server"), 2),
+    }
+    if !args.positional.is_empty() {
+        return failed(
+            "usage: iron server [--role all] [--project DIR] [--listen ADDR:PORT] [--data-dir DIR] [--sim [--set TAG=GENERATOR]...]".into(),
+            2,
+        );
+    }
+    let mut options = match site_options(args) {
+        Ok(options) => options,
+        Err(message) => return failed(message, 2),
+    };
+    options.sim = args.has("--sim");
+    let ready = |site: &iron_runtime::Site| {
+        started(&site.site, site.address, &site.data_dir, &site.warnings, &site.buffer, site.notifying.as_deref())
+    };
+    stopped(iron_runtime::run(options, ready))
+}
+
+fn site_options(args: &Args) -> Result<iron_runtime::Options, String> {
+    let mut options = iron_runtime::Options::new(Path::new(&args.option("--project").unwrap_or_else(|| ".".into())));
+    match (args.option("--listen"), args.option("--port")) {
+        (Some(_), Some(_)) => return Err("give --listen or --port, not both".into()),
+        (Some(listen), None) => {
+            options.listen =
+                listen.parse().map_err(|_| format!("--listen {listen}: write an IP address and a port, such as 127.0.0.1:4000"))?;
+        }
+        (None, Some(port)) => {
+            let port: u16 = port.parse().map_err(|_| format!("--port {port}: write a port number, such as 4000"))?;
+            options.listen.set_port(port);
+        }
+        (None, None) => {}
+    }
+    options.data_dir = args.option("--data-dir").map(PathBuf::from);
+    options.sets = args.options.iter().filter(|(name, _)| name == "--set").map(|(_, value)| value.clone()).collect();
+    Ok(options)
+}
+
+fn started(
+    site: &str,
+    address: std::net::SocketAddr,
+    data_dir: &Path,
+    warnings: &[String],
+    buffer: &iron_runtime::BufferStore,
+    notifying: Option<&str>,
+) {
+    println!("✅ {site} serving http://{address} — data in {}", data_dir.display());
+    if !iron_runtime::has_ui() {
+        println!("⚠️  built without the dashboard (ui/dist was missing at compile time); the API is served");
+    }
+    if let Some(notifying) = notifying {
+        println!("📨 {notifying}; the queue is {}", data_dir.join(iron_runtime::NOTIFY_FILE).display());
+    }
+    for warning in warnings {
+        println!("⚠️  {warning}");
+    }
+    match buffer {
+        iron_runtime::BufferStore::Opened => {}
+        iron_runtime::BufferStore::Memory => println!("⚠️  the edge buffer is in memory only"),
+        iron_runtime::BufferStore::Quarantined(path) => {
+            println!("⚠️  the edge buffer store was unreadable and moved to {}; a new one was started", path.display());
+        }
+        iron_runtime::BufferStore::Unavailable(why) => println!("⚠️  the edge buffer is in memory only: {why}"),
+    }
+}
+
+fn dev(args: &Args) -> ExitCode {
+    let failed = |message: &str| {
+        process_log::fatal(message);
+        ExitCode::from(2)
+    };
+    if let Err(message) = start_log(args, process_log::LevelFilter::Warn) {
+        return failed(&message);
+    }
+    if args.option("--scenario").is_some() {
+        return failed(iron_runtime::dev::SCENARIO_HINT);
+    }
+    if args.has("--plant") {
+        return failed(iron_runtime::dev::PLANT_HINT);
+    }
+    if !args.positional.is_empty() {
+        return failed("usage: iron dev [--project DIR] [--port PORT | --listen ADDR:PORT] [--data-dir DIR] [--set TAG=GENERATOR]...");
+    }
+    let options = match site_options(args) {
+        Ok(options) => options,
+        Err(message) => return failed(&message),
+    };
+    let ready = |dev: &iron_runtime::dev::Dev| {
+        started(&dev.site, dev.address, &dev.data_dir, &dev.warnings, &dev.buffer, dev.notifying.as_deref());
+        println!("watching config/ — save a file to apply it; stop with Ctrl-C");
+    };
+    let events: iron_runtime::dev::Events = std::sync::Arc::new(|event: &iron_runtime::dev::Event| match event {
+        iron_runtime::dev::Event::Applied { generation, took } => {
+            println!("↻ applied configuration {generation} in {} ms", took.as_millis());
+        }
+        iron_runtime::dev::Event::Restored => println!("✅ the files match the running configuration again"),
+        iron_runtime::dev::Event::Unchanged => println!("= saved, but the configuration is unchanged; nothing reloaded"),
+        iron_runtime::dev::Event::Rejected(iron_runtime::Rejected::Invalid(report)) => {
+            print!("{}", report.text());
+            println!("❌ not applied — the site keeps running the last valid configuration");
+        }
+        iron_runtime::dev::Event::Rejected(iron_runtime::Rejected::Refused(message)) => {
+            println!("❌ not applied: {message}");
+        }
+    });
+    stopped(iron_runtime::dev::run(options, ready, events))
+}
+
+fn stopped(result: Result<(), iron_runtime::Error>) -> ExitCode {
+    match result {
+        Ok(()) => {
+            process_log::flush();
+            println!("stopped cleanly");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            process_log::fatal(&e.to_string());
+            ExitCode::from(e.exit_code())
+        }
+    }
+}
+
+fn confirm(headers: &[String]) -> Result<io_list::Mapping, String> {
+    let mut mapping = io_list::Mapping::new();
+    let ask = |question: &str| -> Result<String, String> {
+        print!("{question}");
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+        Ok(answer.trim().to_string())
+    };
+    println!("Targets: {}", io_list::Field::targets());
+    for (i, header) in headers.iter().enumerate().filter(|(_, h)| !h.is_empty()) {
+        let guess = io_list::guess(header).filter(|f| !mapping.values().any(|m| m == f));
+        loop {
+            let answer = match guess {
+                Some(f) => ask(&format!("column '{header}' → {}? [Y/n/other target] ", f.name()))?,
+                None => ask(&format!("column '{header}' → [Enter to ignore, or a target] "))?,
+            };
+            let field = match (answer.as_str(), guess) {
+                ("" | "y" | "Y", Some(f)) => Some(f),
+                ("" | "n" | "N", _) => None,
+                (other, _) => match io_list::Field::parse(other) {
+                    Some(f) if !mapping.values().any(|m| *m == f) => Some(f),
+                    Some(_) => {
+                        println!("  already mapped");
+                        continue;
+                    }
+                    None => {
+                        println!("  unknown target; targets: {}", io_list::Field::targets());
+                        continue;
+                    }
+                },
+            };
+            if let Some(f) = field {
+                mapping.insert(i, f);
+            }
+            break;
+        }
+    }
+    println!("as a flag: --map \"{}\"", io_list::map_arg(&mapping, headers));
+    Ok(mapping)
+}

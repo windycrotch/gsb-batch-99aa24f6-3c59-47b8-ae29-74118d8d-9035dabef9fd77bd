@@ -1,0 +1,68 @@
+name: rust
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show   # installs the toolchain pinned in rust-toolchain.toml
+      - name: Every gate in one entry point (ADR 0027)
+        run: scripts/check --ci
+  aarch64:
+    # Native 64-bit Arm, the architecture of a Raspberry Pi 4: proves the bundled
+    # SQLite and the rest of the workspace build and pass there (ADR 0018).
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install rustup if the image lacks it
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl -sSf --retry 3 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - run: rustup show
+      - run: uname -m
+      - run: cargo test --locked --workspace
+  diagslave:
+    # The Modbus driver against an independent implementation: FieldTalk diagslave
+    # (modbusdriver.com, free licence). The archive's checksum is pinned so a changed
+    # download fails this job instead of passing silently; see ADR 0016.
+    runs-on: ubuntu-latest
+    env:
+      DIAGSLAVE_URL: https://www.modbusdriver.com/downloads/diagslave.tgz
+      DIAGSLAVE_SHA256: 01c87fe49d86848d61ddfdd703c0f9f76f5e80e46f233d5ee16998811f2fe97e
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Fetch diagslave
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/diagslave.tgz" "$DIAGSLAVE_URL"
+          actual=$(sha256sum "$RUNNER_TEMP/diagslave.tgz" | cut -d' ' -f1)
+          if [ "$actual" != "$DIAGSLAVE_SHA256" ]; then
+            echo "::error::diagslave.tgz changed upstream (modbusdriver.com repackaged it): expected SHA-256 $DIAGSLAVE_SHA256, got $actual. Check the new archive and its licence, then update DIAGSLAVE_SHA256."
+            exit 1
+          fi
+          tar -xzf "$RUNNER_TEMP/diagslave.tgz" -C "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/diagslave/x86_64-linux-gnu/diagslave"
+          echo "IRON_DIAGSLAVE=$RUNNER_TEMP/diagslave/x86_64-linux-gnu/diagslave" >> "$GITHUB_ENV"
+      - name: Driver against diagslave
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p iron-drivers --test diagslave -- --nocapture 2>&1 | tee "$RUNNER_TEMP/diagslave.log"
+          if grep -q "skipped:" "$RUNNER_TEMP/diagslave.log"; then
+            echo "::error::the diagslave test skipped itself; IRON_DIAGSLAVE was not set"
+            exit 1
+          fi
+          for test in req_drv_003_010_011_interoperate_with_diagslave req_drv_032_033_write_and_read_back_against_diagslave; do
+            if ! grep -q "$test ... ok" "$RUNNER_TEMP/diagslave.log"; then
+              echo "::error::the diagslave test $test did not report ok"
+              exit 1
+            fi
+          done

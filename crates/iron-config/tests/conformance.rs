@@ -1,0 +1,392 @@
+use iron_config::{validate, Files, Severity};
+use iron_testkit::repo;
+use std::collections::BTreeSet;
+
+#[test]
+fn req_alm_004_cfg_012_013_cmd_012_drv_014_028_exp_001_002_005_rws_002_tag_002_to_007_015_validate_vectors() {
+    let src = std::fs::read_to_string(repo::path("conformance/validate.yaml")).unwrap();
+    let (root, problems) = iron_config::yaml::parse(&src);
+    assert!(problems.iter().all(|p| !p.syntax), "{problems:?}");
+    let root = root.unwrap();
+    let cases = root.get("cases").unwrap().items().unwrap();
+    assert!(cases.len() >= 16, "expected at least 16 cases, found {}", cases.len());
+    for case in cases {
+        let name = case.get("name").unwrap().as_str().unwrap();
+        let files: Files =
+            case.get("files").unwrap().entries().unwrap().iter().map(|e| (e.key.clone(), e.value.as_str().unwrap().to_string())).collect();
+        let report = validate(&files);
+        let got: BTreeSet<(String, String)> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| (d.location.path.clone(), d.requirement.unwrap_or("-").to_string()))
+            .collect();
+        let want: BTreeSet<(String, String)> = case
+            .get("expect")
+            .unwrap()
+            .items()
+            .unwrap_or_default()
+            .iter()
+            .map(|e| {
+                assert_eq!(e.get("severity").unwrap().as_str(), Some("error"), "{name}");
+                let field = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                (field("path"), field("requirement"))
+            })
+            .collect();
+        assert_eq!(got, want, "case '{name}':\n{:#?}", report.diagnostics);
+    }
+}
+
+#[test]
+fn greenhouse_example_is_valid() {
+    let files = iron_config::load(&repo::path("examples/greenhouse")).unwrap();
+    let report = validate(&files);
+    assert!(report.is_valid(), "{:#?}", report.diagnostics);
+    assert_eq!((report.tags, report.commands), (15, 1));
+    assert!(report.diagnostics.is_empty(), "no warnings expected: {:#?}", report.diagnostics);
+}
+
+#[test]
+fn req_alm_001_an_alarm_cannot_carry_an_action() {
+    let mut files = Files::new();
+    files.insert(
+        "config/tags/a.yaml".into(),
+        "a:\n  t:\n    source: \"modbus://h/holding/0\"\n    type: float32\n    unit: C\n    range: [0, 9]\n    alarms:\n      high: { limit: 5, priority: 1, message: m, action: stop }\n".into(),
+    );
+    let report = validate(&files);
+    let codes: Vec<_> = report.diagnostics.iter().map(|d| (d.code, d.requirement)).collect();
+    assert_eq!(codes, vec![("IRON-E043", Some("REQ-ALM-001"))]);
+}
+
+fn tags(body: &str) -> iron_config::Report {
+    validate(&Files::from([("config/tags/a.yaml".to_string(), body.to_string())]))
+}
+
+#[test]
+fn req_exp_003_cycles_are_found_in_linear_time_and_named_in_order() {
+    let leaf = |n: &str| format!("  {n}: {{ source: \"sim://walk:5:1\", type: float32, unit: u, range: [0, 9] }}\n");
+    let derived = |n: &str, e: &str| format!("  {n}: {{ derived: \"{e}\", type: float32, unit: u, range: [0, 9] }}\n");
+    let mut dag = format!("z:\n{}{}", leaf("x0"), leaf("y0"));
+    for i in 1..200 {
+        dag += &derived(&format!("x{i}"), &format!("z.x{} + z.y{}", i - 1, i - 1));
+        dag += &derived(&format!("y{i}"), &format!("z.x{} - z.y{}", i - 1, i - 1));
+    }
+    assert!(tags(&dag).is_valid());
+
+    let ring = [("a", "z.c + 1"), ("b", "z.a + 1"), ("c", "z.b + 1"), ("s", "z.s + 1")];
+    let report = tags(&format!("z:\n{}", ring.map(|(n, e)| derived(n, e)).concat()));
+    let messages: Vec<&str> = report.diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(messages, ["derived tags depend on each other: z.a → z.c → z.b → z.a", "derived tags depend on each other: z.s → z.s"]);
+}
+
+#[test]
+fn req_drv_030_simulate_is_parsed_beside_the_source_and_misplaced_ones_are_iron_e026() {
+    let text = "a:\n  t: { source: \"modbus://h/holding/0\", simulate: \"walk:24:0.5:18:32\", type: float32, unit: C, range: [0, 50] }\n  d: { derived: \"a.t\", simulate: \"sine:0:1:1s\", type: float32, unit: C, range: [0, 50] }\n";
+    let files: Files = [("config/tags/a.yaml".to_string(), text.to_string())].into();
+    let checked = iron_config::check(&files);
+    let codes: Vec<&str> = checked.report.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, ["IRON-E026"], "{:#?}", checked.report.diagnostics);
+    let tag = &checked.project.tags["a.t"];
+    assert!(matches!(tag.source, Some(iron_config::model::Source::Modbus(_))), "the device source stays the source");
+    assert_eq!(tag.simulate, Some(iron_domain::sim::Generator::parse("walk:24:0.5:18:32").unwrap()));
+}
+
+#[test]
+fn a_derived_tag_may_be_named_like_a_field() {
+    let report = tags("z:\n  suppressed_when: { derived: \"z.suppressed_when + 1\", type: float32, unit: u, range: [0, 9] }\n");
+    assert_eq!(report.diagnostics[0].location.path, "z.suppressed_when.derived");
+    assert_eq!(report.diagnostics[0].requirement, Some("REQ-EXP-003"));
+}
+
+#[test]
+fn malformed_values_are_reported_not_defaulted() {
+    let alarms = "      high: { limit: 5, priority: 1, message: m, deadband: abc, adjustable: maybe }\n      low: { limit: 2, priority: 2, message: m, deadband: -3 }\n";
+    let report = tags(&format!(
+        "z:\n  t:\n    source: \"sim://sine:0:10:60s\"\n    type: float32\n    unit: C\n    range: [0, 10]\n    alarms:\n{alarms}"
+    ));
+    let paths: Vec<&str> = report.diagnostics.iter().map(|d| d.location.path.as_str()).collect();
+    assert_eq!(paths, ["z.t.alarms.high.deadband", "z.t.alarms.high.adjustable", "z.t.alarms.low.deadband"]);
+
+    let files = Files::from([
+        ("config/tags/a.yaml".to_string(), "z:\n  t: { source: \"sim://cycle:10s:false:true\", type: bool }\n".to_string()),
+        ("config/commands/c.yaml".to_string(), "q: 5\n_s:\n  x: { target: \"modbus://h/coil/2\", type: bool }\n".to_string()),
+        (
+            "config/connections.yaml".to_string(),
+            "plc_01:\n  host: 10.0.0.1\n  prot: 502\n  port: abc\n  max_block: 9999\nplc_03: 5\n".to_string(),
+        ),
+    ]);
+    let paths: Vec<String> = validate(&files).diagnostics.iter().map(|d| d.location.path.clone()).collect();
+    assert_eq!(paths, ["q", "_s", "plc_01.prot", "plc_01.port", "plc_01.max_block", "plc_03"]);
+}
+
+#[test]
+fn req_his_013_014_historian_retention_is_loaded_with_defaults_and_checked() {
+    use iron_domain::history::{Keep, Retention};
+    use iron_domain::time::Millis;
+    let mut files = Files::new();
+    files
+        .insert("config/tags/a.yaml".into(), "a:\n  t: { source: \"sim://sine:0:1:10s\", type: float32, unit: C, range: [0, 1] }\n".into());
+    let without = iron_config::check(&files);
+    assert!(without.report.diagnostics.is_empty(), "{:#?}", without.report.diagnostics);
+    assert_eq!(without.project.historian, Retention::default());
+
+    files.insert("config/historian.yaml".into(), "retention:\n  raw: 30d\n  aggregates_5m: 100d\n".into());
+    let with = iron_config::check(&files);
+    assert_eq!(with.project.historian.raw, Keep::For(Millis::from_days(30)));
+    assert_eq!(with.project.historian.aggregates_1m, Retention::default().aggregates_1m);
+    assert!(with.report.is_valid());
+    let warnings: Vec<_> =
+        with.report.diagnostics.iter().map(|d| (d.code, d.severity, d.location.path.as_str(), d.location.line)).collect();
+    assert_eq!(warnings, vec![("IRON-W002", Severity::Warning, "retention.aggregates_5m", 3)]);
+
+    let paths = |text: &str| {
+        let mut files = files.clone();
+        files.insert("config/historian.yaml".into(), text.into());
+        let checked = iron_config::check(&files);
+        let found: Vec<(String, Severity)> = checked.report.diagnostics.iter().map(|d| (d.location.path.clone(), d.severity)).collect();
+        (found, checked.project.historian)
+    };
+    let (found, retention) = paths("retention:\n");
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(retention, Retention::default());
+    let (found, _) =
+        paths("retention:\n  aggregates_1m: 3000d\n  aggregates_5m: forever\n  aggregates_1h: forever\n  aggregates_1d: 2000d\n");
+    assert_eq!(found, vec![("retention.aggregates_1d".to_string(), Severity::Warning)]);
+    let (found, _) = paths("retention:\n  aggregates_1m: 1000d\n  aggregates_5m: 5y\n");
+    assert_eq!(found, vec![("retention.aggregates_5m".to_string(), Severity::Error)]);
+}
+
+#[test]
+fn req_ntf_001_002_notification_configuration_becomes_the_model_and_refuses_secrets() {
+    use iron_config::model::{Liveness, Notifications, Recipient, Step, DEFAULT_ALIVE_EVERY};
+    use iron_domain::time::Millis;
+    let mut files = Files::new();
+    assert_eq!(iron_config::check(&files).project.notifications, None);
+    files.insert(
+        "config/notifications.yaml".into(),
+        "recipients:\n  op:\n    telegram: 42\n  boss:\n    telegram: -100777\npolicies:\n  critical:\n    - notify: [op]\n    - after: 5m\n      notify: [boss]\n  low:\n    - after: 1h\n      notify: [op]\nliveness:\n  notify: [op]\n  ping_every: 1m\n".into(),
+    );
+    let checked = iron_config::check(&files);
+    assert!(checked.report.diagnostics.is_empty(), "{:#?}", checked.report.diagnostics);
+    let recipient = |address: &str| Recipient { channel: "telegram".into(), address: address.into() };
+    let want = Notifications {
+        recipients: [("boss".to_string(), recipient("-100777")), ("op".to_string(), recipient("42"))].into(),
+        policies: [
+            (
+                1,
+                vec![
+                    Step { after: Millis::ZERO, notify: vec!["op".into()] },
+                    Step { after: Millis::from_mins(5), notify: vec!["boss".into()] },
+                ],
+            ),
+            (4, vec![Step { after: Millis::from_hours(1), notify: vec!["op".into()] }]),
+        ]
+        .into(),
+        liveness: Liveness { every: DEFAULT_ALIVE_EVERY, notify: vec!["op".into()], ping_every: Millis::from_mins(1) },
+        link: None,
+    };
+    assert_eq!(checked.project.notifications, Some(want));
+
+    files.insert("config/notifications.yaml".into(), "recipients:\n  op:\n    telegram: 42\n    token: \"123:secret\"\n".into());
+    let report = validate(&files);
+    let secret: Vec<_> = report.diagnostics.iter().map(|d| (d.code, d.location.path.as_str(), d.requirement)).collect();
+    assert_eq!(secret, vec![("IRON-E091", "recipients.op.token", Some("REQ-NTF-002"))]);
+    assert!(report.diagnostics[0].hint.contains("IRON_TELEGRAM_TOKEN"));
+    assert!(!report.text().contains("123:secret"), "the refused secret is not echoed back");
+}
+
+#[test]
+fn req_agt_006_a_declaration_carries_its_position_its_fields_as_written_and_the_defaults_it_took() {
+    use iron_config::model::{Field, Position};
+    use iron_config::yaml::{Member, Value};
+    use iron_domain::time::Millis;
+    let member = |k: &str, v: Value| Member { key: k.to_string(), value: v };
+    let mut files = Files::new();
+    files.insert(
+        "config/tags/a.yaml".into(),
+        "# header\na:\n  t:\n    source: \"modbus://h/holding/0\"\n    type: float32\n    unit: C\n    range: [0, 9]\n    signal: TT-101\n    alarms:\n      high: { limit: 5, priority: 1, message: m, on_delay: 2s }\n  d:\n    derived: \"a.t * 2\"\n    type: float32\n    unit: C\n    range: [0, 18]\n".into(),
+    );
+    files.insert("config/connections.yaml".into(), "h:\n  host: 10.0.0.5\n  timeout: 2s\n".into());
+    let checked = iron_config::check(&files);
+    assert!(checked.report.is_valid(), "{}", checked.report.text());
+    let project = checked.project;
+    let tag = &project.tags["a.t"];
+    assert_eq!((tag.scan_rate, tag.deadband, tag.signal.as_deref()), (Some(Millis::from_secs(1)), 0.0, Some("TT-101")));
+    assert_eq!(project.tags["a.d"].scan_rate, None);
+    assert!(tag.alarm_info["high"].adjustable);
+    let high = &tag.alarms[0].def;
+    assert_eq!((high.on_delay, high.off_delay, high.deadband), (Millis::from_secs(2), Millis::ZERO, 0.0));
+    let declared = &project.declared.tags["a.t"];
+    assert_eq!(declared.at(), &Position { file: "config/tags/a.yaml".into(), line: 3, col: 3 });
+    let keys: Vec<&str> = declared.written().iter().map(|m| m.key.as_str()).collect();
+    assert_eq!(keys, ["source", "type", "unit", "range", "signal", "alarms"]);
+    let raw = |t: &str| Value::Raw(t.into());
+    let in_high = |field| Field::InAlarm { alarm: "high".into(), field };
+    assert_eq!(
+        declared.defaulted(),
+        [in_high("adjustable"), in_high("off_delay"), in_high("deadband"), Field::Direct("scan_rate"), Field::Direct("deadband")]
+    );
+    let effective = declared.effective();
+    let alarms = effective.iter().find(|m| m.key == "alarms").map(|m| m.value.clone());
+    let Some(Value::Map(alarms)) = alarms else { panic!("{effective:?}") };
+    let Value::Map(high) = &alarms[0].value else { panic!("{alarms:?}") };
+    let tail: Vec<Member> = [("adjustable", "true"), ("off_delay", "0s"), ("deadband", "0")].map(|(k, v)| member(k, raw(v))).to_vec();
+    assert_eq!(high[high.len() - 3..], tail[..]);
+    assert_eq!(effective[effective.len() - 2..], [member("scan_rate", raw("1s")), member("deadband", raw("0"))]);
+    let derived = &project.declared.tags["a.d"];
+    assert_eq!(derived.defaulted(), [Field::Direct("deadband")]);
+    let connection = &project.declared.connections["h"];
+    let names: Vec<String> = connection.defaulted().iter().map(Field::dotted).collect();
+    assert_eq!(names, ["port", "unit", "order", "retries", "max_block", "max_gap"]);
+    let shown: Vec<Member> = connection.effective()[2..].to_vec();
+    let want: Vec<Member> = [("port", "502"), ("unit", "1"), ("order", "ABCD"), ("retries", "1"), ("max_block", "125"), ("max_gap", "0")]
+        .map(|(k, v)| member(k, raw(v)))
+        .to_vec();
+    assert_eq!(shown, want);
+    let c = &project.connections["h"];
+    assert_eq!((c.host.as_str(), c.port, c.unit, c.timeout, c.retries), ("10.0.0.5", 502, 1, Millis::from_secs(2), 1));
+}
+
+#[test]
+fn req_agt_006_a_value_that_cannot_be_placed_is_refused_never_dropped() {
+    use iron_config::model::{Declaration, Field, Misplaced, Position, Setting};
+    use iron_config::yaml::{Member, Value};
+    let member = |k: &str, v: Value| Member { key: k.to_string(), value: v };
+    let at = Position { file: "config/tags/a.yaml".into(), line: 2, col: 3 };
+    let raw = |t: &str| Value::Raw(t.into());
+    let in_high = Field::InAlarm { alarm: "high".into(), field: "adjustable" };
+    let default = |field: &Field| vec![Setting { field: field.clone(), value: raw("true") }];
+    let no_alarms = vec![member("type", raw("bool"))];
+    assert_eq!(Declaration::new(at.clone(), no_alarms, default(&in_high), vec![]), Err(Misplaced::NoParent(in_high.clone())));
+    let scalar_alarm = vec![member("alarms", Value::Map(vec![member("high", raw("5"))]))];
+    assert_eq!(Declaration::new(at.clone(), scalar_alarm, default(&in_high), vec![]), Err(Misplaced::NoParent(in_high.clone())));
+    let written = vec![member("deadband", raw("1"))];
+    let deadband = Field::Direct("deadband");
+    assert_eq!(Declaration::new(at.clone(), written.clone(), default(&deadband), vec![]), Err(Misplaced::AlreadyWritten(deadband.clone())));
+    let scan_rate = Field::Direct("scan_rate");
+    assert_eq!(Declaration::new(at.clone(), written.clone(), vec![], default(&scan_rate)), Err(Misplaced::NotWritten(scan_rate)));
+    let placed = Declaration::new(at, written, vec![], vec![Setting { field: deadband, value: raw("0") }]).unwrap();
+    assert_eq!(placed.effective(), &vec![member("deadband", raw("0"))]);
+    assert_eq!(placed.written(), &vec![member("deadband", raw("1"))]);
+}
+
+#[test]
+fn req_edg_019_a_bool_tag_runs_with_deadband_zero_and_a_written_one_is_iron_w003() {
+    let mut files = Files::new();
+    files.insert(
+        "config/tags/a.yaml".into(),
+        "a:\n  b:\n    source: \"modbus://h/coil/0\"\n    type: bool\n    deadband: 0.5\n  z:\n    source: \"modbus://h/coil/1\"\n    type: bool\n    deadband: 0\n".into(),
+    );
+    let checked = iron_config::check(&files);
+    assert!(checked.report.is_valid(), "{}", checked.report.text());
+    let codes: Vec<(&str, &str)> = checked.report.diagnostics.iter().map(|d| (d.code, d.location.path.as_str())).collect();
+    assert_eq!(codes, [("IRON-W003", "a.b.deadband")]);
+    assert_eq!(checked.report.diagnostics[0].severity, Severity::Warning);
+    assert!(checked.report.diagnostics[0].hint.contains("Remove"));
+    assert_eq!((checked.project.tags["a.b"].deadband, checked.project.tags["a.z"].deadband), (0.0, 0.0));
+    let effective = checked.project.declared.tags["a.b"].effective();
+    let zero = iron_config::yaml::Member { key: "deadband".to_string(), value: iron_config::yaml::Value::Raw("0".into()) };
+    assert!(effective.contains(&zero), "{effective:?}");
+}
+
+#[test]
+fn req_tag_006_a_tag_whose_path_has_an_empty_segment_is_refused_and_kept_out_of_the_model() {
+    let mut files = Files::new();
+    files.insert(
+        "config/tags/a.yaml".into(),
+        "a:\n  \"\": { source: \"sim://sine:0:1:10s\", type: float32, unit: C, range: [0, 1] }\n".into(),
+    );
+    let checked = iron_config::check(&files);
+    let errors: Vec<(&str, &str)> =
+        checked.report.diagnostics.iter().filter(|d| d.severity == Severity::Error).map(|d| (d.code, d.location.path.as_str())).collect();
+    assert_eq!(errors, [("IRON-E004", "a.")]);
+    assert!(checked.project.tags.is_empty());
+}
+
+#[test]
+fn req_cmd_012_a_command_becomes_a_typed_definition_with_its_defaults_recorded() {
+    use iron_config::model::{Field, Source, COMMAND_TTL, DEFAULT_FEEDBACK_TIMEOUT, DEFAULT_REQUIRES_CONFIRM, DEFAULT_REQUIRES_ROLE};
+    use iron_domain::time::Millis;
+    let mut files = Files::new();
+    files.insert(
+        "config/tags/s.yaml".into(),
+        "site:\n  position: { source: \"modbus://plc/holding/14\", type: float32, unit: \"%\", range: [0, 100] }\n".into(),
+    );
+    files.insert(
+        "config/commands/c.yaml".into(),
+        "site:\n  vent:\n    target: modbus://plc/holding/0x0010?order=CDAB\n    type: float32\n    unit: \"%\"\n    limits: [0, 100]\n    max_step: 50\n    cooldown: 2s\n    feedback_tag: site.position\n".into(),
+    );
+    let checked = iron_config::check(&files);
+    assert!(checked.report.is_valid(), "{}", checked.report.text());
+    let command = &checked.project.commands["site.vent"];
+    let def = &command.def;
+    assert!(matches!(&command.target, Source::Modbus(m) if m.address == 0x10 && m.order == Some(iron_domain::decode::ByteOrder::Cdab)));
+    assert_eq!((def.requires_role, def.requires_confirm), (DEFAULT_REQUIRES_ROLE, DEFAULT_REQUIRES_CONFIRM));
+    assert_eq!((def.cooldown, def.feedback_timeout, def.ttl), (Some(Millis::from_secs(2)), DEFAULT_FEEDBACK_TIMEOUT, COMMAND_TTL));
+    assert_eq!(
+        (def.limits, def.max_step, def.feedback_tag.as_ref().map(|t| t.as_str())),
+        (Some((0.0, 100.0)), Some(50.0), Some("site.position"))
+    );
+    assert_eq!(def.tolerance(), 1.0);
+    let declared = &checked.project.declared.commands["site.vent"];
+    let defaulted: Vec<String> = declared.defaulted().iter().map(Field::dotted).collect();
+    assert_eq!(defaulted, ["requires_role", "requires_confirm", "feedback_timeout", "feedback_tolerance"]);
+
+    let mut bad = Files::new();
+    bad.insert("config/commands/c.yaml".into(), "site:\n  flag:\n    target: modbus://plc/holding/1?bit=2\n    type: bool\n".into());
+    let report = validate(&bad);
+    let found: Vec<_> = report.diagnostics.iter().map(|d| (d.code, d.location.line, d.requirement)).collect();
+    assert_eq!(found, [("IRON-E051", 3, Some("REQ-CMD-012"))]);
+    assert!(report.diagnostics[0].hint.contains("read-modify-write"));
+    assert!(iron_config::check(&bad).project.commands.is_empty(), "a command that cannot be written stays out of the model");
+}
+
+#[test]
+fn req_cfg_013_evidence_changes_nothing_the_runtime_is_built_from() {
+    let project = |evidence: &str, alarm_evidence: &str| {
+        let tags = format!(
+            "a:\n  t:\n    source: \"modbus://plc_01/holding/0\"\n    type: float32\n    unit: C\n    range: [0, 9]\n{evidence}    alarms:\n      high:\n        limit: 5\n        priority: 2\n        message: m\n{alarm_evidence}"
+        );
+        let commands = format!("a:\n  s:\n    target: \"modbus://plc_01/holding/4\"\n    type: float32\n    unit: C\n{evidence}");
+        let connections = format!("plc_01:\n  host: 10.0.0.5\n{}", evidence.replacen("    ", "  ", 1));
+        let files = Files::from([
+            ("config/tags/a.yaml".to_string(), tags),
+            ("config/commands/a.yaml".to_string(), commands),
+            ("config/connections.yaml".to_string(), connections),
+        ]);
+        let checked = iron_config::check(&files);
+        assert!(checked.report.diagnostics.is_empty(), "{:#?}", checked.report.diagnostics);
+        let p = checked.project;
+        format!("{:?}", (p.tags, p.commands, p.connections, p.derived_order, p.historian, p.notifications))
+    };
+    let cited = project(
+        "    evidence: { document: \"docs/manual.pdf\", at: \"p. 4\", quote: \"40001 setpoint\" }\n",
+        "        evidence: { document: d }\n",
+    );
+    assert_eq!(cited, project("", ""));
+}
+
+fn files_of(node: &iron_config::yaml::Node) -> Files {
+    node.entries().unwrap().iter().map(|e| (e.key.clone(), e.value.as_str().unwrap().to_string())).collect()
+}
+
+fn hash_of_valid(name: &str, files: &Files) -> String {
+    let checked = iron_config::check(files);
+    assert!(checked.report.is_valid(), "case '{name}' is not a valid project: {:#?}", checked.report.diagnostics);
+    iron_config::config_hash(&checked.project)
+}
+
+#[test]
+fn req_cfg_014_015_cosmetic_edits_keep_the_config_hash_and_meaningful_edits_change_it() {
+    let src = std::fs::read_to_string(repo::path("conformance/config-hash.yaml")).unwrap();
+    let (root, problems) = iron_config::yaml::parse(&src);
+    assert!(problems.iter().all(|p| !p.syntax), "{problems:?}");
+    let cases = root.as_ref().and_then(|r| r.get("cases")).and_then(|c| c.items()).unwrap();
+    assert!(cases.len() >= 10, "expected at least 10 cases, found {}", cases.len());
+    for case in cases {
+        let name = case.get("name").unwrap().as_str().unwrap();
+        let same = case.get("same").unwrap().as_str() == Some("true");
+        let (a, b) = (hash_of_valid(name, &files_of(case.get("a").unwrap())), hash_of_valid(name, &files_of(case.get("b").unwrap())));
+        assert_eq!(a == b, same, "case '{name}': {a} and {b}");
+    }
+}

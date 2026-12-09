@@ -1,0 +1,459 @@
+---
+status: draft
+type: spec
+depends-on: [tag-model, device-types, testing, deployment, config-lifecycle]
+---
+
+# The `iron` CLI
+
+Every interaction with IRON goes through a single CLI. No GUI configuration
+tools that only run on Windows. No vendor IDEs. This document is the contract
+for each command.
+
+Seven verbs you use every day:
+
+```
+iron new        scaffold a project from a template
+iron dev        run it locally: simulator on, hot reload, dashboard on :4000 — nothing else installed
+iron validate   check every spec against its invariants
+iron test       run tests (--sim for simulation scenarios)
+iron deploy     ship to a target (plant · edge_01 · cloud) via Kamal 2
+iron field      field verification workflow (commissioning)
+iron diff       show drift between Git config and what is running
+```
+
+Seven you reach for less often:
+
+```
+iron probe      read an unknown Modbus device: which addresses answer, which byte order (read-only)
+iron generate   derive artifacts from specs: tests · scenarios · dashboard · object · from-io-list
+iron explain    answer "where does this go and why" (--effective · --area · --manifest)
+iron console    a live REPL against a running site (READ; WRITE only through the Command Path)
+iron server     run the IRON process — what a container or a Pi runs (--role all|edge|server)
+iron agent      the agent surface: mcp (serve over stdio) · skill (print the skill file)
+iron version    versions across all targets
+```
+
+And four for maintaining an installation, specified in
+[operations.md](operations.md) and, for `iron user`, in
+[security.md](security.md#users):
+
+```
+iron backup     snapshot a running site's data directory
+iron restore    restore a snapshot onto a fresh install
+iron upgrade    migrate project files to a newer configuration format
+iron user       add, list, change, and remove the site's users (host only, never MCP)
+```
+
+That is the whole surface. `iron` is one binary — CLI, server, simulator, and
+MCP server share one core ([ADR 0009](../decisions/0009-rust-for-the-server.md));
+the agent interface exposes a deliberate subset of the commands as MCP tools
+with the same schema ([agent-interface.md](agent-interface.md)). Commands that were considered
+and deliberately left out of v1 — WASM module management, contract diff, split
+roles — are in [business/deferred.md](../business/deferred.md) with the
+trigger that brings each back.
+
+![The iron workflow: design in simulation, then ship to the plant](../assets/cli-workflow.svg)
+
+## iron new
+
+```bash
+iron new myplant && cd myplant
+iron dev
+# → http://localhost:4000 — live dashboard with simulated data
+```
+
+The five-minute path, stated falsifiably:
+
+```
+00:00  iron new greenhouse --template greenhouse && cd greenhouse
+00:10  iron dev
+00:20  open http://localhost:4000
+       → 15 tags, live trend chart, one simulated alarm, visible and counted
+05:00  a working monitoring system, no PLC, no Docker, no Windows, no license key
+```
+
+> **Status: target.** The commands exist and the CI end-to-end test runs
+> this sequence on the greenhouse template: `iron new`, `iron dev`, a
+> browser that sees live values, an edit applied without a restart, a
+> broken file's diagnostic in the overlay, and its fix
+> (`ui/e2e/dev.spec.ts`). The test prints the wall time from `iron new` to
+> the first live value with the machine it ran on; that is the only
+> measurement, and five minutes for a person is still a target.
+
+Templates (`--template greenhouse | pump_station | workshop | blank`) are the
+scaffold-level equivalent of device types: a complete, validated, simulated
+starting point for a kind of site, not an empty directory. `blank` is the
+default: one simulated tag in `config/tags/` and `AGENTS.md`. `greenhouse`
+is [examples/greenhouse](../../examples/greenhouse/README.md), its
+configuration and scenarios. `pump_station` and `workshop` do not exist yet;
+`iron new` refuses them by name.
+
+- Every template, scaffolded, MUST pass `iron validate` with no errors and
+  `iron test --sim` with every scenario passing. `REQ-CLI-002 integration`
+- `iron new` MUST NOT write into a directory that exists and is not empty;
+  it refuses and writes nothing. `REQ-CLI-003 integration`
+- The `blank` template MUST contain only files under `config/tags/` and
+  `AGENTS.md` — the complexity budget below, applied to the scaffold. `REQ-CLI-004 integration`
+- Configuration written by `iron new` passes through the edit operations
+  ([config-lifecycle.md](config-lifecycle.md), REQ-CFG-010): `blank` creates
+  its tag with `add`; a template's own files are copied byte-for-byte — the
+  identity edit — and the result is validated before anything is written.
+
+`iron new plugin <name> --lang python|rust` scaffolds an out-of-process
+extension — declaration, credentialed client, publish loop, test, README —
+inside the current project ([extensions.md](extensions.md)). Python is the
+skeleton for the audience; Rust is the graduation path into the core.
+
+Scaffold layout:
+
+```
+myplant/
+  AGENTS.md          # conventions for any agent (and any new human)
+  config/
+    tags/            # READ specs
+    commands/        # WRITE specs (always separate)
+    types/           # device types
+    dashboards/      # widget layouts
+    mimics/          # SVG mnemonics
+    connections.yaml # host aliases and protocol parameters (optional)
+    deploy.yml       # Kamal targets (used only when you deploy)
+  test/
+    sim/scenarios/
+```
+
+No `docker-compose.yml` by default: the default deployment is one binary
+([deployment.md](deployment.md)). `iron dev --plant` generates one on demand.
+
+**The complexity budget, stated normatively: a project containing only
+`config/tags/` is a complete project.** It runs, renders an auto-dashboard
+([visual-system.md](visual-system.md)), records history, and raises alarms.
+Everything else — commands, device types, custom dashboards, mimics,
+plugins — is an optional layer a site adds when it needs it, and no future
+feature may introduce a new *required* file. Complexity grows with the
+plant, never greets the newcomer.
+
+## iron dev
+
+The default mode plus the simulator plus hot reload. **Watches `config/`**:
+a saved YAML file is validated and, if clean, applied live — the dashboard
+updates without a restart; if not clean, the diagnostic appears in the browser
+overlay and the running configuration is untouched. This is the development
+loop the rest of the CLI exists to feed: edit, see, fix, in seconds. Nothing
+in `iron dev` can reach a PLC — the simulator is the only source.
+
+```bash
+iron dev [--project DIR] [--port 4000 | --listen 127.0.0.1:4000] [--data-dir DIR] [--set TAG=GENERATOR]... [--log LEVEL]
+```
+
+Simulated signals are declared in the specs — a `sim://` source, or a
+device tag's `simulate:` generator beside its real `source`
+([protocol-drivers.md](protocol-drivers.md#simulating-a-device-tag)) — or
+overridden from the command line:
+
+```bash
+iron dev                                            # the project's own simulation
+iron dev --set reactor_01.temperature=sine:20:180:60s
+iron dev --scenario morning_startup                 # not implemented yet: refused
+iron dev --plant                                    # not implemented yet: refused
+```
+
+Generators: `sine`, `walk`, `step`, and `cycle`, with the grammar in
+[protocol-drivers.md](protocol-drivers.md#simulator-addressing); `--set`
+takes the same generator text without `sim://`. The simulator is
+the same `iron-edge` code with `sim://` sources — not a toy parallel
+implementation.
+
+> **Status:** `iron dev` exists: the site of `iron server --role all --sim`,
+> the watcher, and the browser overlay. `--scenario` (playing a timeline
+> from `test/sim/scenarios/` live) and `--plant` do not exist yet and are
+> refused by name; scenarios run under `iron test --sim`. How a reload
+> works, and why the watcher polls, is
+> [ADR 0024](../decisions/0024-dev-reload-in-process.md).
+
+- `iron dev` MUST run the site `iron server --role all --sim` runs, with
+  the same `--project`, `--listen`, `--port`, `--data-dir`, and `--set`,
+  so `REQ-CLI-005` and `REQ-CLI-006` hold for it. Its data directory
+  defaults to `.iron/` inside the project, which holds a `.gitignore`
+  that ignores the directory. The historian, the alarm journal, and the
+  edge buffer all live in the data directory: neither `IRON_DATA_DIR` nor
+  `IRON_BUFFER_PATH` is read, so a development run never writes into a
+  production data directory. `REQ-CLI-007 integration`
+- `iron dev` MUST watch the files `iron validate` reads (`config/` and
+  `test/sim/scenarios/`) and act once they have stopped changing for one
+  poll interval (250 ms), so an editor's burst of writes is one change.
+  A change that validates, and whose `--set` overrides still apply, MUST
+  be applied without stopping the process: the listener stays open, every
+  WebSocket is closed with code 1012 so its client reconnects and
+  resubscribes, and the historian, the alarm journal, and the edge buffer
+  carry over as a restart with `REQ-DEP-005` would carry them — nothing
+  acknowledged before the reload is lost (`REQ-CFG-001`). A configuration
+  that validates but does not start — a failure of the environment, such
+  as an unusable data directory — MUST NOT end `iron dev`: the last valid
+  configuration is started again on the same listener, the failure is
+  published like a refusal below, and the dev status keeps reporting the
+  generation that runs. Only when that restart fails too does `iron dev`
+  exit, with status 2 and both errors. A change whose
+  [config hash](config-lifecycle.md#config-hash) equals the running one,
+  such as a comment or a scenario, is not reloaded; the terminal says so.
+  `REQ-CLI-008 integration`
+- A change that does not validate, or that `--set` cannot apply to, MUST
+  NOT be applied: the site keeps running the last configuration that did,
+  and its diagnostics — the format of `iron validate --json`, with code,
+  `file:line`, and `hint` — are shown in the terminal and published to the
+  browser ([api.md](api.md#iron-dev-status)). Saving files that validate
+  again clears them. `REQ-CLI-009 integration`
+- `--scenario` and `--plant` MUST be refused — exit 2, nothing started —
+  with a message that says they are not implemented and what to use
+  instead. `REQ-CLI-010 integration`
+- A project with errors when `iron dev` starts is refused like
+  `iron server`: the diagnostics are printed and the command exits 1.
+
+## iron validate
+
+Reads every spec, checks every invariant, exits non-zero on errors.
+
+```bash
+iron validate
+# ✅ 47 tags valid
+# ⚠️  reactor_01.flow — no alarm limits defined
+#     hint: a flow tag without alarms will not detect pump failures
+# ❌ pump_02.status — source unreachable (connection refused at 192.168.1.11:502)
+# ❌ reactor_01.pressure — alarm high_high (220) exceeds range maximum (200)
+#     hint: alarm limits MUST lie inside range — raise range or lower the limit  [IRON-E042]
+```
+
+Checks: source URI syntax and protocol addressing
+([protocol-drivers.md](protocol-drivers.md)), alarm limit ordering and range
+containment, type constraints, expression typing and reference resolution
+with no cycles among derived tags ([expressions.md](expressions.md)),
+command references, mimic/dashboard tag bindings (`--mimics`), device-type
+expansion, area ownership across edge targets. Reachability problems are
+warnings when the target is expected offline (`--offline`). Diagnostic
+format: [agent-interface.md](agent-interface.md).
+
+This is the contract that makes AI-generated configuration safe:
+nothing reaches the plant floor without passing a deterministic validator.
+See [vision/spec-driven.md](../vision/spec-driven.md).
+
+## iron test
+
+```bash
+iron test                    # unit + integration for the project
+iron test --sim              # every simulation scenario
+iron test --sim --object reactor_01
+iron test --driver ./my_plugin --against diagslave   # a protocol driver against a simulator
+```
+
+Levels and what each proves: [testing.md](testing.md). `--driver` is the
+evidence a community driver brings to be `verified`
+([extensions.md](extensions.md)).
+
+## iron deploy
+
+Thin wrapper over Kamal 2 ([decisions/0006-kamal-for-deployment.md](../decisions/0006-kamal-for-deployment.md)):
+configures the container layout for the chosen target, handles ARM64
+cross-builds for edge devices, enforces backwards-compatible migrations.
+
+```bash
+iron deploy --target plant     # LAN server with NATS + TimescaleDB; migrates history from a single-binary site
+iron deploy --target edge_01   # the edge role on a Raspberry Pi / mini-PC in the OT zone
+iron deploy --target cloud     # optional VPS
+```
+
+Zero-downtime: the old container keeps running until the new one passes health
+checks; failed deploys roll back automatically. Modes and air-gapped
+installation: [deployment.md](deployment.md).
+
+## iron field
+
+The commissioning workflow — systematic verification of every physical signal,
+with results in Git instead of Excel. Full specification:
+[field-verification.md](field-verification.md).
+
+```bash
+iron probe HOST[:PORT] [--unit-id N] [--holding A-B] [--input A-B] [--coil A-B] [--discrete A-B] \
+           [--at TABLE/ADDRESS] [--expect [TAG=]VALUE] [--interval MS] [--write] [--json]
+```
+
+`iron probe` is the read-only first look at a device before its tags are
+verified ([field-verification.md](field-verification.md#before-the-checklist-iron-probe));
+`iron probe --help` explains every argument.
+
+## iron diff
+
+Drift detection — the guarantee that Git is not lying about the plant:
+
+```bash
+iron diff --target edge_01
+# Comparing git HEAD config ↔ effective config on edge_01 (deployed from 50b1a46)
+# ✅ 46 tags identical
+# ⚠️  reactor_01.temperature.alarms.high.limit: git=180, running=178
+#    adjusted 2026-05-02 03:11 by arman@plant.kz — "trips late on fast ramps"
+iron diff --target edge_01 --pull     # write adjustments into the spec files for review
+```
+
+- Every deploy records the Git commit and the config hash on the target.
+- `iron diff` MUST detect any divergence between the committed spec and the
+  effective running config on every target, and MUST distinguish the two
+  kinds: journaled **adjustments** (attributed, expected) and unexplained
+  drift (an error). `REQ-CLI-001 integration pending`
+- `--pull` writes adjustments back into the working tree; it never commits.
+- CI SHOULD run `iron diff` against production nightly and alarm on drift.
+
+What an adjustment is, which fields allow one, and why `iron deploy` refuses
+to overwrite adjustments it does not contain:
+[config-lifecycle.md](config-lifecycle.md).
+
+For an integrator maintaining eleven plants remotely, this single command
+replaces "I hope nobody touched it since March".
+
+## iron generate
+
+Derives artifacts from specs. Generated files are marked and regenerable;
+hand-edited sections survive regeneration or the command refuses.
+
+```bash
+iron generate tests reactor_01       # Rust test stubs from the tag spec
+iron generate scenarios reactor_01   # simulation scenarios from alarm specs
+iron generate dashboard reactor_01   # default widgets for every tag
+iron generate object reactor_01 --template chemical_reactor  # full vertical slice
+iron generate from-io-list ./IO_List.xlsx
+```
+
+A `generate command` entry — a command definition with its feedback tag,
+limits, and `max_step` from one question — waits for the generators work;
+until then a command is written by hand from the example in
+[command-path.md](command-path.md#command-definition) and checked by
+`iron validate`.
+
+`from-io-list` turns the project IO list into validated tag specs. Column
+mapping is interactive by default — the command guesses from headers and
+confirms ("column 'Tag No' → name? [Y/n]"); the `--map "Tag No=name, ..."`
+flag exists for CI and scripts, never as the thing a human must learn first.
+With `--json` and no `--map`, the command prints the proposed mapping and
+writes nothing — the document the MCP `generate` tool returns
+([agent-interface.md](agent-interface.md), REQ-AGT-012).
+Contract
+in [device-types.md](device-types.md).
+
+## iron explain
+
+One question, one command. The answer is a subgraph of the derived plant
+manifest ([agent-interface.md](agent-interface.md)), not prose.
+
+```bash
+iron explain reactor_01.temperature
+# source      modbus://plc_01/holding/0x1000  scan 1s  deadband 0.5 (type default 0.2 overridden)
+# owned by    edge_01 (area reactor_01)
+# alarms      high 178 (p2, adjusted from 180) · high_high 195 (p1)
+# feeds       reactor_01.delta_t (derived, evaluated on edge_01)
+# shown on    dashboards/reactor_01.yaml (gauge, trend) · mimics/reactor.svg
+# consumed by plugin vibration-ml
+# historian   raw 30d → 1m aggregates 730d
+iron explain --effective            # the whole config after device-type expansion
+iron explain --area reactor_01      # a compact pack for one area: what an agent or a reviewer needs
+iron explain --manifest > plant.json
+```
+
+> **Status:** `iron explain` exists for tags, commands, `--area`,
+> `--effective`, and `--manifest`. A command's answer shows its target,
+> who may issue it (role and confirmation), its limits and `max_step`, its
+> feedback tag and tolerance, and which defaults were applied; the feedback
+> tag's answer names the commands it confirms. The example above also shows dashboards,
+> mimics, plugins, historian retention, and adjustments; none of those is
+> built, so the current output lists them as not implemented instead
+> ([agent-interface.md](agent-interface.md), REQ-AGT-008).
+
+## iron console
+
+A live REPL attached to a running site — the thing developers otherwise
+replace with throwaway scripts:
+
+```
+iron console --target plant
+iron> tags.reactor_01.temperature        # {value: 87.5, quality: GOOD, ts: ...}
+iron> alarms.active                      # the ISA-18.2 view, live
+iron> history("reactor_01.temperature", last: "1h").describe()
+iron> sim.set("reactor_01.temperature", 190)        # only when the target runs the simulator
+iron> commands.pump_01.start()           # goes through the Command Path: auth, journal, audit — or is refused
+```
+
+The console has no privileged path: reads are reads; a write is a command,
+and the command path decides ([command-path.md](command-path.md)).
+
+## iron server
+
+What a container, a Pi, or a systemd unit runs. One binary, three roles:
+
+| Role | Runs |
+|---|---|
+| `all` (default) | Everything in one process — the single-binary site |
+| `edge` | Polling, derived tags, first-level alarms, buffer, command executor, fallback page |
+| `server` | Tag engine, historian, alarm management, Command Service, UI, API |
+
+Splitting `server` further into `ui` and `core` for a DMZ is *deferred*
+([deferred.md](../business/deferred.md)).
+
+```bash
+iron server --role all [--project DIR] [--listen 127.0.0.1:4000 | --port 4000] [--data-dir DIR] \
+            [--tls-cert FILE --tls-key FILE] [--sim [--set TAG=GENERATOR]...] [--log LEVEL]
+```
+
+> **Status:** `--role all` exists: the edge, the in-process transport, the
+> tag engine, the historian, the alarm journal, the API
+> ([api.md](api.md)), the auto-dashboard, and — when
+> `config/notifications.yaml` exists — the notifier
+> ([notifications.md](notifications.md#in-the-server)) in one process, with the
+> defaults of [deployment.md](deployment.md#the-single-process-role).
+> `edge` and `server` need the NATS binding and are refused by name.
+> There is no authentication yet, so the listener is loopback-only
+> ([security.md](security.md#until-authentication-exists)) and
+> `--tls-cert`/`--tls-key`, for a listener off loopback
+> ([security.md](security.md#the-listener-and-tls)), are not built.
+
+`--project` defaults to the current directory. The project must validate
+with no errors, or the command prints the diagnostics and exits 1 without
+starting anything; a listener or data directory it cannot use exits 2.
+
+`--sim` makes the simulator the only source: `sim://` sources, and each
+device tag's `simulate` generator
+([protocol-drivers.md](protocol-drivers.md#simulating-a-device-tag)). It
+is also the only mode that serves commands: the simulator stands in for
+every device a command targets, and the feedback tag follows the write
+([command-path.md](command-path.md#in-simulation)). Without `--sim` every
+command request is refused until authentication exists
+([security.md](security.md#until-authentication-exists)).
+`iron dev` is `--role all --sim` plus the watcher and the diagnostics
+overlay. `--port PORT` is short for `--listen 127.0.0.1:PORT`. `--log
+LEVEL` sets the process log on stderr
+([deployment.md](deployment.md#the-process-log)).
+
+- With `--sim`, the process MUST NOT open a connection to any device. A
+  tag whose source is not `sim://`, that has no `simulate` generator, and
+  that no `--set` names is not acquired and shows as unknown. `REQ-CLI-005 integration`
+- `--set TAG=GENERATOR` MUST replace the tag's source with the generator
+  ([protocol-drivers.md](protocol-drivers.md#simulator-addressing)) for this
+  run, and the command MUST refuse to start — exit 2, nothing started —
+  when it is given without `--sim`, names a tag that has no `source`, or
+  gives a generator `iron validate` would reject for that tag
+  (`REQ-DRV-013`, `REQ-DRV-014`). The project's files are not changed. `REQ-CLI-006 integration`
+
+## iron agent
+
+```bash
+iron agent mcp [DIR] # serve validate · explain · generate · probe as MCP tools over stdio
+iron agent skill     # print the conventions the scaffold ships as AGENTS.md
+```
+
+Same core, same schemas, same diagnostics as the CLI. There is no MCP tool
+for commands, `field`, or `deploy`. Contract and v1 scope:
+[agent-interface.md](agent-interface.md).
+
+## Conventions all commands follow
+
+- Exit code 0 = success, 1 = validation/test failure, 2 = environment error.
+- `--json` on every read command for scripting and AI consumption.
+- Destructive or write-capable operations require explicit flags; nothing
+  writes to a PLC without `iron field` authorization or a deployed command
+  through the WRITE path.

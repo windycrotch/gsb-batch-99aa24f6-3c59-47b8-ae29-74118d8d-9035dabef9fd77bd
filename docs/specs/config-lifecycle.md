@@ -1,0 +1,262 @@
+---
+status: draft
+type: spec
+depends-on: [tag-model, alarm-engine, cli, deployment]
+---
+
+# Configuration Lifecycle
+
+How configuration gets from Git to a running plant, how a plant is tuned
+while it runs, and how those changes get back into Git. Rationale:
+[ADR 0013](../decisions/0013-bounded-runtime-adjustments.md).
+
+## Three things, three names
+
+| Name | What it is | Where it lives |
+|---|---|---|
+| **Committed config** | The spec files at a Git commit | Git |
+| **Adjustments** | A small, audited set of value changes made on a running site | The site's journal |
+| **Effective config** | Committed config with adjustments applied — what actually runs | Derived, on every target |
+
+`effective = committed + adjustments`. With no adjustments the two are
+identical, which is the normal state of a site.
+
+## Config hash
+
+- The **config hash** is a hash of the effective configuration in its
+  expanded, canonical form (after device-type expansion, with adjustments
+  applied). Two targets with the same hash run the same configuration,
+  though not necessarily with the same run options.
+- The hash MUST be computed from the validated project, never from file
+  bytes: comments, blank lines, indentation, flow or block style, the
+  order of mapping keys, the quote characters around a string, a default
+  written out or left to the model, and which file declares an entry do
+  not change it; any change to a value the model holds does. In tags,
+  commands, and connections it errs toward a mismatch: a quoted and an
+  unquoted scalar differ (a quoted number is text), so do two spellings
+  of one value (`40` and `40.0`, `1m` and `60s`), and so does the order
+  of a sequence. Cases are in
+  [`conformance/config-hash.yaml`](../../conformance/config-hash.yaml). `REQ-CFG-014 unit`
+- The hash MUST cover only the configuration that runs: the `config/`
+  files the build validates. Simulator scenarios under
+  `test/sim/scenarios/`, run options (`--sim`, `--set`), and `evidence`
+  are not configuration and do not change it: a `--sim` run, a run with
+  `--set`, and a real run of one project carry the same hash. `REQ-CFG-015 unit`
+- **Canonical form.** A tree under the keys `tags`, `commands`,
+  `connections`, `historian`, and, when `config/notifications.yaml`
+  exists, `notifications`. A tag, command, or connection is its effective
+  fields: the fields as written plus the defaults the model fills in, less
+  `evidence`. The historian (the seven retention periods) and the
+  notifications (recipients, policies keyed by priority number, liveness,
+  link) come from the typed model with its defaults, every scalar unquoted
+  and a duration in its largest whole unit (`90d`, `5m`, `forever`). It is
+  encoded with mapping keys in byte order as `{` key value … `}`, a
+  sequence as `[` items `]`, a key as `k<n>:<text>`, an unquoted scalar as
+  `r<n>:<text>`, and a quoted one as `t<n>:<text>`, where `<n>` is the
+  text's length in UTF-8 bytes. The hash is the 64-bit FNV-1a of that
+  encoding, written as 16 lowercase hexadecimal digits. It tells
+  cooperating targets whether they run the same configuration; it is not a
+  cryptographic digest and authenticates nothing.
+- Every target records the commit it was deployed from and its current
+  config hash. `iron version` and `iron diff` report both ([cli.md](cli.md)).
+- The edge sends its config hash when it opens a session, and every command
+  carries the hash the server validated it against
+  ([transport.md](transport.md), [command-path.md](command-path.md)).
+
+## Applying configuration
+
+Whether triggered by `iron deploy` or by `iron dev` watching files, an apply
+follows one sequence:
+
+1. Validate the candidate with the same `iron-config` validator as
+   `iron validate`. An invalid candidate is never applied.
+2. Swap atomically. A target runs the old configuration or the new one,
+   never a mixture.
+3. On failure the old configuration keeps running and the failure is
+   reported with standard diagnostics.
+
+Normative rules:
+
+- An apply MUST NOT lose buffered samples or alarm events. `REQ-CFG-001 integration`
+- **Alarm state survives an apply.** An alarm whose definition did not
+  change MUST keep its state (active, acknowledged, shelved). A deploy must not
+  re-annunciate every standing alarm in the plant. `REQ-CFG-003 integration`
+- An alarm whose definition changed MUST keep its state too, and is
+  re-evaluated against the new definition with its tag's next value: a
+  condition that still holds stays active and is not annunciated again; one
+  that no longer holds returns to normal. The decision and its reasons are
+  [ADR 0026](../decisions/0026-alarm-state-across-an-apply.md). `REQ-CFG-011 integration`
+- An alarm that was removed leaves the alarm list; its history stays in
+  the journal. Recording a closing entry for it is not built yet.
+- In a multi-host site, edges and the server are applied one target at a
+  time and may briefly disagree. The behavior during that window is the
+  config-hash mismatch rule in [transport.md](transport.md): reading
+  degrades, writing stops, and the window is visible.
+
+## Adjustments
+
+Plants are tuned while they run. An alarm limit that chatters at three in
+the morning will be changed by whoever is on site, with or without a
+workflow for it. IRON gives that change a narrow, audited path instead of
+pretending it will not happen.
+
+### What can be adjusted
+
+An adjustment MUST be limited to exactly these alarm fields, and nothing
+else: `REQ-CFG-004 integration pending`
+
+| Field | Why it is adjustable |
+|---|---|
+| `limit` | Tuning a threshold to the real process |
+| `deadband` (alarm hysteresis) | Stopping chatter at the limit |
+| `on_delay` / `off_delay` | Filtering transients |
+
+Everything else — sources, types, scaling, ranges, priorities, messages,
+suppression conditions, tag deadbands, derived expressions, commands, device
+types, dashboards — changes only through Git and a deploy. In particular,
+no adjustment can create, remove, or re-target anything, and no adjustment
+can touch `config/commands/`.
+
+An alarm MAY opt out with `adjustable: false`; such an alarm changes only
+through Git.
+
+### Rules
+
+- Making an adjustment requires the `engineer` role and a free-text reason.
+- An adjustment is validated against the effective configuration with the
+  same invariants as `iron validate` (limit within `range`, ordering of
+  limits). An adjustment that would make the configuration invalid is
+  refused.
+- Every adjustment is written to the append-only journal before it takes
+  effect: who, when, old value, new value, reason.
+- An adjustment is not a command: it changes how IRON evaluates an alarm,
+  not the state of a machine. It does not pass through the Command Service
+  and cannot reach a PLC.
+- An adjustment takes effect only when the component that evaluates the
+  alarm has applied it. If the owning edge is offline, the adjustment is
+  refused — there is no pending state to forget about.
+- Adjustments change the config hash.
+- Acknowledging and shelving are alarm *state*, not configuration, and are
+  unaffected by this section ([alarm-engine.md](alarm-engine.md)).
+
+## Editing configuration
+
+People edit spec files in an editor. Programs edit them through `iron-core`
+and in no other way
+([ADR 0014](../decisions/0014-config-edits-as-core-operations.md)).
+
+### The file format: a lossless subset of YAML
+
+- Configuration files MUST be UTF-8 YAML restricted to: block mappings and
+  sequences, flow mappings and sequences that fit on one line
+  (`range: [0, 200]`), plain and quoted scalars, and comments. Anchors,
+  aliases, merge keys, explicit tags, block scalars (`|`, `>`), complex keys
+  (`? `), directives, multi-document files, multi-line flow collections,
+  and duplicate keys are not allowed; `iron validate` MUST
+  reject them with a diagnostic. `REQ-CFG-005 integration`
+- Reading a file and writing it back with no edit MUST reproduce it
+  byte-for-byte. `REQ-CFG-006 integration`
+
+### Edit operations
+
+A closed set, implemented once in `iron-core`:
+
+| Operation | Does |
+|---|---|
+| `set` | Change the value at an existing path, or add a field to an existing entry |
+| `add` | Add a new entry (tag, alarm, instance, command, binding) to a file |
+| `remove` | Remove an entry |
+
+- An edit operation MUST leave every byte it did not change untouched —
+  comments, ordering, indentation, quoting — and MUST refuse an edit whose
+  result would not read back as the value it wrote, or would read any
+  entry it does not name differently. `REQ-CFG-007 integration`
+- An edit operation MUST validate the resulting project and MUST NOT write a
+  result that fails validation; it returns the diagnostics instead. `REQ-CFG-008 integration`
+- Edit operations write to a project working tree. They never commit, and
+  they MUST NOT run against the configuration of a deployed target: a
+  running site changes only by deploy or by adjustment. `REQ-CFG-009 integration pending`
+- Every program that changes configuration — `iron diff --pull`,
+  `iron generate`, `iron upgrade`, and any future form, binding tool, or
+  agent tool — MUST do so through these operations. `REQ-CFG-010 integration`
+
+The operations' callers are CLI commands (`iron generate`, `iron diff
+--pull`, `iron upgrade`) and the MCP `generate` tool, which is the same code. Forms in the web
+UI and click-to-bind for mimics are *deferred*
+([business/deferred.md](../business/deferred.md)); when they arrive they run
+inside `iron dev` on a workstation and call the same operations.
+
+## Evidence: where a fact comes from
+
+A site's facts come from documents: a device manual, the IO list, the
+design documentation, a scan. A tag, an alarm, a command, and a connection
+may name the document a fact comes from, so that a person — or an agent
+that built the entry — can check the claim against its source. The choices
+are [ADR 0033](../decisions/0033-evidence-for-configuration-facts.md).
+
+```yaml
+air_temperature:
+  source: modbus://gh_node_1/holding/0x0000
+  type: float32
+  evidence:
+    document: "GH-NODE register map, rev. 3"
+    at: "p. 4, table 2"
+    quote: "0x0000-0x0001 air temperature, float32, °C"
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `document` | yes | Where a reader finds the document: a path relative to the project root, a URL, or the code it is filed under |
+| `at` | no | Where in it, as text: `p. 47`, `sheet 'Pump station', row 112`, `sheet 5, item 3` |
+| `quote` | no | The words the fact is read from, at most 200 characters; left out for a scan |
+
+- `iron validate` MUST reject an `evidence` that is not a mapping, that has
+  a key other than `document`, `at`, and `quote`, that has no `document`,
+  or whose value is empty or not a single scalar, or a `quote` longer than
+  200 Unicode characters (IRON-E100). `REQ-CFG-012 unit`
+- Evidence MUST NOT change what runs: the model the runtime is built from
+  is the same with every `evidence` removed, and `iron validate` never
+  opens the document, so one that is not on disk is no diagnostic. `REQ-CFG-013 unit`
+- Any language is kept as written, paths with spaces included. How
+  `iron explain` shows evidence is in
+  [agent-interface.md](agent-interface.md#context-packs).
+
+## Drift, and the way back to Git
+
+`iron diff` compares the committed config at Git HEAD with the effective
+config on a target ([cli.md](cli.md)). There are exactly two kinds of
+difference:
+
+- **Adjustments** — expected, attributed, and reversible. Reported with
+  author, time, and reason.
+- **Anything else** — the target does not match any commit plus its
+  journaled adjustments. This is unexplained drift and is reported as an
+  error.
+
+Adjustments return to Git with one command:
+
+```bash
+iron diff --target plant --pull
+# writes each adjustment into the spec files in the working tree:
+#   config/tags/zone_1.yaml  zone_1.air_temperature.alarms.low.limit  8 → 7
+#     adjusted 2026-05-02 03:11 by arman@plant.kz — "chatters at dawn, heater lag"
+# review the diff, commit, deploy
+```
+
+- `--pull` edits files; it never commits. Review is a human step.
+- For a device-type instance, a pulled adjustment becomes an instance-level
+  override ([device-types.md](device-types.md)), never an edit to the type.
+- When a deploy delivers a commit whose value equals an adjustment, that
+  adjustment is retired: the commit is now the source of that value.
+- **`iron deploy` MUST refuse** to deploy onto a target holding adjustments
+  that the commit being deployed does not contain, and MUST name them. The
+  operator either pulls them first or passes `--discard-adjustments`, which
+  is itself journaled. A tuning change is never lost silently, in either
+  direction. `REQ-CFG-002 integration pending`
+
+## Phasing
+
+The effective-config model and the config hash are part of the first
+implementation — they decide what "the running configuration" means.
+The adjustment API and its UI arrive with alarm management in Phase 2
+([roadmap](../business/roadmap.md)).

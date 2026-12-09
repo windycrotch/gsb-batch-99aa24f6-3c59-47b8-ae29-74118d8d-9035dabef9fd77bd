@@ -1,0 +1,17 @@
+[package]
+name = "iron-domain"
+description = "IRON's pure domain logic: values, quality, expressions, decoding, scaling, publish filter, simulator generators. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+iron-testkit = { path = "../iron-testkit" }
+serde_json = "1"

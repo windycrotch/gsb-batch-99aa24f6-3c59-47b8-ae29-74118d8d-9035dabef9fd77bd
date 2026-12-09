@@ -1,0 +1,159 @@
+use serde::Serialize;
+use std::fmt::Write;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Location {
+    pub file: String,
+    pub path: String,
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub severity: Severity,
+    pub location: Location,
+    pub message: String,
+    pub hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requirement: Option<&'static str>,
+    pub docs: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    pub code: &'static str,
+    pub requirement: Option<&'static str>,
+    pub docs: &'static str,
+}
+
+impl Rule {
+    #[must_use]
+    pub fn severity(&self) -> Severity {
+        if self.code.starts_with("IRON-W") {
+            Severity::Warning
+        } else {
+            Severity::Error
+        }
+    }
+}
+
+macro_rules! rules {
+    ($($name:ident = $code:literal, $req:expr, $docs:literal;)*) => {
+        $(pub const $name: Rule = Rule { code: $code, requirement: $req, docs: $docs };)*
+    };
+}
+
+rules! {
+    YAML_SYNTAX      = "IRON-E001", None, "specs/config-lifecycle.md";
+    YAML_SUBSET      = "IRON-E002", Some("REQ-CFG-005"), "specs/config-lifecycle.md";
+    UNKNOWN_FIELD    = "IRON-E003", None, "specs/tag-model.md";
+    BAD_VALUE        = "IRON-E004", None, "specs/tag-model.md";
+    DURATION         = "IRON-E005", Some("REQ-TAG-014"), "specs/tag-model.md";
+    SOURCE_XOR       = "IRON-E010", Some("REQ-TAG-002"), "specs/tag-model.md";
+    UNKNOWN_SCHEME   = "IRON-E011", Some("REQ-TAG-005"), "specs/tag-model.md";
+    BAD_ADDRESS      = "IRON-E012", Some("REQ-TAG-005"), "specs/protocol-drivers.md";
+    DATASHEET_ADDR   = "IRON-E013", Some("REQ-DRV-009"), "specs/protocol-drivers.md";
+    DUPLICATE_TAG    = "IRON-E014", Some("REQ-TAG-006"), "specs/tag-model.md";
+    RESERVED_NAME    = "IRON-E015", Some("REQ-TAG-007"), "specs/tag-model.md";
+    TARGET_IN_TAG    = "IRON-E016", Some("REQ-RWS-002"), "specs/read-write-separation.md";
+    MISSING_RANGE    = "IRON-E017", None, "specs/tag-model.md";
+    SIM_SOURCE       = "IRON-E018", Some("REQ-DRV-013"), "specs/protocol-drivers.md";
+    SIM_TYPE         = "IRON-E019", Some("REQ-DRV-014"), "specs/protocol-drivers.md";
+    EXPR_SYNTAX      = "IRON-E020", None, "specs/expressions.md";
+    EXPR_TYPE        = "IRON-E021", Some("REQ-EXP-002"), "specs/expressions.md";
+    EXPR_IF          = "IRON-E022", Some("REQ-EXP-001"), "specs/expressions.md";
+    EXPR_REFERENCE   = "IRON-E023", Some("REQ-EXP-005"), "specs/expressions.md";
+    EXPR_CYCLE       = "IRON-E024", Some("REQ-EXP-003"), "specs/expressions.md";
+    EXPR_NO_INPUT    = "IRON-E025", Some("REQ-TAG-015"), "specs/tag-model.md";
+    SIMULATE_PLACE   = "IRON-E026", Some("REQ-DRV-030"), "specs/protocol-drivers.md";
+    ALARM_ORDER      = "IRON-E040", Some("REQ-TAG-004"), "specs/alarm-engine.md";
+    ALARM_FIELDS     = "IRON-E041", None, "specs/alarm-engine.md";
+    ALARM_RANGE      = "IRON-E042", Some("REQ-TAG-003"), "specs/tag-model.md";
+    ALARM_ACTION     = "IRON-E043", Some("REQ-ALM-001"), "specs/alarm-engine.md";
+    ALARM_NAME       = "IRON-E044", Some("REQ-ALM-004"), "specs/alarm-engine.md";
+    COMMAND          = "IRON-E050", None, "specs/command-path.md";
+    COMMAND_TARGET   = "IRON-E051", Some("REQ-CMD-012"), "specs/command-path.md";
+    COMMAND_FEEDBACK = "IRON-E052", Some("REQ-CMD-012"), "specs/command-path.md";
+    COMMAND_LIMITS   = "IRON-E053", Some("REQ-CMD-012"), "specs/command-path.md";
+    COMMAND_UNIT     = "IRON-E054", Some("REQ-CMD-012"), "specs/command-path.md";
+    CONNECTION       = "IRON-E060", None, "specs/protocol-drivers.md";
+    CONNECTION_BLOCK = "IRON-E061", Some("REQ-DRV-020"), "specs/protocol-drivers.md";
+    HOST_SEGMENT     = "IRON-E062", Some("REQ-DRV-019"), "specs/protocol-drivers.md";
+    ZERO_TIMEOUT     = "IRON-E063", Some("REQ-DRV-025"), "specs/protocol-drivers.md";
+    ALIAS_NAME       = "IRON-E064", Some("REQ-DRV-028"), "specs/protocol-drivers.md";
+    EDIT             = "IRON-E070", None, "specs/config-lifecycle.md";
+    HISTORIAN        = "IRON-E080", Some("REQ-HIS-013"), "specs/historian.md";
+    RAW_RETENTION    = "IRON-E081", Some("REQ-HIS-014"), "specs/historian.md";
+    NOTIFICATIONS    = "IRON-E090", Some("REQ-NTF-001"), "specs/notifications.md";
+    SECRET_IN_CONFIG = "IRON-E091", Some("REQ-NTF-002"), "specs/notifications.md";
+    MISSING_SECRET   = "IRON-E092", Some("REQ-NTF-024"), "specs/notifications.md";
+    EVIDENCE         = "IRON-E100", Some("REQ-CFG-012"), "specs/config-lifecycle.md";
+    NOT_IMPLEMENTED  = "IRON-E900", None, "business/roadmap.md";
+    MISSING_UNIT     = "IRON-W001", None, "specs/tag-model.md";
+    RETENTION_ORDER  = "IRON-W002", Some("REQ-HIS-014"), "specs/historian.md";
+    BOOL_DEADBAND    = "IRON-W003", None, "specs/tag-model.md";
+    NOT_VALIDATED    = "IRON-W900", None, "business/roadmap.md";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub tags: usize,
+    pub commands: usize,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Report {
+    #[must_use]
+    pub fn errors(&self) -> usize {
+        self.diagnostics.iter().filter(|d| d.severity == Severity::Error).count()
+    }
+
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.errors() == 0
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut doc = serde_json::to_value(self).unwrap_or_default();
+        doc["status"] = if self.is_valid() { "ok" } else { "invalid" }.into();
+        doc
+    }
+
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for d in &self.diagnostics {
+            let mark = if d.severity == Severity::Error { "❌" } else { "⚠️ " };
+            let l = &d.location;
+            let subject = if l.path.is_empty() { String::new() } else { format!("  {}", l.path) };
+            let rule = d.requirement.map_or_else(|| d.code.to_string(), |r| format!("{} · {r}", d.code));
+            let _ = write!(out, "{mark} {}:{}:{}{subject}\n   {}  [{rule}]\n   hint: {}\n", l.file, l.line, l.col, d.message, d.hint);
+        }
+        let errors = self.errors();
+        let warnings = self.diagnostics.len() - errors;
+        let counts = format!("{}, {}", plural(self.tags, "tag"), plural(self.commands, "command"));
+        let _ = match (errors, warnings) {
+            (0, 0) => writeln!(out, "✅ {counts} — valid"),
+            (0, w) => writeln!(out, "✅ {counts} — valid, {}", plural(w, "warning")),
+            (e, w) => writeln!(out, "{counts} — {}, {}", plural(e, "error"), plural(w, "warning")),
+        };
+        out
+    }
+}
+
+#[must_use]
+pub fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}

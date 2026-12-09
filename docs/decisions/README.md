@@ -1,0 +1,69 @@
+# Architecture Decision Records
+
+Every significant technology or design choice in IRON is recorded as an ADR:
+what was decided, why, what was rejected, and what would change our mind.
+ADRs are short and final-until-revisited; the living specifications they
+support are in [../specs/](../specs/).
+
+| ADR | Decision | Status |
+|---|---|---|
+| [0001](0001-rust-for-edge.md) | Rust for the edge agent | Accepted |
+| [0002](0002-elixir-phoenix-liveview.md) | Elixir / Phoenix LiveView for the server | Superseded by 0009 |
+| [0003](0003-nats-jetstream.md) | NATS JetStream as the message bus | Accepted |
+| [0004](0004-timescaledb.md) | TimescaleDB as the single database | Accepted |
+| [0005](0005-apache-2-license.md) | Apache 2.0 license | Accepted |
+| [0006](0006-kamal-for-deployment.md) | Kamal 2 for deployment | Accepted |
+| [0007](0007-codesys-today-iron-plc-later.md) | Integrate CODESYS today, explore own runtime later | Accepted |
+| [0008](0008-extensions-beyond-elixir.md) | Extensions don't require the core language (plugins + WASM modules) | Accepted |
+| [0009](0009-rust-for-the-server.md) | Rust for the server — one runtime language | Accepted |
+| [0010](0010-svelte-for-the-ui.md) | Svelte 5 + TypeScript for the browser UI | Accepted |
+| [0011](0011-ai-native-surface.md) | AI-native surface: one core, two interfaces (CLI + MCP) | Accepted |
+| [0012](0012-one-expression-language.md) | One small expression language, not a scripting language | Accepted |
+| [0013](0013-bounded-runtime-adjustments.md) | Git is the source of truth, with bounded runtime adjustments | Accepted |
+| [0014](0014-config-edits-as-core-operations.md) | Configuration edits are core operations on a lossless YAML subset | Accepted |
+| [0015](0015-transport-crate-and-capability-handles.md) | Transport messages in iron-domain, bindings in iron-transport, capabilities as handles | Proposed |
+| [0016](0016-own-modbus-tcp-client.md) | An own minimal Modbus TCP client, not tokio-modbus | Proposed |
+| [0017](0017-edge-agent-structure.md) | The edge agent: a pure pipeline and buffer in an asynchronous shell | Proposed |
+| [0018](0018-sqlite-historian.md) | The SQLite historian: rusqlite with bundled SQLite, WAL, IRON-computed rollups | Proposed |
+| [0019](0019-alarm-journal-store.md) | The server's READ core as a library, and the alarm journal in its own store | Proposed |
+| [0020](0020-persistent-edge-buffer.md) | The persistent edge buffer: a SQLite mirror under the memory buffer, committed once per sync interval | Proposed |
+| [0021](0021-http-stack-and-runtime-wiring.md) | axum for HTTP and the WebSocket, in iron-server; the role's wiring in iron-runtime | Proposed |
+| [0022](0022-ui-build-and-embedding.md) | The UI: built by Vite in CI, embedded by a build script, never committed | Proposed |
+| [0023](0023-notification-delivery.md) | Notification delivery: a blocking ureq client over rustls with bundled roots, and a SQLite outbound queue | Proposed |
+| [0024](0024-dev-reload-in-process.md) | `iron dev` reloads by restarting the site inside the process, watched by polling | Proposed |
+| [0025](0025-simulation-beside-the-source.md) | A tag's development simulation lives beside its source (`simulate:`) | Proposed |
+| [0026](0026-alarm-state-across-an-apply.md) | Alarm state across an apply: kept, and re-evaluated against the new definition | Proposed |
+| [0027](0027-requirement-traceability-and-one-check.md) | Requirement traceability from test names, and one check command | Proposed |
+| [0028](0028-one-way-to-open-a-store.md) | One way to open a local store: iron-sqlite, numbered migrations, and rollback by restoring the copy | Proposed |
+| [0029](0029-config-model-crate.md) | The configuration model in its own crate, iron-config, and the manifest derived from it | Proposed |
+| [0030](0030-newtypes-for-time-and-names.md) | Newtypes for time and names: `Millis`, `Timestamp`, `TagPath`, `EdgeId`, `Alias`, and named structs instead of tuples | Proposed |
+| [0031](0031-the-first-write-path.md) | The first write path: one Command Service, refused outside simulation until authentication exists | Proposed |
+| [0032](0032-process-log.md) | The process log: the `log` facade, an own stderr logger, one line per change of state | Proposed |
+| [0033](0033-evidence-for-configuration-facts.md) | Evidence: a configuration fact names the document it comes from | Proposed |
+| [0034](0034-one-subsystem-contract.md) | One subsystem contract, and a site that stops whole | Proposed |
+| [0035](0035-authentication-for-a-farm-site.md) | Authentication for a farm site: local users on the host, cookie sessions, TLS off loopback | Proposed |
+| [0036](0036-one-schema-for-config-files.md) | One schema for the configuration files and their fields | Proposed |
+| [0037](0037-commissioning-probe.md) | A read-only probe beside the driver, reached by the registry through an injected function | Proposed |
+
+## Proposing a decision
+
+1. Open an Issue describing the problem in 3–5 sentences — surface objections
+   before writing a thousand words.
+2. Copy the template below to `docs/decisions/XXXX-short-title.md`.
+3. Open a PR; discussion happens there. Acceptance requires maintainer
+   approval and no unresolved blocking objections.
+
+```markdown
+---
+status: proposed
+type: decision
+---
+
+# ADR XXXX — Title
+
+## Context        — the problem; why a decision is needed
+## Decision       — what we choose, concretely
+## Alternatives   — what was rejected and why
+## Trade-offs     — what this costs us; if you can't name any, think harder
+## Revisit when   — explicit conditions that reopen this decision
+```
