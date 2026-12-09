@@ -20,26 +20,43 @@ type Server struct {
 	token             string        // auth token required for tunnel registry(optional)
 	controlTimeout    time.Duration // after this duration of no client activity, connection is closed
 	handshakeTimeout  time.Duration
+	dataWaitTimeout   time.Duration // max time a public request waits for a parked data channel
 	maxHandshakeBytes int
-	tunnels           sync.Map
-	controlListener   net.Listener
-	publicListener    net.Listener
-	ready             chan struct{}
+	tunnels           sync.Map // subdomain -> ClientConnection (current generation)
+
+	// regMu serializes routing-table generation transitions (install / CAS
+	// removal). It is separate from the per-generation lifecycle locks.
+	regMu      sync.Mutex
+	generation uint64 // monotonic registration generation counter
+
+	conns           *connTracker // every accepted connection, for shutdown cleanup
+	stopOnce        sync.Once
+	stopped         chan struct{}
+	controlListener net.Listener
+	publicListener  net.Listener
+	ready           chan struct{}
 }
 
 const (
 	defaultDataConnBuffer   = 10
 	defaultControlTimeout   = 60 * time.Second // after this duration of no client activity, connection is closed
 	defaultHandshakeTimeout = 5 * time.Second
-	maxHandshakeBytes       = 4 * 1024 // 4kb max handshake otherwise it can lead to buffer overflow
+	defaultDataWaitTimeout  = 5 * time.Second // wait for a free data channel before 504
+	maxHandshakeBytes       = 4 * 1024        // 4kb max handshake otherwise it can lead to buffer overflow
 )
 
-// ClientConnection represents a connected client
+// ClientConnection represents one registered client generation for a
+// subdomain. The dataConns channel is the tenant's bounded quota queue
+// (capacity defaultDataConnBuffer). life carries the generation-scoped
+// convergence state shared by copies of this value loaded from tunnels.
 type ClientConnection struct {
 	conn          net.Conn
 	subdomain     string
 	dataConns     chan net.Conn
 	sessionSecret string
+
+	generation uint64
+	life       *sessionLife
 }
 
 // NewServer creates a new server.
@@ -50,7 +67,10 @@ func NewServer(domain string, controlPort, publicPort int) *Server {
 		publicPort:        publicPort,
 		controlTimeout:    defaultControlTimeout,
 		handshakeTimeout:  defaultHandshakeTimeout,
+		dataWaitTimeout:   defaultDataWaitTimeout,
 		maxHandshakeBytes: maxHandshakeBytes,
+		conns:             newConnTracker(),
+		stopped:           make(chan struct{}),
 		ready:             make(chan struct{}), // Used by Listeners to signal readiness.
 	}
 }
@@ -69,17 +89,17 @@ func (s *Server) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to bind control server to port %d: %w", s.controlPort, err)
 	}
-	s.controlListener = ctrlLn
+	s.controlListener = &trackedListener{Listener: ctrlLn, tracker: s.conns}
 
 	// 2. Bind public listener
 	pubAddr := fmt.Sprintf(":%d", s.publicPort)
 	pubLn, err := net.Listen("tcp", pubAddr)
 
 	if err != nil {
-		s.controlListener.Close()
+		_ = s.controlListener.Close()
 		return fmt.Errorf("failed to bind public server to port %d: %w", s.publicPort, err)
 	}
-	s.publicListener = pubLn
+	s.publicListener = &trackedListener{Listener: pubLn, tracker: s.conns}
 
 	// 3. Signal ready
 	close(s.ready)
@@ -117,15 +137,28 @@ func (s *Server) Ready() <-chan struct{} {
 	return s.ready
 }
 
-// Stop gracefully shuts down the server.
+// Stop gracefully shuts down the server. It closes both listeners first so
+// no new connections are accepted, then closes every tracked established
+// connection (control sockets, parked data channels and in-flight visitor
+// streams) so all handlers and copy goroutines unblock. It is safe to call
+// more than once.
 func (s *Server) Stop() error {
-	if s.controlListener != nil {
-		s.controlListener.Close()
-	}
-	if s.publicListener != nil {
-		s.publicListener.Close()
-	}
+	s.stopOnce.Do(func() {
+		if s.controlListener != nil {
+			_ = s.controlListener.Close()
+		}
+		if s.publicListener != nil {
+			_ = s.publicListener.Close()
+		}
+		s.conns.closeAll()
+		close(s.stopped)
+	})
 	return nil
+}
+
+// Stopped returns a channel closed after Stop has completed its cleanup.
+func (s *Server) Stopped() <-chan struct{} {
+	return s.stopped
 }
 
 // ControlAddr returns the address of the control plane.
@@ -136,6 +169,14 @@ func (s *Server) ControlAddr() string {
 	return s.controlListener.Addr().String()
 }
 
+// PublicAddr returns the address of the public HTTP listener.
+func (s *Server) PublicAddr() string {
+	if s.publicListener == nil {
+		return ""
+	}
+	return s.publicListener.Addr().String()
+}
+
 // SetControlTimeout sets the read deadline for the control connection.
 func (s *Server) SetControlTimeout(d time.Duration) {
 	s.controlTimeout = d
@@ -144,4 +185,10 @@ func (s *Server) SetControlTimeout(d time.Duration) {
 // SetHandshakeTimeout sets the handshake timeout.
 func (s *Server) SetHandshakeTimeout(d time.Duration) {
 	s.handshakeTimeout = d
+}
+
+// SetDataWaitTimeout sets how long a public request waits for a parked data
+// channel before receiving a 504.
+func (s *Server) SetDataWaitTimeout(d time.Duration) {
+	s.dataWaitTimeout = d
 }

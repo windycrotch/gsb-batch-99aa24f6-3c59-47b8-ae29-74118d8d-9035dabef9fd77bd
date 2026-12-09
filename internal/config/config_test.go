@@ -6,6 +6,22 @@ import (
 	"testing"
 )
 
+// chdirInto changes the process working directory to dir for the duration of
+// the test and restores it afterwards. Restoring before t.TempDir's own
+// cleanup runs is required on Windows, where a directory that is the process
+// CWD cannot be removed.
+func chdirInto(t *testing.T, dir string) {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("get working directory: %v", err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("chdir to %s: %v", dir, err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+}
+
 // TestLoad tests the Load function of the config package
 func TestLoad(t *testing.T) {
 
@@ -65,10 +81,7 @@ func TestLoad(t *testing.T) {
 		}
 		_ = tempFile.Close()
 		// change the working dir to the temp dir so Load uses the default path
-		err = os.Chdir(tmpDir)
-		if err != nil {
-			t.Error(err)
-		}
+		chdirInto(t, tmpDir)
 
 		cfg, err := Load("")
 		if err != nil {
@@ -109,7 +122,7 @@ func TestConfigInit(t *testing.T) {
 		defer os.Remove(tmpFile.Name())
 
 		_ = tmpFile.Close()
-		_ = os.Chdir(tmpDir)
+		chdirInto(t, tmpDir)
 
 		_, err = Init()
 		if err == nil {
@@ -124,7 +137,7 @@ func TestConfigInit(t *testing.T) {
 
 	t.Run("creates config with default values", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		_ = os.Chdir(tmpDir)
+		chdirInto(t, tmpDir)
 
 		cfg, err := Init()
 		if err != nil {

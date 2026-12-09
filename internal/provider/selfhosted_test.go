@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kernelshard/expose/internal/server"
 	"github.com/kernelshard/expose/internal/server/protocol"
@@ -100,6 +101,15 @@ func TestSelfHosted_Connect_ServerError(t *testing.T) {
 			return
 		}
 		defer conn.Close()
+
+		// Drain the client's registration handshake before writing the reply
+		// and closing. On Windows, closing a socket that still has unread
+		// received data in its buffer sends RST, which can surface on the
+		// client as a connection reset instead of the JSON error response.
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var handshake protocol.TunnelRequest
+		_ = json.NewDecoder(conn).Decode(&handshake)
+		_ = conn.SetReadDeadline(time.Time{})
 
 		resp := protocol.TunnelResponse{
 			Error: "subdomain already taken",

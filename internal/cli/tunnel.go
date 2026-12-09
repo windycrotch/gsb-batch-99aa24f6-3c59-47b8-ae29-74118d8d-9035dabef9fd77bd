@@ -190,13 +190,18 @@ func runTunnelWithContext(ctx context.Context, port int, svc *tunnel.Service) er
 }
 
 // isPortListening performs a quick check to see if a local service is accepting connections.
+// It tries the loopback address families explicitly: "localhost" may resolve to
+// IPv6 (::1) first while a dev server (and the test listener) binds 127.0.0.1,
+// and a short deadline can expire under heavy machine load during the fallback.
 func isPortListening(port int) bool {
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("localhost:%d", port), 200*time.Millisecond)
-	if err != nil {
-		return false
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 500*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			return true
+		}
 	}
-	conn.Close()
-	return true
+	return false
 }
 
 // watchLocalPort polls in the background until the local app comes online

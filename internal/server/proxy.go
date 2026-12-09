@@ -39,10 +39,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	client := val.(ClientConnection)
 	var dataConn net.Conn
 
+	// Acquire one parked data channel. A channel receive removes the socket
+	// from the queue exactly once, so a data channel can never be leased to
+	// two visitors. The session's done channel lets requests that are still
+	// waiting when the control connection ends fail immediately instead of
+	// burning the full queue timeout and surfacing as 504.
 	select {
 	case dataConn = <-client.dataConns:
-		// got one
-	case <-time.After(5 * time.Second):
+		// got one: this channel is now leased and retirement will not touch it.
+	case <-client.life.Done():
+		http.Error(w, "502 Bad Gateway: tunnel session is no longer connected", http.StatusBadGateway)
+		return
+	case <-time.After(s.dataWaitTimeout):
 		http.Error(w, "504 Gateway Timeout", http.StatusGatewayTimeout)
 		return
 	case <-r.Context().Done():

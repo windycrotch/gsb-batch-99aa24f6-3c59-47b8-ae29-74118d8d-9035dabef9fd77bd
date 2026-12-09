@@ -5,6 +5,9 @@ bin/
 *.so
 *.dylib
 
+# Local acceptance harness build output
+.acceptance-build/
+
 # Test binary
 *.test
 

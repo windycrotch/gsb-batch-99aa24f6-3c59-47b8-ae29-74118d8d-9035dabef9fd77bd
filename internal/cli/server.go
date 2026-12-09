@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -32,6 +34,7 @@ func newServerCmd() *cobra.Command {
 	cmd.Flags().IntP("public-port", "p", 8080, "Port for public HTTP traffic")
 	cmd.Flags().StringP("domain", "d", "localhost", "Domain for public URLs")
 	cmd.Flags().StringP("token", "t", "", "Auth token to protect the server (or EXPOSE_SERVER_TOKEN env)")
+	cmd.Flags().Duration("control-timeout", 60*time.Second, "Idle timeout for a client control connection before heartbeat timeout reclaims its tenant (or EXPOSE_CONTROL_TIMEOUT env)")
 	return cmd
 }
 
@@ -45,7 +48,19 @@ func runServerCmd(cmd *cobra.Command, _ []string) error {
 		token = os.Getenv("EXPOSE_SERVER_TOKEN")
 	}
 
+	controlTimeout, _ := cmd.Flags().GetDuration("control-timeout")
+	if envTimeout := strings.TrimSpace(os.Getenv("EXPOSE_CONTROL_TIMEOUT")); envTimeout != "" {
+		if d, err := time.ParseDuration(envTimeout); err == nil {
+			controlTimeout = d
+		} else {
+			fmt.Fprintf(os.Stderr, "warning: invalid EXPOSE_CONTROL_TIMEOUT %q: %v; using %s\n", envTimeout, err, controlTimeout)
+		}
+	}
+
 	srv := server.NewServer(domain, controlPort, publicPort).WithToken(token)
+	if controlTimeout > 0 {
+		srv.SetControlTimeout(controlTimeout)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
