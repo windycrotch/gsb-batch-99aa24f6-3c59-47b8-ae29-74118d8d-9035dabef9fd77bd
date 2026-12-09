@@ -1,0 +1,311 @@
+---
+title: Configuration
+description: Every TRING_* environment variable in .env, what it does, its default, and what to set in production.
+order: 3
+---
+
+Tring is configured with environment variables. Docker Compose loads `.env` into every container. The `tring` binary reads `TRING_*` variables over built-in defaults, and FreeSWITCH reads a few of the same variables from its `vars.xml`.
+
+```bash
+make .env   # or install.sh: copies .env.example and generates random secrets
+```
+
+The values in `.env.example` are tuned for **local development on one machine**. Delete a line to fall back to the built-in default. The sections below follow the sections of `.env.example`.
+
+:::caution[Secrets]
+`.env` holds credentials. Keep it out of version control, readable only by the deploy user (`chmod 600 .env`), and prefer a secret manager in production. The placeholder values shown on this page are not real secrets; replace every one of them.
+:::
+
+## 0. Timezone
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TZ` | `Asia/Kolkata` | IANA timezone for **every** container (api, gateway, FreeSWITCH, Postgres, Redis). The Go binaries embed the timezone database, so this works on the distroless images. It decides business hours for the IVR [Timing node](/tring/features/ivr-flows/#timing). |
+
+## 1. Secrets
+
+`make .env` and `install.sh` generate random values for `TRING_JWT_SECRET`, `TRING_SECRETS_KEY`, `TRING_ESL_PASSWORD` and `TRING_ADMIN_PASSWORD`. The api and gateway **refuse to start** while any of their secrets is still the built-in placeholder or too short (`TRING_JWT_SECRET` at least 32 characters, the others at least 16).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_JWT_SECRET` | dev placeholder | HMAC-SHA256 key that signs **every** token Tring issues: console sessions, agent tokens, visitor call tokens and supervisor tokens. The api and the gateway must share the same value. |
+| `TRING_SECRETS_KEY` | empty | api only. AES-256-GCM key that encrypts the SIP trunk passwords stored in Postgres. Exactly 32 bytes, written as **64 hex characters** (`openssl rand -hex 32`; note `-hex 16` gives only 32 characters and is rejected) or base64. See [Encryption at rest](#encryption-at-rest) below. |
+| `TRING_ALLOW_INSECURE_SECRETS` | `false` | Skip the startup secret check. Local development only. |
+
+:::danger[Production]
+- Anyone who knows `TRING_JWT_SECRET` can mint valid tokens for any tenant. Rotating it signs everyone out and invalidates every agent and visitor token in flight.
+- FreeSWITCH reads `TRING_ESL_PASSWORD` from the same `.env`, so changing it only needs a restart of the `freeswitch` and `api` containers.
+:::
+
+### Encryption at rest
+
+FreeSWITCH needs the plaintext SIP passwords to register with carriers, so Tring can't hash them. Instead the api encrypts `trunks.sip_password` with `TRING_SECRETS_KEY` (AES-256-GCM, stored as `enc:v1:…`). It decrypts them only to write the FreeSWITCH gateway XML.
+
+- **Key set:** on every start the api encrypts any plaintext passwords left in the database (one transaction; it logs how many, never the values). Setting the key on an existing install is how you migrate.
+- **Key empty:** the api starts with a warning and keeps storing passwords in plaintext, so existing deployments keep working after an upgrade until you add the key. If the database already holds encrypted passwords, the api **refuses to start** without the key.
+- **Malformed key** (not 32 bytes of hex or base64): the api refuses to start.
+- **Wrong key:** the api starts, but each trunk whose password it can't decrypt is left out of the FreeSWITCH config with an error in the log (`trunk not rendered: cannot decrypt its sip_password`). Agent directory lookups for those agents fail the same way.
+
+:::danger[Back up TRING_SECRETS_KEY]
+Store the key in a password manager or secret store, **separately from your database backups** (a stolen DB dump alone doesn't reveal the passwords). If you lose it, the stored passwords can't be recovered: you must re-enter every trunk password in the console. Rotating the key is **not supported yet**, so don't change it once set.
+:::
+
+## 2. Database and cache
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_DSN` | `postgres://tring:<password>@127.0.0.1:5434/tring` | Postgres connection string, used by the api and the gateway. The dev Compose stack publishes Postgres on port `5434`. The api applies schema migrations on startup. |
+| `TRING_REDIS_ADDR` | `127.0.0.1:6379` in `.env.example`; empty built-in | Redis `host:port`, shared by the api and the gateway: flow cache, agent presence, queue depth, reservations, single-use call tokens and the dashboard live stream. Both binaries **must** use the same Redis. Empty disables all of these. |
+| `TRING_REDIS_PASSWORD` | empty | Redis `AUTH` password, sent by every Redis client in the api and the gateway. The Compose `redis` service sets `requirepass` to the same value when it is non-empty. `make .env` / `install.sh` generate one; empty means no authentication. Use letters and digits only. |
+| `TRING_LOG_FORMAT` | `text` | `text` (logfmt, readable locally) or `json` (for log shippers). |
+| `TRING_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
+
+:::note
+Redis is a **hard dependency** of the gateway when `TRING_GATEWAY_REQUIRE_AUTH=true` (the default): the gateway refuses to start without a reachable Redis, because it needs Redis to burn visitor call tokens single-use.
+:::
+
+In production, use a strong Postgres password, enable TLS on the connection where the database is remote (`?sslmode=require` or stricter), and bind Postgres and Redis to private interfaces only. The Compose stack publishes Redis on `127.0.0.1` only, but any process on the host can still reach that port, so set `TRING_REDIS_PASSWORD`. The startup secret check does not require it, because you may run Redis elsewhere behind network isolation instead.
+
+To turn on Redis authentication for an existing deployment, add `TRING_REDIS_PASSWORD` to `.env`, then recreate Redis and tring together: `docker compose up -d --force-recreate redis tring`. A Redis that requires a password the binaries don't send (or the reverse) makes them start with Redis-backed features disabled, and the gateway refuses to start when `TRING_GATEWAY_REQUIRE_AUTH=true`. Redis here is a cache with no persistence, so the restart only loses cached data, presence and in-flight queue state.
+
+## 3. First-boot bootstrap
+
+Seeds one tenant and one console admin the first time the api starts against an **empty** database. On every later start this is a no-op, and changing these values does **not** rotate any credential.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_BOOTSTRAP_TENANT` | `Default` | Name of the first tenant. |
+| `TRING_ADMIN_EMAIL` | `admin@tring.local` | Console login email for the first admin. |
+| `TRING_ADMIN_PASSWORD` | dev placeholder | Console password for the first admin (stored bcrypt-hashed). |
+
+All three must be set for the seed to run. The seeded admin can supervise live calls. Set a strong password before the first start; after that, the value in `.env` is no longer used.
+
+## 4. FreeSWITCH ESL
+
+The api commands FreeSWITCH over its event socket (ESL) to place outbound phone calls, control FreeSWITCH-side legs and reload trunks. Browser calls do not use FreeSWITCH.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_ESL_ADDR` | `127.0.0.1:8021` | FreeSWITCH event socket address. |
+| `TRING_ESL_PASSWORD` | FreeSWITCH's stock default (rejected at startup) | ESL password. FreeSWITCH reads it from `.env` and binds ESL to `127.0.0.1` only. |
+
+:::danger
+Never expose the ESL port to the internet. ESL gives full control of FreeSWITCH, including placing billable calls. Keep it on loopback or a private network and change the stock password.
+:::
+
+## 5. Call-plane gateway
+
+The gateway role runs browser WebRTC on `/rtc`, the IVR, agent routing and call records.
+
+### Browser-facing
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_GATEWAY_PUBLIC_URL` | `http://127.0.0.1:8087` | The gateway base URL the api hands to browsers in agent tokens and visitor credentials. Browsers must be able to reach `/rtc` on it. Use `https://` in production. |
+| `TRING_PUBLIC_IP` | empty | Public IP of the gateway, written into its ICE candidates so internet browsers can reach it. Required for internet-facing deployments. Empty means no rewrite (LAN or loopback only). FreeSWITCH also advertises it on the trunk profile unless `TRING_TRUNK_IP` is set. |
+| `TRING_GATEWAY_ADDR` | `:8087` | The gateway's HTTP/WebSocket listen address. |
+| `TRING_GATEWAY_UDP_MIN` / `TRING_GATEWAY_UDP_MAX` | `10000` / `10100` | UDP port range for browser media when `TRING_GATEWAY_UDP_MUX_PORT` is not set: about one port per call, so the default caps you at roughly 100 concurrent calls. Open this range on the firewall. |
+| `TRING_GATEWAY_UDP_MUX_PORT` | empty | Serve all browser media on shared UDP ports instead of a port per call: one port (`10000`) or a small range (`10000-10003`, at most 64). Recommended: with per-call ports, a few dozen idle connections can use up the range and block new calls. One port carries a few thousand calls; each port in a range adds its own socket and reader, and calls are spread across them in turn, so use a range if one port drops packets under load. Open just these ports. Two gateways on one host need different ports. The gateway asks for an 8 MB receive buffer on each; Linux caps that at `net.core.rmem_max` (default about 208 KB), so raise it on the gateway host: `sysctl -w net.core.rmem_max=8388608` (persist it in `/etc/sysctl.d/`). If `RcvbufErrors` in `/proc/net/snmp` keeps rising under load, packets are being dropped. |
+| `TRING_GATEWAY_REQUIRE_AUTH` | `true` | When `true`, the gateway will not start without Redis (see the note above). `/rtc` always requires a signed token regardless of this setting. Keep it `true`. |
+| `TRING_MEDIA_GRACE_SECONDS` | `30` | How long a dropped participant's slot is held so a page refresh can rejoin the same call. See [page-refresh grace](/tring/features/web-calling/#page-refresh-grace). |
+| `TRING_GATEWAY_DRAIN_SECONDS` | `300` | On `docker stop` (SIGTERM) the gateway stops taking new calls and waits up to this long for live calls to end. Calls still up after that are ended (callers and agents get a hangup, call records settle as a system end, recordings are finalized) before it exits. New web calls, inbound phone calls and two-number connects are refused meanwhile, and `/healthz` returns 503. Keep the gateway's `stop_grace_period` in `docker-compose.yml` (`345s`) about 40s above it, or Docker kills it before the remaining calls are ended. |
+| `TRING_GATEWAY_PPROF_ADDR` | empty | Serves Go runtime profiles (`/debug/pprof/`) for finding where the gateway's CPU and memory go. Empty is off. Only a loopback address is accepted (`127.0.0.1:6060`); the gateway refuses to start with anything else. Idle until a profile is requested, so it can stay set. See [Profiling the gateway](#profiling-the-gateway). |
+| `TRING_RTC_DEV_TOKENS` | `false` | Mounts an **unauthenticated** token mint at `/rtc/dev-token` for the local test client. |
+| `TRING_TRUSTED_PROXIES` | empty | Comma-separated CIDRs of the reverse proxies in front of the **api**. Only `X-Forwarded-For` hops inside these ranges are trusted when logging the client IP and rate limiting console login. Empty ignores `X-Forwarded-For` entirely. |
+| `TRING_OUTBOUND_ALLOW_CIDRS` | empty | Comma-separated CIDRs that tenant-supplied URLs (webhooks, IVR `http_callback` nodes) may reach even though they aren't public. By default the **api** and **gateway** refuse to connect to loopback, private (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local (including cloud metadata `169.254.169.254`), CGNAT (`100.64/10`), multicast and reserved addresses, on every redirect too. List only your CRM's range, for example `10.20.0.0/16`. |
+
+:::danger
+- Never set `TRING_RTC_DEV_TOKENS=true` in production. Anyone could mint agent tokens.
+- Set `TRING_TRUSTED_PROXIES` only to ranges you control (for example `127.0.0.1/32` for a proxy on the same host). A range that is too wide lets anyone in it forge client IPs in your logs.
+- An entry in `TRING_OUTBOUND_ALLOW_CIDRS` overrides every block, loopback and metadata included. Listing `127.0.0.0/8` or `169.254.0.0/16` lets any tenant reach ESL, Redis, Postgres or your cloud credentials from a webhook or IVR flow.
+:::
+
+### Trunk and WhatsApp interfaces (FreeSWITCH)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_TRUNK_IP` | empty | IP the FreeSWITCH trunk (external) profile binds **and** advertises. Empty uses the primary interface and advertises `TRING_PUBLIC_IP`. Set it when the carrier reaches you on a private circuit on another interface. |
+| `TRING_SIP_RELAYS` | empty | Shares this server's carrier trunk with other Tring servers (a UAT box, a dedicated instance). `name=ipv4:port:numbers` entries separated by `;`, where `numbers` is a comma-separated list of E.164 numbers and `A-B` ranges (at most 1000 per relay). Calls to a relay's numbers are sent to that server; calls from that server's IP go out over the carrier, keeping their caller ID only if it is one of the relay's numbers (otherwise the relay's first number). Each relay's IP is added to the carrier ACL. Malformed entries are skipped and logged. See [Sharing a trunk with another server](#sharing-a-trunk-with-another-server). |
+| `TRING_SIP_RELAY_GATEWAY` | empty | Gateway name of the carrier trunk that relays call out on (`t_…`, shown in the FreeSWITCH log and `sofia status`). Unset rejects relays' outbound calls. |
+| `TRING_WHATSAPP_ENABLED` | `false` | Loads the TLS-only `whatsapp` SIP profile for inbound WhatsApp calls. Off binds nothing. Needs the certificates described in the [WhatsApp guide](/tring/guides/whatsapp-sip/). |
+| `TRING_WHATSAPP_IP` | empty | IP the `whatsapp` profile binds. Empty uses the primary interface. |
+| `TRING_WHATSAPP_PUBLIC_IP` | empty | IP advertised to Meta in SIP/SDP. Empty falls back to `TRING_PUBLIC_IP`, then the bind IP. |
+| `TRING_WHATSAPP_TLS_PORT` | `5061` | TLS port Meta connects to (the port set on the business number). |
+
+### Sharing a trunk with another server
+
+When a second Tring server (UAT, or a dedicated instance for one client) can't have its own carrier connection, the server that holds the trunk relays calls for it:
+
+```
+TRING_SIP_RELAYS=uat=10.0.5.20:5080:+912240000001-+912240000030
+TRING_SIP_RELAY_GATEWAY=t_0a1b2c3d4e5f
+```
+
+- **On the trunk server:** set the two variables above and restart the `freeswitch` container. Store the numbers in the format the carrier sends (for Tata, `+91…`).
+- **On the relayed server:** add a trunk pointing at the trunk server's FreeSWITCH (`<ip>:5080`, IP authentication), set that IP as the trunk's carrier source IPs (`auth_acl_cidr`), and add the relayed numbers as inbound numbers.
+- **Network:** the two servers must reach each other on UDP `5080` and the RTP range. Open them between those two hosts only. The trunk server stays in the audio path.
+
+A relay's IP can place calls over your carrier, so only list hosts you control.
+
+### Inbound phone calls (SIP plug)
+
+The SIP plug is a SIP endpoint inside the gateway. FreeSWITCH holds each inbound carrier call ringing; the gateway pulls it when it has a free slot (see [the inbound queue](#the-inbound-queue)), and the call then runs the same IVR and routing as a web call. It also places outbound calls that the IVR or an agent dials. It is **off** by default; turn it on once a trunk is live.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_FSPLUG_ENABLED` | `false` | Turns the SIP plug on. Needs the gateway's database connection to map dialed numbers to flows. |
+| `TRING_FSPLUG_SIP_LISTEN` | `:5090` | The plug's SIP bind address. Must not be `:5080` (FreeSWITCH's trunk profile). |
+| `TRING_FSPLUG_ALLOW_CIDRS` | *(empty)* | Extra IPs/CIDRs (comma-separated) the plug accepts SIP from. It always accepts this host's own addresses, which covers FreeSWITCH on the same host; anything else gets `403`. Set this only when FreeSWITCH runs on another host. Keep port 5090 closed in the firewall either way. |
+| `TRING_FSPLUG_SIP_ADVERTISE` | `127.0.0.1` | The gateway's IP as FreeSWITCH reaches it: the gateway asks for each call it pulls to be sent here, on the port in `TRING_FSPLUG_SIP_LISTEN`. Must be an IP inside `TRING_GATEWAY_CIDRS`. |
+| `TRING_FSPLUG_RTP_MIN` / `TRING_FSPLUG_RTP_MAX` | `12000` / `12100` | UDP range for the FreeSWITCH-to-gateway audio leg (separate from the browser range). Open it on the host firewall. |
+
+#### The inbound queue
+
+An inbound phone or WhatsApp call is not sent straight to a gateway. FreeSWITCH answers the carrier with ringing and holds the call; the api puts it on a queue in Redis; a gateway with a free slot pulls it and FreeSWITCH connects the caller to that gateway. It takes a few tens of milliseconds, and the caller hears normal ringing throughout.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_PARK_SECONDS` | `60` | Read by FreeSWITCH: how long a call may ring waiting for a gateway. A call nobody collects in that time ends (the carrier gets "no answer") and is recorded as a [missed call](/tring/features/recording-and-call-logs/#missed-calls). Keep it under your carrier's own ring limit. |
+| `TRING_GATEWAY_CIDRS` | `127.0.0.0/8` | Read by the api and FreeSWITCH: the private addresses gateways run on, comma-separated. The api sends a queued call only to a gateway inside them, and FreeSWITCH places outbound calls only for gateways inside them. Loopback is right while the gateway shares the host; with a gateway on another host, add its subnet (`127.0.0.0/8,10.0.2.0/24`) and keep that subnet for gateways only. The api refuses to start if it is empty or invalid. |
+
+:::caution
+Inbound phone calls need Redis and the api. While either is down, callers ring and nobody answers; calls still ringing when it comes back are answered, and the rest end at `TRING_PARK_SECONDS` as missed calls. There is no fallback path.
+:::
+
+## 6. Call recording storage
+
+Recording, its sample rate and its S3 bucket are per-tenant settings (see [Recording and call logs](/tring/features/recording-and-call-logs/#storage)). These variables control the local spool every recording passes through.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_RECORDINGS_DIR` | `/var/lib/tring/recordings` | Local spool shared by the gateway (writes) and the api (serves). Compose bind-mounts `./recordings` here. |
+| `TRING_RECORDING_WORKERS` | `1` | Maximum concurrent post-call merges/uploads per gateway, including video. Start with one on a two-core server. |
+
+Merges run through a queue persisted in `TRING_RECORDINGS_DIR/.pending-recordings`.
+Audio decoders, filters and encoders use explicit single-thread settings; codec
+quality, bitrate and stereo channel mapping are unchanged. This bounds parallel
+work, not CPU usage as a percentage. A burst of hangups can delay recording
+availability. Logs report queue depth, wait time and processing time.
+
+The gateway drains recordings for up to 20 seconds during shutdown, then cancels
+active work. Unfinished jobs resume on startup. Failed merges/uploads retain
+their job and source files and are retried on the next gateway start; monitor
+`recording job retained for restart recovery` errors and spool disk space.
+Use one gateway writer per spool (the API can share it for serving recordings).
+No database schema change is required.
+
+:::tip[Least privilege for S3]
+Recordings are personal data. Prefer an IAM role over static keys, scope it to `s3:PutObject` and `s3:GetObject` on this bucket and prefix only (add `s3:DeleteObject` if you want the save test to clean up its test file), keep the bucket private (Block Public Access on), and turn on default encryption and access logging.
+:::
+
+## 6b. IVR audio library and text-to-speech
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_AUDIO_DIR` | `/var/lib/tring/sounds` | The sounds folder: uploaded audio, synthesized prompts (`<audio_dir>/tts`) and prepared campaign audio. The api writes each file here and also stores it in Postgres. The gateway plays from its own copy of this folder and reads a file that is missing from Postgres on first play, so the folder can be shared with the api or start empty on a gateway host of its own. It must be writable, and the value must be the same for the api and the gateway. |
+| `TRING_TTS_PIPER_BIN` | `/opt/piper/piper` | Piper binary. |
+| `TRING_TTS_PIPER_MODEL` | `/usr/local/share/piper/voice.onnx` | Piper voice model. Its `.onnx.json` must sit next to it. |
+| `TRING_TTS_VOICE` | empty | Speaker id for multi-speaker models (empty = speaker 0). |
+
+Piper, a default English voice and ffmpeg ship in the api image, so TTS needs no configuration. If the binary, the model or ffmpeg is missing, TTS turns itself off and text-only prompts stay silent. See [Sounds and hold music](/tring/features/sounds-and-hold-music/).
+
+## 7. WebRTC ICE (STUN and TURN)
+
+STUN is off on purpose: the gateway is the public endpoint and learns each browser's address itself. TURN is the fallback for networks that block UDP.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_STUN_URL` | empty | Optional STUN server. Only for unusual topologies. |
+| `TRING_TURN_URL` | empty | TURN server URL, for example `turns:turn.example.com:443`. |
+| `TRING_TURN_USERNAME` / `TRING_TURN_PASSWORD` | empty | Static TURN credentials, handed to every client. Only for closed dev setups. Ignored when `TRING_TURN_SECRET` is set. |
+| `TRING_TURN_SECRET` | empty | Shared secret for coturn's REST API (`use-auth-secret`, `static-auth-secret=<secret>`). The api mints short-lived TURN credentials per token request; the secret never reaches clients. Credential lifetime is the tenant's max call duration plus 5 minutes. |
+| `TRING_TURN_RELAY_ONLY` | `false` | Force all gateway media through TURN. |
+
+In production use `TRING_TURN_SECRET` (ephemeral credentials) with TURNS on port 443, and never ship static TURN credentials in a mobile app.
+
+## 8. Image tag
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_TAG` | `develop` | Docker image tag for `tring` and `tring-freeswitch`. `develop` tracks the latest `main`. Pin a release tag in production; `install.sh` writes the latest release here. |
+
+## Other variables
+
+These are not in `.env.example` but are read by the binaries, Compose or FreeSWITCH. Most deployments never need them.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_API_ADDR` | `:8085` | The api's listen address (also `--addr`). |
+| `TRING_TURN_TTL_SECONDS` | `14700` | Lifetime of the TURN credential the gateway mints for its own relay candidate. Must outlive the longest call. |
+| `TRING_GATEWAY_DIR` | `/etc/freeswitch/sip_profiles/external/dynamic` | Where the api writes trunk gateway XML. Must be the directory FreeSWITCH includes. |
+| `TRING_INTERNAL_IP` | primary interface | FreeSWITCH: IP of the private profile the gateway talks to. `127.0.0.1` for single-machine dev. |
+| `TRING_EXTERNAL_SIP_PORT` | `5080` | FreeSWITCH: trunk profile SIP port. Set to the port your carrier signals on. |
+| `TRING_INTERNAL_SIP_PORT` | `5060` | FreeSWITCH: private profile SIP port. |
+| `TRING_RTP_START_PORT` / `TRING_RTP_END_PORT` | `16384` / `32768` | FreeSWITCH RTP range. Narrow it on a VPS and open only that range. |
+| `TRING_API_UID` / `TRING_API_GID` | `1000` / `1000` | Compose: user the api and gateway containers run as, so they can write the bind-mounted directories. |
+
+## Production checklist
+
+- Replace every secret: `TRING_JWT_SECRET`, `TRING_ESL_PASSWORD`, `TRING_ADMIN_PASSWORD` (before first boot). `make .env` / `install.sh` generate these. The Postgres password in `TRING_DSN` is not generated; the compose file publishes Postgres on `127.0.0.1` only.
+- Set `TRING_SECRETS_KEY` so SIP passwords are encrypted at rest, and back it up outside the database backups. The api logs a warning on every start while it is empty.
+- Serve the api and gateway over HTTPS behind a TLS proxy; set `TRING_GATEWAY_PUBLIC_URL=https://…` and `TRING_TRUSTED_PROXIES` to the proxy's address.
+- Set `TRING_PUBLIC_IP`, set `TRING_GATEWAY_UDP_MUX_PORT`, and open only the media ports you use.
+- Keep `TRING_GATEWAY_REQUIRE_AUTH=true` and `TRING_RTC_DEV_TOKENS=false`.
+- Keep ESL (`8021`), Postgres and Redis off the public internet.
+- Set each trunk's carrier source IPs (`auth_acl_cidr`) to your carriers' signalling addresses.
+- Set `TRING_REDIS_PASSWORD` (generated by `make .env` / `install.sh` for new installs; add it by hand to older `.env` files) unless Redis runs on an isolated network.
+- Use ephemeral TURN (`TRING_TURN_SECRET`) and TURNS on 443.
+- Store recordings in a private, encrypted bucket with an IAM role.
+- Pin `TRING_TAG` to a release.
+- Turn on MFA for your cloud and registry accounts, keep audit logging on, and rotate secrets on a schedule (except `TRING_SECRETS_KEY`, which can't be rotated yet).
+
+## Carrier-leg codec
+
+A G.711 call uses about 80 kbps each way on the carrier link. When the trunk's bandwidth, not its channel count, is the limit, set the trunk's **Carrier codec** (console → Trunks → edit; API `carrier_codec`) to a compressed codec the carrier offers. Each trunk has its own setting, and a change applies to new calls without a restart:
+
+| Value | Each way | Quality | Image |
+|---|---|---|---|
+| `g711` (default) | ~80 kbps | Best; inbound reaches Tring with no transcode | any |
+| `amr` | ~29 kbps | AMR 12.2 (mode 7), close to G.711; mobile callers' audio is often AMR already | any (`mod_amr` + opencore-amrnb) |
+| `g729` | ~24 kbps | Noticeably more compressed; degrades faster under packet loss | `--target g729` |
+
+G.711 stays in the list as a fallback, so a carrier that doesn't offer the chosen codec still negotiates G.711. Outbound calls use the codec of the trunk they go out on. Inbound calls are matched to a trunk by the source address, so the codec applies to calls from the trunk's **Carrier source IPs**. With none set, inbound calls stay G.711. Negotiation becomes greedy (our order wins) because carriers usually list G.711 first. FreeSWITCH transcodes the carrier leg to G.711 for Tring, so agents' browsers, prompts and recordings are unchanged. Transcoding is cheap: bcg729 measured about 0.12% of one core per call.
+
+Check what the carrier offers in an inbound INVITE's SDP, e.g. `m=audio … RTP/AVP 8 0 18 123 124 101` with `a=rtpmap:123 AMR/8000`: `18` is G.729 and the `AMR/8000` payload is AMR. Use RFC 2833 DTMF (`telephone-event`), since in-band tones don't survive compressed codecs.
+
+### G.729 image
+
+The G.729 transcoder is the open-source [bcg729](https://github.com/BelledonneCommunications/bcg729) library, which is GPLv3. FreeSWITCH is MPL 1.1, so the published `tring-freeswitch` image doesn't include it. Build the image yourself and keep it in a private registry:
+
+```bash
+docker build --target g729 -t <your-registry>/tring-freeswitch:g729 -f freeswitch/Dockerfile freeswitch
+docker push <your-registry>/tring-freeswitch:g729
+```
+
+Point the `freeswitch` service's `image:` in `docker-compose.yml` at it, recreate the container, and set the trunk's carrier codec to G.729. Rebuild only when `freeswitch/` changes. On the published image `g729` falls back to G.711, since no G.729 codec is loaded.
+
+### Checking a live call
+
+`fs_cli -x "show channels"`: the carrier leg reads `G729` or `AMR`, and the leg to Tring reads `PCMA` or `PCMU`. Our SDP answer to the carrier carries the same codec, e.g. `m=audio … RTP/AVP 18 101` for G.729.
+
+## Profiling the gateway
+
+Set `TRING_GATEWAY_PPROF_ADDR=127.0.0.1:6060` in `.env` and recreate the `tring` container (at a quiet time: it drains live calls first). The listener costs nothing until you ask for a profile, so you can leave it set and profile whenever you need to.
+
+Profiles contain stack traces and heap contents, so the address must be loopback and port 6060 must never be opened in a firewall or security group. Reach it through an SSH tunnel:
+
+```bash
+ssh -N -L 6060:127.0.0.1:6060 <user>@<server>     # keep running
+go tool pprof -http=:8081 "http://localhost:6060/debug/pprof/profile?seconds=30"
+```
+
+The second command records 30 seconds of CPU and opens a web UI at `http://localhost:8081` (flame graph, top functions, call graph, source; the graph view needs Graphviz). Capture during real load and note the number of live calls.
+
+| Path | Shows |
+|---|---|
+| `/debug/pprof/profile?seconds=30` | CPU: where the time goes |
+| `/debug/pprof/heap` | Memory in use |
+| `/debug/pprof/allocs` | Allocation hot spots (garbage-collector pressure) |
+| `/debug/pprof/goroutine?debug=1` | Goroutine count and where they wait |
+
+A CPU profile adds a few percent of CPU only while it records. Avoid `goroutine?debug=2` (a full stack dump) at peak: with thousands of goroutines it briefly pauses the gateway.

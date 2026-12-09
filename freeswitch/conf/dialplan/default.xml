@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Tring 'default' dialplan context.
+
+    Calls on the private internal profile (5060) land here; the only caller
+    is the media gateway's fsplug placing outbound trunk calls. Inbound
+    carrier calls (public.xml) and WhatsApp (whatsapp.xml) bridge straight to
+    the gateway and never reach this context. Pruned from the stock
+    FreeSWITCH 1.10 sample dialplan; keep it Tring-only — IVR, routing and
+    transfer run in the media gateway, not in dialplan rules.
+-->
+<!-- http://wiki.freeswitch.org/wiki/Dialplan_XML -->
+<include>
+  <context name="default">
+
+    <!-- Gateway-originated OUTBOUND trunk call: the media gateway's fsplug
+         (internal/fsplug) INVITEs FreeSWITCH's internal profile directly
+         (loopback/private IP, already trusted by the 'domains' ACL —
+         acl.conf.xml — so no auth/registration is involved) with the
+         destination in the RURI, the caller-ID in From (-> sip_from_user),
+         and the resolved trunk/gateway name in a custom X-Tring-Trunk
+         header (see fsplug/originate.go). Gate on that header being PRESENT;
+         a call without it falls through (default break-on-false: the first
+         condition aborts THIS extension only) and finds no route.
+
+         NOTE: this bridges a SINGLE trunk leg today —
+         X-Tring-Trunk carries only the FIRST of a tenant's selected/ordered
+         trunks (internal/fsplug's Originate uses req.Trunks[0] alone; see
+         internal/media/signaling's handleAgentDial). A tenant with 2+ active
+         outbound trunks on the default "failover" strategy does NOT get
+         carrier-level failover from this extension — that's a pipe-joined
+         &bridge(t1|t2|t3) across multiple gateways, deferred backlog.
+         continue_on_fail is consequently INERT here: there's no second leg
+         in this single-target bridge for FreeSWITCH to roll over to, so the
+         listed causes never get a chance to matter. It's set now so the
+         config is ready the day the pipe-join lands, not because it does
+         anything today. -->
+    <extension name="tring_outbound_trunk">
+      <!-- Only the media gateway may use this: the trunk name and caller ID
+           come straight from SIP headers, so any other internal-profile caller
+           could otherwise bridge
+           out over ANY tenant's trunk with a spoofed caller ID. tring_gateway
+           (acl.conf.xml) = loopback + $${tring_internal_ip}, the addresses
+           fsplug INVITEs from. -->
+      <condition field="${acl(${network_addr} tring_gateway)}" expression="^true$"/>
+      <!-- Only a dynamic trunk gateway name (freeswitch.GatewayName:
+           t_ + 12 hex). Anything else — including `|` or `,` that would
+           smuggle extra dial strings into the bridge — falls through. -->
+      <condition field="${sip_h_X-Tring-Trunk}" expression="^t_[0-9a-f]{12}$"/>
+      <!-- The trunk's codec, set in the console: the gateway sends
+           X-Tring-Carrier-Codec (AMR or G729) for a trunk set to a compressed
+           codec and omits it for G.711. It leads the offer below and FS
+           transcodes it to the plug's law. break="never": it only picks. -->
+      <condition field="${sip_h_X-Tring-Carrier-Codec}" expression="^(AMR|G729)$" break="never">
+        <action application="set" data="tring_carrier_lead=$1,"/>
+      </condition>
+      <!-- Then G.711, the plug leg's own law first (see the bridge below). -->
+      <condition field="${ep_codec_string}" expression="^[^,]*\.PCMU@" break="never">
+        <action application="set" data="tring_carrier_codecs=${tring_carrier_lead}PCMU,PCMA"/>
+        <anti-action application="set" data="tring_carrier_codecs=${tring_carrier_lead}PCMA,PCMU"/>
+      </condition>
+      <condition field="destination_number" expression="^(\+?\d+)$">
+        <action application="set" data="effective_caller_id_number=${sip_from_user}"/>
+        <action application="set" data="continue_on_fail=NORMAL_TEMPORARY_FAILURE,NO_ROUTE_DESTINATION,RECOVERY_ON_TIMER_EXPIRE"/>
+        <!-- G.711 only on the CARRIER leg, as {} vars on the bridge. A web
+             room's plug leg offers Opus, and without this FS offered the
+             carrier that same Opus-only SDP (m=audio … 102 101); Tata's IBCF
+             refused it with an instant 487, so no gateway-placed outbound call
+             ever rang. A phone room's plug leg offers its G.711 law: it goes
+             first here, so a carrier that takes it shares one codec with the
+             plug and FS relays the frames untouched; the other law stays as
+             a fallback (a cheap A/µ transcode in FS). A trunk's
+             compressed codec leads both orders (above). Quoted so the comma
+             doesn't end the {} block. -->
+        <action application="bridge" data="{absolute_codec_string='${tring_carrier_codecs}'}sofia/gateway/${sip_h_X-Tring-Trunk}/$1"/>
+      </condition>
+    </extension>
+
+    <!-- Loop guard: deflect a call that SIP-looped back to us. -->
+    <extension name="unloop">
+      <condition field="${unroll_loops}" expression="^true$"/>
+      <condition field="${sip_looped_call}" expression="^true$">
+	<action application="deflect" data="${destination_number}"/>
+      </condition>
+    </extension>
+
+    <!-- Runs on every call (continue="true"): offer SRTP on the outbound leg
+         when the inbound leg negotiated it, so secure-media trunks/clients
+         interop. The stock default_password=1234 nag (a 10s sleep on every
+         call) was removed — nothing authenticates with the static
+         default_password. -->
+    <extension name="global" continue="true">
+      <condition field="${call_debug}" expression="^true$" break="never">
+	<action application="info"/>
+      </condition>
+
+      <condition field="${rtp_has_crypto}" expression="^($${rtp_sdes_suites})$" break="never">
+	<action application="set" data="rtp_secure_media=true"/>
+      </condition>
+
+      <!--
+	 Since we have inbound-late-negotation on by default now the
+	 above behavior isn't the same so you have to do one extra step.
+	-->
+      <condition field="${endpoint_disposition}" expression="^(DELAYED NEGOTIATION)"/>
+      <condition field="${switch_r_sdp}" expression="(AES_CM_128_HMAC_SHA1_32|AES_CM_128_HMAC_SHA1_80)" break="never">
+	<action application="set" data="rtp_secure_media=true"/>
+      </condition>
+
+      <condition>
+	<action application="export" data="RFC2822_DATE=${strftime(%a, %d %b %Y %T %z)}"/>
+      </condition>
+    </extension>
+
+    <!-- Drop-in dialplan extras: place additional <extension> files here. -->
+    <X-PRE-PROCESS cmd="include" data="default/*.xml"/>
+
+  </context>
+</include>
