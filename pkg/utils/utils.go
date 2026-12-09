@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: SUSE LLC
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package utils
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// FindMatches finds regular expression matches in a key/value based
+// text (ini files, for example), and returns a map with them.
+// If the matched key has spaces, they will be replaced with underscores
+// If the same keys is found multiple times, the entry of the map will
+// have a list as value with all of the matched values
+// The pattern must have 2 groups. For example: `(.+)=(.*)`.
+func FindMatches(pattern string, text []byte) map[string]any {
+	configMap := make(map[string]any)
+
+	r := regexp.MustCompile(pattern)
+
+	values := r.FindAllStringSubmatch(string(text), -1)
+	for _, match := range values {
+		key := strings.ReplaceAll(match[1], " ", "_")
+		if _, ok := configMap[key]; ok {
+			switch configMap[key].(type) { //nolint:gocritic
+			case string:
+				configMap[key] = []any{configMap[key]}
+			}
+
+			configMap[key] = append(configMap[key].([]any), match[2]) //nolint:forcetypeassert
+		} else {
+			configMap[key] = match[2]
+		}
+	}
+
+	return configMap
+}
+
+func Contains[T comparable](s []T, e T) bool {
+	return slices.Contains(s, e)
+}
