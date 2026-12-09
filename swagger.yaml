@@ -1,0 +1,1978 @@
+# SPDX-FileCopyrightText: Copyright 2025 SAP SE or an SAP affiliate company
+#
+# SPDX-License-Identifier: Apache-2.0
+
+swagger: "2.0"
+info:
+  version: "2.9.3"
+  title: "🏹 Archer"
+  contact:
+    name: SAP SE / Converged Cloud
+    url: https://sap.com
+  license:
+    name: "Apache 2.0"
+    url: "https://www.apache.org/licenses/LICENSE-2.0.html"
+  x-logo:
+    url: "https://avatars.githubusercontent.com/u/4242847"
+    backgroundColor: "#FFFFFF"
+    altText: "Archer logo"
+  description: |
+    # Documentation
+    Archer is an OpenStack-style API service that privately connects services across [OpenStack Networks](https://docs.openstack.org/neutron/latest/admin/intro-os-networking.html). Consumers pick a *service* from a catalog and **inject** it into their own network — the service becomes reachable through a private IP, without exposing either network to the other.
+
+    Archer integrates with *OpenStack Keystone* for authentication and *OpenStack Neutron* for network and port management.
+
+    ### Concepts
+    Archer exposes two resource types:
+
+    * **Services** — private or public services registered in Archer. They are reached by creating an endpoint.
+    * **Endpoints** — IP endpoints in a local network that transparently forward to a service living in another private network.
+
+    ### Features
+    * Multi-tenant via OpenStack Identity
+    * OpenStack `policy.json` access policies
+    * Prometheus exporter
+    * Rate limiting and CORS
+    * CADF-compatible audit trail
+    * Sentry error reporting
+    * OpenStack-style CLI client (`archerctl`)
+
+    ### Supported Backends
+    * **F5 BigIP** — provisioned via the `archer-f5-agent`
+    * **Network Injection** — the `archer-ni-agent`, using HAProxy inside Linux network namespaces; works alongside `openvswitch-agent` or `linuxbridge-agent`
+
+    ### Requirements
+    * PostgreSQL
+    * OpenStack Keystone
+    * OpenStack Neutron
+
+    ## API properties
+    Archer exposes a RESTful HTTP API.
+
+    #### Request / Response format
+    Requests and responses use JSON. `POST` requests must set `Content-Type: application/json`; responses always come back with `Content-Type: application/json`.
+
+    #### Authentication
+    Archer uses OpenStack Keystone. Requests must include a Keystone token in the `X-Auth-Token` header. Because the project ID is derived from the token, `project_id` is not required on create requests.
+
+    #### Pagination
+    List operations return a bounded number of items. Navigate the collection with URI parameters:
+
+    ```
+    ?limit=100&marker=1234&page_reverse=False
+    ```
+
+    * `marker` — the ID of the last item from the previous page
+    * `limit` — page size (clamped to the deployment maximum)
+    * `page_reverse` — reverse pagination direction
+
+    Responses include atom `next` and `previous` links. The final forward page has no `next`; the final reverse page has no `previous`. Deployments advertise pagination support through the `pagination` capability on the API detail endpoint.
+
+    #### Sorting
+    Use `sort` with a comma-separated list of keys, in priority order. Prefix a key with `-` to sort descending:
+
+    ```
+    ?sort=key1,-key2,key3
+    ```
+
+    Sort support is advertised through the `sort` capability on the API detail endpoint.
+
+    #### Filtering by tags
+    Most resources (services, endpoints, …) accept tags. Archer supports four tag filters on list operations:
+
+    * `tags` — entities that have **all** the given tags
+    * `tags-any` — entities that have **any** of the given tags
+    * `not-tags` — entities that do **not** have all of the given tags
+    * `not-tags-any` — entities that do **not** have any of the given tags
+
+    Each tag is limited to 64 characters. Filters can be combined:
+
+    ```
+    ?tags=red,blue&tags-any=green,orange
+    ```
+
+    #### Response Codes (Faults)
+
+    | Code  | Description       |
+    | ----- | ----------------- |
+    | 400   | Validation error |
+    | 401   | Unauthorized |
+    | 403   | Policy denies the action, or the project is over quota |
+    | 404   | Resource not found |
+    | 409   | Conflict |
+    | 422   | Unprocessable Entity |
+    | 429   | Rate limit exceeded |
+    | 500   | Internal server error |
+
+    ## Endpoint identification
+
+    Archer supports the Proxy Protocol v2 for endpoint identification.
+
+    The Proxy Protocol is a widely used protocol for passing client connection information through a load balancer to the backend server. It is used to identify the original client IP address and port number. The Proxy Protocol v2 is a binary protocol that is more efficient than the original text-based Proxy Protocol v1.
+
+    The proxy protocol header also includes the ID of the endpoint. This information is encoded using a custom Type-Length-Value (TLV) vector as follows.
+
+    | Field | Length (Octets) | Description                                                    |
+    | ----- | --------------- | -------------------------------------------------------------- |
+    | Type  | 1               | PP2_TYPE_SAPCC (0xEC)                                          |
+    | Length| 2               | Length of the value (UUIDv4 is always 36 byte as ASCII string) |
+    | Value | 36              | ASCII UUID of the endpoint                                     |
+
+externalDocs:
+  description: GitHub
+  url: https://github.com/sapcc/archer
+consumes:
+  - application/json
+produces:
+  - application/json
+tags:
+  - name: Version
+    description: |
+      ### Version API
+      Lists information of enabled Archer capabilities.
+  - name: Service
+    description: |
+      ### Services
+      Services are for publishing TCP/UDP services using internal IP addresses in your private network.
+  - name: Endpoint
+    description: |
+      ### Endpoints
+      Endpoints are for accessing existing Services using internal IP addresses in your private network.
+  - name: RBAC
+    x-go-name: rbac
+    description: |
+      ### RBAC Policies
+      RBAC Policies are used to provide service visibility to specific project or domains.
+  - name: Quota
+    description: |
+      ### Quota Operations
+      Administrative API for listing and setting quotas for services and endpoints.
+  - name: Agent
+    description: |
+      ### Agent Operations
+      Administrative API for viewing registered Archer agents.
+schemes:
+  - "https"
+  - "http"
+security:
+  - "X-Auth-Token": []
+  - {}
+securityDefinitions:
+  "X-Auth-Token":
+    type: "apiKey"
+    description: |
+      The **Archer API** uses the OpenStack Identity service as the default authentication service. When Keystone is enabled, users that submit requests to the OpenStack Networking service must provide an authentication token in `X-Auth-Token` request header.
+      You obtain the token by authenticating to the Keystone endpoint.
+    name: "X-Auth-Token"
+    in: "header"
+paths:
+  /:
+    get:
+      security: []
+      tags:
+        - Version
+      summary: Shows Keystone-compatible version information for Archer API
+      description: |
+        Returns version information in a Keystone-compatible format.
+        The response follows the OpenStack version discovery format with
+        versions array containing version objects with id, status, and links.
+      responses:
+        200:
+          description: Versions
+          schema:
+            $ref: "#/definitions/Versions"
+  /service:
+    get:
+      tags:
+        - Service
+      summary: List services
+      x-policy: service:read
+      parameters:
+        - $ref: '#/parameters/marker'
+        - $ref: '#/parameters/limit'
+        - $ref: '#/parameters/sort'
+        - $ref: '#/parameters/page_reverse'
+        - $ref: '#/parameters/tags'
+        - $ref: '#/parameters/tags-any'
+        - $ref: '#/parameters/not-tags'
+        - $ref: '#/parameters/not-tags-any'
+        - $ref: '#/parameters/project_id'
+        - $ref: '#/parameters/host'
+        - $ref: '#/parameters/provider'
+        - $ref: '#/parameters/service_status'
+        - $ref: '#/parameters/availability_zone'
+        - $ref: '#/parameters/network_id'
+        - $ref: '#/parameters/visibility'
+        - $ref: '#/parameters/enabled'
+      responses:
+        200:
+          description: An array of services.
+          schema:
+            type: object
+            properties:
+              links:
+                x-omitempty: true
+                type: array
+                items:
+                  $ref: '#/definitions/Link'
+              items:
+                type: array
+                items:
+                  $ref: "#/definitions/Service"
+        400:
+          description: Bad request
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+    post:
+      tags:
+        - Service
+      summary: Add a new service to the catalog
+      x-policy: service:create
+      parameters:
+        - in: body
+          name: body
+          description: Service object that needs to be added to the catalog
+          required: true
+          schema:
+            $ref: "#/definitions/Service"
+      responses:
+        201:
+          description: Service
+          schema:
+            $ref: "#/definitions/Service"
+          headers:
+            X-Target-Id:
+              type: string
+              format: uuid
+              description: "The UUID of the created resource"
+        400:
+          description: Bad Request
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+          schema:
+            $ref: "#/definitions/Error"
+        409:
+          description: Duplicate entry
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+  /service/{service_id}:
+    parameters:
+      - in: path
+        name: service_id
+        required: true
+        type: string
+        format: uuid
+        description: The UUID of the service
+    get:
+      tags:
+        - Service
+      summary: Show details of an service
+      x-policy: service:read
+      responses:
+        200:
+          description: Service
+          schema:
+            $ref: "#/definitions/Service"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: Not Found
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+    put:
+      tags:
+        - Service
+      summary: Update an existing service
+      x-policy: service:update
+      parameters:
+        - in: body
+          name: body
+          description: Service object that needs to be updated
+          required: true
+          schema:
+            $ref: "#/definitions/ServiceUpdatable"
+      responses:
+        200:
+          description: Service
+          schema:
+            $ref: "#/definitions/Service"
+        400:
+          description: Bad Request
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: Not Found
+          schema:
+            $ref: "#/definitions/Error"
+        409:
+          description: Duplicate entry
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+    delete:
+      tags:
+        - Service
+      summary: Remove service from catalog
+      x-policy: service:delete
+      description: |
+        Deletes this service. There **must** be no active associated endpoint for successfully deleting the service,
+        unless the `cascade` query parameter is set to `true`.
+
+        With `cascade=true`, all associated endpoints will be automatically set to PENDING_DELETE status
+        along with the service, allowing for complete cleanup without manually rejecting endpoints first.
+
+        Without cascade, active endpoints can be rejected by the service owner via the `/service/{service_id}/reject_endpoints` API.
+      parameters:
+        - in: query
+          name: cascade
+          type: boolean
+          default: false
+          description: If true, automatically delete all associated endpoints along with the service.
+      responses:
+        202:
+          description: Delete request successfully accepted.
+        404:
+          description: Not Found
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        409:
+          description: In use.
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+  /service/{service_id}/migrate:
+    parameters:
+      - in: path
+        name: service_id
+        required: true
+        type: string
+        format: uuid
+        description: The UUID of the service
+    post:
+      tags:
+        - Service
+      summary: Migrate service to a different agent
+      x-policy: service:migrate
+      description: |
+        Migrates a service from its current agent to a different agent.
+        The service will be set to PENDING_UPDATE status and all its endpoints
+        will be re-provisioned on the new agent.
+
+        If target_host is not specified, the least-loaded agent in the same
+        availability zone is automatically selected.
+      parameters:
+        - in: body
+          name: body
+          required: false
+          schema:
+            type: object
+            properties:
+              target_host:
+                type: string
+                description: Target agent hostname. If not specified, least-loaded agent is selected.
+      responses:
+        200:
+          description: Service migration initiated
+          schema:
+            $ref: "#/definitions/Service"
+        400:
+          description: Bad request (e.g., same host, invalid target)
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: Service or target agent not found
+          schema:
+            $ref: "#/definitions/Error"
+        409:
+          description: Conflict (e.g., no available agents)
+          schema:
+            $ref: "#/definitions/Error"
+  /service/{service_id}/endpoints:
+    parameters:
+      - in: path
+        name: service_id
+        required: true
+        type: string
+        format: uuid
+        description: The UUID of the service
+    get:
+      tags:
+        - Service
+      summary: List service endpoints consumers
+      x-policy: service-endpoint:read
+      description: |
+        Provides a list of service consumers (endpoints).
+
+        This list can be used to accept or reject requests, or disable active endpoints.
+        Rejected endpoints will be cleaned up after a specific time.
+      parameters:
+        - $ref: '#/parameters/marker'
+        - $ref: '#/parameters/limit'
+        - $ref: '#/parameters/sort'
+        - $ref: '#/parameters/page_reverse'
+      responses:
+        200:
+          description: An array of service endpoint consumers.
+          schema:
+            type: object
+            properties:
+              links:
+                x-omitempty: true
+                type: array
+                items:
+                  $ref: '#/definitions/Link'
+              items:
+                type: array
+                items:
+                  $ref: "#/definitions/EndpointConsumer"
+        400:
+          description: Bad request
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: Not Found
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+  /service/{service_id}/accept_endpoints:
+    parameters:
+      - in: path
+        name: service_id
+        required: true
+        type: string
+        format: uuid
+        description: The UUID of the service
+    put:
+      summary: Accept endpoints
+      x-policy: service-endpoint:accept
+      description: |
+        Specify a list of endpoint consumers (`endpoint_ids` and/or `project_ids`) whose endpoints should be accepted.
+        * Existing active endpoints will be untouched.
+        * Rejected endpoints will be accepted.
+        * Pending endpoints will be accepted.
+      tags:
+        - Service
+      parameters:
+        - in: body
+          name: body
+          description: Service object that needs to be updated
+          required: true
+          schema:
+            $ref: "#/definitions/EndpointConsumerList"
+      responses:
+        200:
+          description: Ok
+          schema:
+            type: array
+            items:
+              $ref: "#/definitions/EndpointConsumer"
+        400:
+          description: Must declare at least one, endpoint_id(s) or project_id(s)
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+          schema:
+            $ref: "#/definitions/Error"
+        404:
+          description: Not Found
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+  /service/{service_id}/reject_endpoints:
+    parameters:
+      - in: path
+        name: service_id
+        required: true
+        type: string
+        format: uuid
+        description: The UUID of the service
+    put:
+      summary: Reject endpoints
+      x-policy: service-endpoint:reject
+      description: |
+        Specify a list of consumers (`endpoint_ids` and/or `project_ids`) whose endpoints should be rejected.
+        * Existing active endpoints will be rejected.
+        * Rejected endpoints will be untouched.
+        * Pending endpoints will be rejected.
+      tags:
+        - Service
+      parameters:
+        - in: body
+          name: body
+          description: Service object that needs to be updated
+          required: true
+          schema:
+            $ref: "#/definitions/EndpointConsumerList"
+      responses:
+        200:
+          description: Ok
+          schema:
+            type: array
+            items:
+              $ref: "#/definitions/EndpointConsumer"
+        400:
+          description: Must declare at least one, endpoint_id(s) or project_id(s)
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+          schema:
+            $ref: "#/definitions/Error"
+        404:
+          description: Not Found
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+
+  /endpoint:
+    get:
+      tags:
+        - Endpoint
+      summary: List existing service endpoints
+      x-policy: endpoint:read
+      parameters:
+        - $ref: '#/parameters/marker'
+        - $ref: '#/parameters/limit'
+        - $ref: '#/parameters/sort'
+        - $ref: '#/parameters/page_reverse'
+        - $ref: '#/parameters/tags'
+        - $ref: '#/parameters/tags-any'
+        - $ref: '#/parameters/not-tags'
+        - $ref: '#/parameters/not-tags-any'
+        - $ref: '#/parameters/project_id'
+        - $ref: '#/parameters/endpoint_service_id'
+        - $ref: '#/parameters/endpoint_network_id'
+        - $ref: '#/parameters/endpoint_status'
+        - $ref: '#/parameters/connection_mirroring'
+      responses:
+        200:
+          description: An array of endpoints.
+          schema:
+            type: object
+            properties:
+              links:
+                x-omitempty: true
+                type: array
+                items:
+                  $ref: '#/definitions/Link'
+              items:
+                type: array
+                items:
+                  $ref: "#/definitions/Endpoint"
+        400:
+          description: Bad request
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+    post:
+      tags:
+        - Endpoint
+      summary: Create endpoint for accessing a service
+      x-policy: endpoint:create
+      parameters:
+        - in: body
+          name: body
+          description: Service and target network to inject. Only one of `target_network`, `target_subnet` or `target_port` must be specified.
+          required: true
+          schema:
+            $ref: "#/definitions/Endpoint"
+      responses:
+        201:
+          description: Endpoint
+          schema:
+            $ref: "#/definitions/Endpoint"
+          headers:
+            X-Target-Id:
+              type: string
+              format: uuid
+              description: "The UUID of the created resource"
+        400:
+          description: Bad request
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+  /endpoint/{endpoint_id}:
+    parameters:
+      - in: path
+        name: endpoint_id
+        required: true
+        type: string
+        format: uuid
+        description: The UUID of the endpoint
+    get:
+      tags:
+        - Endpoint
+      summary: Show existing service endpoint
+      x-policy: endpoint:read
+      responses:
+        200:
+          description: An endpoint detail.
+          schema:
+            $ref: "#/definitions/Endpoint"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+          schema:
+            $ref: "#/definitions/Error"
+        404:
+          description: Not Found
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+    put:
+      tags:
+        - Endpoint
+      summary: Update an existing endpoint
+      x-policy: endpoint:update
+      parameters:
+        - in: body
+          name: body
+          description: Endpoint object that needs to be updated
+          required: true
+          schema:
+            type: object
+            properties:
+              tags:
+                type: array
+                description: The list of tags on the resource.
+                x-nullable: true
+                items:
+                  type: string
+                  maxLength: 128
+              name:
+                type: string
+                description: Name of the endpoint.
+                example: Example endpoint.
+                maxLength: 64
+                x-nullable: true
+              description:
+                type: string
+                description: Description of the endpoint.
+                example: An example of an endpoint.
+                maxLength: 255
+                x-nullable: true
+              connection_mirroring:
+                type: boolean
+                description: |
+                  Enable BIG-IP connection mirroring for high availability failover.
+                  **Note: This option currently only affects endpoints for services with provider type `tenant`.**
+                x-nullable: true
+      responses:
+        200:
+          description: Endpoint
+          schema:
+            $ref: "#/definitions/Endpoint"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+          schema:
+            $ref: "#/definitions/Error"
+        404:
+          description: Not Found
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+    delete:
+      tags:
+        - Endpoint
+      summary: Remove an existing endpoint
+      x-policy: endpoint:delete
+      responses:
+        202:
+          description: Delete request successfully accepted.
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+          schema:
+            $ref: "#/definitions/Error"
+        404:
+          description: Not Found
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+
+  /rbac-policies:
+    get:
+      tags:
+        - RBAC
+      summary: List RBAC policies
+      x-policy: rbac-policy:read
+      parameters:
+        - $ref: '#/parameters/marker'
+        - $ref: '#/parameters/limit'
+        - $ref: '#/parameters/sort'
+        - $ref: '#/parameters/page_reverse'
+      responses:
+        200:
+          description: A JSON array of rbac policies
+          schema:
+            type: object
+            properties:
+              links:
+                x-omitempty: true
+                type: array
+                items:
+                  $ref: '#/definitions/Link'
+              items:
+                type: array
+                items:
+                  $ref: "#/definitions/RBACPolicy"
+        400:
+          description: Bad request
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+    post:
+      tags:
+        - RBAC
+      summary: Create RBAC policy
+      x-policy: rbac-policy:create
+      parameters:
+        - in: body
+          name: body
+          description: RBAC Policy
+          required: true
+          schema:
+            $ref: "#/definitions/RBACPolicy"
+      responses:
+        201:
+          description: RBAC policy
+          schema:
+            $ref: '#/definitions/RBACPolicy'
+          headers:
+            X-Target-Id:
+              type: string
+              format: uuid
+              description: "The UUID of the created resource"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: service_id not found
+        409:
+          description: Duplicate RBAC Policy
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+  /rbac-policies/{rbac_policy_id}:
+    parameters:
+      - in: path
+        name: rbac_policy_id
+        required: true
+        type: string
+        format: uuid
+        description: The UUID of the RBAC policy.
+    get:
+      tags:
+        - RBAC
+      summary: Show details of an RBAC policy
+      x-policy: rbac-policy:read
+      responses:
+        200:
+          description: RBAC Policy
+          schema:
+            $ref: '#/definitions/RBACPolicy'
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: Not Found
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+    put:
+      tags:
+        - RBAC
+      summary: Update an existing RBAC policy
+      x-policy: rbac-policy:update
+      parameters:
+        - in: body
+          name: body
+          description: RBAC policy resource that needs to be updated
+          required: true
+          schema:
+            $ref: "#/definitions/RBACPolicyCommon"
+      responses:
+        200:
+          description: RBAC Policy
+          schema:
+            $ref: "#/definitions/RBACPolicy"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: Not Found
+          schema:
+            $ref: "#/definitions/Error"
+        409:
+          description: Duplicate RBAC Policy
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+    delete:
+      tags:
+        - RBAC
+      summary: Delete RBAC policy
+      x-policy: rbac-policy:delete
+      responses:
+        204:
+          description: RBAC policy successfully deleted.
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: Not Found
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+
+  /quotas:
+    parameters:
+      - in: query
+        name: project_id
+        type: string
+        description: The ID of the project to query.
+        maxLength: 36
+    get:
+      tags:
+        - Quota
+      summary: List Quotas
+      x-policy: quota:read
+      responses:
+        200:
+          description: A JSON array of quotas
+          schema:
+            type: object
+            properties:
+              quotas:
+                type: array
+                items:
+                  allOf:
+                    - $ref: '#/definitions/Quota'
+                    - $ref: '#/definitions/QuotaUsage'
+                    - type: object
+                      properties:
+                        project_id:
+                          $ref: "#/definitions/Project"
+              links:
+                x-omitempty: true
+                type: array
+                items:
+                  $ref: '#/definitions/Link'
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: Not Found
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+  /quotas/defaults:
+    get:
+      tags:
+        - Quota
+      summary: Show Quota Defaults
+      x-policy: quota:read-defaults
+      responses:
+        200:
+          description: Show the quota defaults configured for new projects.
+          schema:
+            type: object
+            properties:
+              quota:
+                $ref: '#/definitions/Quota'
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+  /quotas/{project_id}:
+    parameters:
+      - in: path
+        name: project_id
+        required: true
+        type: string
+        description: The ID of the project to query.
+        maxLength: 36
+    get:
+      tags:
+        - Quota
+      summary: Show Quota detail
+      x-policy: quota:read
+      responses:
+        200:
+          description: Shows the details of a specific monitor.
+          schema:
+            allOf:
+              - $ref: '#/definitions/Quota'
+              - $ref: '#/definitions/QuotaUsage'
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+    put:
+      tags:
+        - Quota
+      summary: Update Quota
+      x-policy: quota:update
+      parameters:
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: '#/definitions/Quota'
+      responses:
+        200:
+          description: Updated quota for a project.
+          schema:
+            $ref: '#/definitions/Quota'
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: Not found
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+    delete:
+      tags:
+        - Quota
+      summary: Reset all Quota of a project
+      x-policy: quota:delete
+      responses:
+        204:
+          description: Resource successfully reset
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: Not Found
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+
+  /agents:
+    get:
+      tags:
+        - Agent
+      summary: List Agents
+      x-policy: agent:read
+      description: |
+        Lists all registered Archer agents. This is an administrative endpoint.
+      responses:
+        200:
+          description: An array of agents.
+          schema:
+            type: object
+            properties:
+              links:
+                x-omitempty: true
+                type: array
+                items:
+                  $ref: '#/definitions/Link'
+              items:
+                type: array
+                items:
+                  $ref: "#/definitions/Agent"
+        400:
+          description: Bad request
+          schema:
+            $ref: "#/definitions/Error"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+  /agents/{agent_host}:
+    parameters:
+      - in: path
+        name: agent_host
+        required: true
+        type: string
+        description: The hostname of the agent
+    get:
+      tags:
+        - Agent
+      summary: Show Agent details
+      x-policy: agent:read
+      description: |
+        Shows details for a specific agent.
+      responses:
+        200:
+          description: Agent details.
+          schema:
+            $ref: "#/definitions/Agent"
+        401:
+          description: Unauthorized
+          schema:
+            $ref: "#/definitions/Error"
+        403:
+          description: Forbidden
+        404:
+          description: Not Found
+          schema:
+            $ref: "#/definitions/Error"
+        422:
+          description: Unprocessable Content
+          schema:
+            $ref: "#/definitions/Error"
+
+parameters:
+  marker:
+    name: marker
+    in: query
+    type: string
+    format: uuid
+    description: Pagination ID of the last item in the previous list.
+  limit:
+    name: limit
+    in: query
+    type: integer
+    description: Sets the page size.
+    minimum: 1
+  sort:
+    name: sort
+    in: query
+    type: string
+    description: Comma-separated list of sort keys, optionally prefix with - to reverse sort order.
+    maxLength: 256
+  page_reverse:
+    name: page_reverse
+    in: query
+    type: boolean
+    description: Sets the page direction.
+  tags:
+    name: tags
+    in: query
+    type: array
+    description: |
+      Filter for tags, multiple tags are considered as logical AND.
+      Should be provided in a comma separated list.
+    items:
+      type: string
+      maxLength: 128
+  tags-any:
+    name: tags-any
+    in: query
+    type: array
+    description: |
+      Filter for tags, multiple tags are considered as logical OR.
+      Should be provided in a comma separated list.
+    items:
+      type: string
+      maxLength: 128
+  not-tags:
+    name: not-tags
+    in: query
+    type: array
+    description: |
+      Filter for resources not having tags, multiple not-tags are considered as logical AND.
+      Should be provided in a comma separated list.
+    items:
+      type: string
+      maxLength: 128
+  not-tags-any:
+    name: not-tags-any
+    in: query
+    type: array
+    description: |
+      Filter for resources not having tags, multiple tags are considered as logical OR.
+      Should be provided in a comma separated list.
+    items:
+      type: string
+      maxLength: 128
+  project_id:
+    name: project_id
+    in: query
+    type: string
+    description: |
+      Filter for resources belonging or accessible by a specific project.
+    maxLength: 36
+  host:
+    name: host
+    in: query
+    type: string
+    description: Filter services assigned to a specific agent hostname.
+    maxLength: 64
+  provider:
+    name: provider
+    in: query
+    type: string
+    description: Filter services by provider type.
+    enum:
+      - tenant
+      - cp
+  service_status:
+    name: status
+    in: query
+    type: string
+    description: Filter services by provisioning status.
+    enum:
+      - AVAILABLE
+      - PENDING_CREATE
+      - PENDING_UPDATE
+      - PENDING_DELETE
+      - UNAVAILABLE
+      - ERROR_QUOTA
+      - ERROR_CONFLICT
+  availability_zone:
+    name: availability_zone
+    in: query
+    type: string
+    description: Filter services by availability zone.
+    maxLength: 64
+  network_id:
+    name: network_id
+    in: query
+    type: string
+    format: uuid
+    description: Filter services by provider network ID.
+  visibility:
+    name: visibility
+    in: query
+    type: string
+    description: Filter services by visibility.
+    enum:
+      - private
+      - public
+  enabled:
+    name: enabled
+    in: query
+    type: boolean
+    description: Filter services by whether they are enabled.
+  endpoint_service_id:
+    name: service_id
+    in: query
+    type: string
+    format: uuid
+    description: Filter endpoints by service ID.
+  endpoint_network_id:
+    name: network_id
+    in: query
+    type: string
+    format: uuid
+    description: Filter endpoints by target network ID.
+  endpoint_status:
+    name: status
+    in: query
+    type: string
+    description: Filter endpoints by provisioning status.
+    enum:
+      - AVAILABLE
+      - PENDING_APPROVAL
+      - PENDING_CREATE
+      - PENDING_UPDATE
+      - PENDING_REJECTED
+      - PENDING_DELETE
+      - REJECTED
+      - FAILED
+  connection_mirroring:
+    name: connection_mirroring
+    in: query
+    type: boolean
+    description: Filter endpoints by whether connection mirroring is enabled.
+
+definitions:
+  Service:
+    required:
+      - ports
+      - ip_addresses
+    type: object
+    properties:
+      id:
+        type: string
+        format: uuid
+        description: The ID of the resource.
+        readOnly: true
+      enabled:
+        type: boolean
+        description: Enable/disable this service. Existing endpoints are not touched by this.
+        default: true
+      name:
+        type: string
+        description: Name of the service.
+        example: ExampleService
+        maxLength: 64
+        x-omitempty: false
+      description:
+        type: string
+        description: Description of the service.
+        example: An example of an Service.
+        maxLength: 255
+        x-omitempty: false
+      ports:
+        type: array
+        items:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 65535
+          example: 80
+          x-nullable: false
+        description: >-
+          Ports exposed by the service. Port 0 is a wildcard meaning "all TCP
+          ports". When used it must be the sole element of the array. Maximum
+          10 ports per service; use port 0 for all-ports instead of enumerating.
+        x-nullable: false
+        minItems: 1
+        maxItems: 10
+        uniqueItems: true
+      network_id:
+        type: string
+        format: uuid
+        description: Network ID of the network that provides this service. Required for tenant provider, optional for cp provider.
+        x-nullable: true
+      ip_addresses:
+        type: array
+        description: IP Addresses of the providing service (IPv4 or IPv6), multiple addresses will be round robin load balanced.
+        minItems: 1
+        items:
+          type: string
+          x-go-type:
+            type: InetAddress
+          description: IP Address of the providing service (IPv4 or IPv6).
+          example: 1.2.3.4
+      status:
+        $ref: "#/definitions/ServiceStatus"
+      require_approval:
+        type: boolean
+        description: Require explicit project approval for the service owner.
+        default: false
+      visibility:
+        type: string
+        description: Set global visibility of the service. For `private` visibility, RBAC policies can extend the visibility to specific projects.
+        default: private
+        enum:
+          - private
+          - public
+      availability_zone:
+        type: string
+        description: >-
+          Availability zone of this service. If set to null, the service will
+          be configured as a cross-AZ (cross-availability-zone) service,
+          providing redundancy across all availability zones. Cross-AZ
+          services are only supported in specific regions and providers that
+          have cross-AZ agents deployed. If no cross-AZ agent is available
+          for the requested region/provider, service creation will fail with
+          a "No available host agent found" error.
+        example: AZ-A
+        maxLength: 64
+        x-nullable: true
+        x-omitempty: false
+      host:
+        type: string
+        description: Device host.
+        maxLength: 64
+        readOnly: true
+        x-nullable: true
+      proxy_protocol:
+        type: boolean
+        default: false
+        description: Proxy protocol v2 enabled for this service.
+      tags:
+        type: array
+        description: The list of tags on the resource.
+        x-nullable: true
+        items:
+          type: string
+          maxLength: 128
+      provider:
+        type: string
+        description: Provider type, defaults to tenant type.
+        default: tenant
+        enum:
+          - tenant
+          - cp
+        x-nullable: true
+      protocol:
+        type: string
+        description: |
+          Protocol type of the service.
+
+          ### protocol can be one of
+          | protocol         | Description                            |
+          | ---------------- | -------------------------------------- |
+          | HTTP             | Service is HTTP based                  |
+          | TCP              | Service is TCP based                   |
+        enum:
+          - HTTP
+          - TCP
+        default: HTTP
+        x-nullable: true
+      created_at:
+        $ref: "#/definitions/Timestamp"
+      updated_at:
+        $ref: "#/definitions/Timestamp"
+      project_id:
+        $ref: "#/definitions/Project"
+      health_status:
+        type: string
+        description: |
+          Health monitor status of the service backend.
+
+          ### Health status can be one of
+          | Status      | Description                              |
+          | ----------- | ---------------------------------------- |
+          | ONLINE      | Service is healthy                       |
+          | DEGRADED    | Service is partially healthy             |
+          | OFFLINE     | Service is not healthy                   |
+          | UNCHECKED   | Status cannot be determined              |
+        enum:
+          - ONLINE
+          - DEGRADED
+          - OFFLINE
+          - UNCHECKED
+        readOnly: true
+        x-nullable: true
+      in_use:
+        type: integer
+        format: int64
+        description: Number of endpoints using this service.
+        readOnly: true
+        x-omitempty: true
+      snat_pool_size:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 8
+        x-nullable: true
+        x-omitempty: true
+        description: >
+          Number of SNAT IP addresses allocated for this service. Increase to
+          scale outbound port capacity. Defaults to 1 when omitted on create.
+          The cp provider does not support custom values.
+  ServiceStatus:
+    type: string
+    description: |
+      Status of the service.
+
+      ### Status can be one of
+      | Status           | Description                            |
+      | ---------------- | -------------------------------------- |
+      | AVAILABLE        | Service is ready for consumption.      |
+      | PENDING_CREATE   | Service is being set up                |
+      | PENDING_UPDATE   | Service is being updated               |
+      | PENDING_DELETE   | Service is being deleted               |
+      | UNAVAILABLE      | Service is unavailable (e.g. disabled) |
+      | ERROR_QUOTA      | Not enough port quota to allocate SNAT |
+      | ERROR_CONFLICT   | Allocated SNAT/SelfIP port conflicts with the service IP |
+    enum:
+      - AVAILABLE
+      - PENDING_CREATE
+      - PENDING_UPDATE
+      - PENDING_DELETE
+      - UNAVAILABLE
+      - ERROR_QUOTA
+      - ERROR_CONFLICT
+    readOnly: true
+  ServiceUpdatable:
+    type: object
+    properties:
+      enabled:
+        type: boolean
+        description: Enable/disable this service. Existing endpoints are not touched by this.
+        x-nullable: true
+      name:
+        type: string
+        description: Name of the service.
+        example: ExampleService
+        maxLength: 64
+        x-nullable: true
+      description:
+        type: string
+        description: Description of the service.
+        example: An example of an Service.
+        maxLength: 255
+        x-nullable: true
+      ip_addresses:
+        type: array
+        description: IP Addresses of the providing service (IPv4 or IPv6), multiple addresses will be round robin load balanced.
+        minItems: 1
+        items:
+          type: string
+          x-go-type:
+            type: InetAddress
+          description: IP Address of the providing service (IPv4 or IPv6).
+          example: 1.2.3.4
+      ports:
+        type: array
+        items:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 65535
+          example: 80
+          x-nullable: false
+        description: >-
+          Ports exposed by the service. Port 0 is a wildcard meaning "all TCP
+          ports". When used it must be the sole element of the array. Maximum
+          10 ports per service; use port 0 for all-ports instead of enumerating.
+        minItems: 0
+        maxItems: 10
+        uniqueItems: true
+      require_approval:
+        type: boolean
+        description: Require explicit project approval for the service owner.
+        x-nullable: true
+      visibility:
+        type: string
+        description: Set global visibility of the service. For `private` visibility, RBAC policies can extend the visibility to specific projects.
+        enum:
+          - private
+          - public
+        x-nullable: true
+      proxy_protocol:
+        type: boolean
+        description: Proxy protocol v2 enabled for this service.
+        x-nullable: true
+      protocol:
+        type: string
+        description: |
+          Protocol type of the service.
+
+          ### protocol can be one of
+          | protocol         | Description                            |
+          | ---------------- | -------------------------------------- |
+          | HTTP             | Service is HTTP based                  |
+          | TCP              | Service is TCP based                   |
+        enum:
+          - HTTP
+          - TCP
+        x-nullable: true
+      tags:
+        type: array
+        description: The list of tags on the resource.
+        items:
+          type: string
+          maxLength: 128
+      snat_pool_size:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 8
+        x-nullable: true
+        x-omitempty: true
+        description: >
+          Number of SNAT IP addresses allocated for this service. Increase to
+          scale outbound port capacity. Omit to leave the current value
+          unchanged. The cp provider does not support custom values.
+  EndpointConsumer:
+    type: object
+    properties:
+      id:
+        type: string
+        format: uuid
+        description: The ID of the resource.
+        readOnly: true
+      status:
+        $ref: "#/definitions/EndpointStatus"
+      project_id:
+        $ref: "#/definitions/Project"
+  EndpointConsumerList:
+    type: object
+    description: list of consumer ids.
+    properties:
+      endpoint_ids:
+        type: array
+        items:
+          type: string
+          format: uuid
+          description: The ID of a service endpoint consumer.
+      project_ids:
+        type: array
+        items:
+          $ref: "#/definitions/Project"
+  Endpoint:
+    type: object
+    properties:
+      id:
+        type: string
+        format: uuid
+        description: The ID of the resource.
+        readOnly: true
+      service_id:
+        type: string
+        format: uuid
+        description: The ID of the service.
+      name:
+        type: string
+        description: Name of the endpoint.
+        example: Example endpoint.
+        maxLength: 64
+        x-omitempty: false
+      description:
+        type: string
+        description: Description of the endpoint.
+        example: An example of an endpoint.
+        maxLength: 255
+        x-omitempty: false
+      target:
+        type: object
+        description: Endpoint target
+        x-nullable: false
+        properties:
+          network:
+            type: string
+            format: uuid
+            description: Endpoint network target. One of `target_network`, `target_subnet` or `target_port` must be specified.
+            example: 49b6480b-24d3-4376-a4c9-aecbb89e16d9
+            x-nullable: true
+          subnet:
+            type: string
+            format: uuid
+            description: Endpoint subnet target. One of `target_network`, `target_subnet` or `target_port` must be specified.
+            example: 1fb12a1a-a1a5-4732-9a2e-635ba6ec8d3b
+            x-nullable: true
+          port:
+            type: string
+            format: uuid
+            description: Endpoint port target. One of `target_network`, `target_subnet` or `target_port` must be specified.
+            example: b2accf1a-1c99-4b54-9eeb-22be53f177f5
+            x-nullable: true
+      ip_address:
+        readOnly: true
+        type: string
+        description: Endpoint IP address (IPv4 or IPv6).
+        example: 1.2.3.4
+      tags:
+        type: array
+        description: The list of tags on the resource.
+        x-nullable: true
+        items:
+          type: string
+          maxLength: 128
+      status:
+        $ref: "#/definitions/EndpointStatus"
+      connection_mirroring:
+        type: boolean
+        default: false
+        description: |
+          **Note: This option currently only affects endpoints for services with provider type `tenant`.**
+
+          Enable BIG-IP connection mirroring for high availability failover.
+          When enabled, connection and persistence information is mirrored to
+          the standby device in a DSC configuration.
+          Enabling mirroring can increase latency of the endpoint.
+      created_at:
+        $ref: "#/definitions/Timestamp"
+      updated_at:
+        $ref: "#/definitions/Timestamp"
+      project_id:
+        $ref: "#/definitions/Project"
+  EndpointStatus:
+    type: string
+    description: |
+      Status of the endpoint
+
+      ### Status can be one of
+      | Status             | Description                           |
+      | ------------------ | ------------------------------------- |
+      | AVAILABLE          | Endpoint is available for consumption  |
+      | PENDING_APPROVAL   | Endpoint is waiting for approval      |
+      | PENDING_CREATE     | Endpoint is being set up              |
+      | PENDING_UPDATE     | Endpoint is being updated             |
+      | PENDING_REJECTED   | Endpoint is being rejected            |
+      | PENDING_DELETE     | Endpoint is being deleted             |
+      | REJECTED           | Endpoint was rejected                 |
+      | FAILED             | Endpoint setup failed                 |
+    enum:
+      - AVAILABLE
+      - PENDING_APPROVAL
+      - PENDING_CREATE
+      - PENDING_UPDATE
+      - PENDING_REJECTED
+      - PENDING_DELETE
+      - REJECTED
+      - FAILED
+    readOnly: true
+  RBACPolicyCommon:
+    x-go-name: rbacpolicycommon
+    required:
+      - target
+    type: object
+    properties:
+      id:
+        type: string
+        format: uuid
+        description: The ID of the resource.
+        readOnly: true
+      target_type:
+        type: string
+        enum:
+          - project
+        default: project
+      target:
+        description: The ID of the project to which the RBAC policy will be enforced.
+        type: string
+        example: 666da95112694b37b3efb0913de3f499
+        maxLength: 36
+      project_id:
+        $ref: "#/definitions/Project"
+  RBACPolicy:
+    x-go-name: rbacpolicy
+    required:
+      - service_id
+    type: object
+    properties:
+      id:
+        type: string
+        format: uuid
+        description: The ID of the resource.
+        readOnly: true
+      target_type:
+        type: string
+        enum:
+          - project
+        default: project
+      target:
+        description: The ID of the project to which the RBAC policy will be enforced.
+        type: string
+        example: 666da95112694b37b3efb0913de3f499
+        maxLength: 36
+      service_id:
+        type: string
+        format: uuid
+        description: The ID of the service resource.
+      created_at:
+        $ref: "#/definitions/Timestamp"
+      updated_at:
+        $ref: "#/definitions/Timestamp"
+      project_id:
+        $ref: "#/definitions/Project"
+  Quota:
+    type: object
+    properties:
+      service:
+        type: integer
+        format: int64
+        description: The configured service quota limit. A setting of null means it is using the deployment default quota. A setting of -1 means unlimited.
+        example: 5
+        minimum: -1
+        x-nullable: false
+      endpoint:
+        type: integer
+        format: int64
+        description: The configured endpoint quota limit. A setting of null means it is using the deployment default quota. A setting of -1 means unlimited.
+        example: 5
+        minimum: -1
+        x-nullable: false
+  Project:
+    type: string
+    description: The ID of the project owning this resource.
+    example: fa84c217f361441986a220edf9b1e337
+    maxLength: 36
+    x-omitempty: false
+  QuotaUsage:
+    type: object
+    properties:
+      in_use_service:
+        type: integer
+        description: The current quota usage of services.
+        example: 5
+        x-omitempty: false
+      in_use_endpoint:
+        type: integer
+        description: The current quota usage of endpoints.
+        example: 5
+        x-omitempty: false
+  Version:
+    type: object
+    description: Keystone-compatible version information
+    properties:
+      id:
+        type: string
+        description: Version identifier
+        example: v1
+      status:
+        type: string
+        description: Version status (CURRENT, SUPPORTED, DEPRECATED, EXPERIMENTAL)
+        example: CURRENT
+      updated:
+        type: string
+        description: Last update of the running version
+        example: "2018-09-30T00:00:00Z"
+      version:
+        type: string
+        description: Version of Archer (max microversion)
+        example: 1.3.0
+      links:
+        type: array
+        items:
+          $ref: "#/definitions/Link"
+      capabilities:
+        type: array
+        example: ["pagination", "sort"]
+        items:
+          type: string
+  Versions:
+    type: object
+    description: Keystone-compatible versions response wrapper with backward-compatible root fields
+    properties:
+      versions:
+        type: array
+        description: Keystone-compatible versions array
+        items:
+          $ref: "#/definitions/Version"
+      # Backward-compatible root-level fields (deprecated, use versions array instead)
+      updated:
+        type: string
+        description: Last update of the running version (deprecated, use versions[].updated)
+        example: "2018-09-30T00:00:00Z"
+      version:
+        type: string
+        description: Version of Archer (deprecated, use versions[].version)
+        example: 1.3.0
+      links:
+        type: array
+        description: API links (deprecated, use versions[].links)
+        items:
+          $ref: "#/definitions/Link"
+      capabilities:
+        type: array
+        description: Supported capabilities (deprecated, use versions[].capabilities)
+        example: ["pagination", "sort"]
+        items:
+          type: string
+  Timestamp:
+    type: object
+    x-go-type:
+      type: time.Time
+      hints:
+        noValidation: true
+    format: dateTime
+    description: The UTC date and timestamp.
+    readOnly: true
+    example: 2023-03-31T18:37:54.581099Z
+  Error:
+    type: object
+    properties:
+      code:
+        type: integer
+        x-nullable: false
+      message:
+        type: string
+        x-nullable: false
+  Link:
+    type: object
+    properties:
+      href:
+        type: string
+        example: /
+      rel:
+        type: string
+        example: self
+  Agent:
+    type: object
+    properties:
+      host:
+        type: string
+        description: The hostname of the agent.
+        example: agent-host-01
+        readOnly: true
+      availability_zone:
+        type: string
+        description: Availability zone of this agent.
+        example: AZ-A
+        x-nullable: true
+        x-omitempty: false
+      provider:
+        type: string
+        description: Provider type of the agent.
+        example: tenant
+        enum:
+          - tenant
+          - cp
+      enabled:
+        type: boolean
+        description: Whether the agent is enabled.
+        default: true
+      physnet:
+        type: string
+        description: Physical network the agent is connected to.
+        x-nullable: true
+        x-omitempty: false
+      created_at:
+        $ref: "#/definitions/Timestamp"
+      updated_at:
+        $ref: "#/definitions/Timestamp"
+      heartbeat_at:
+        $ref: "#/definitions/Timestamp"
+      services:
+        type: integer
+        format: int64
+        description: Number of services hosted by this agent.
+        readOnly: true
+        x-omitempty: false

@@ -1,0 +1,107 @@
+# Configuration file for <https://github.com/sapcc/archer>
+
+metadata:
+  url: https://github.com/sapcc/archer
+
+binaries:
+  - name:        archer-server
+    fromPackage: ./cmd/archer-server
+    installTo:   bin/
+  - name:        archer-f5-agent
+    fromPackage: ./cmd/archer-f5-agent
+    installTo:   bin/
+  - name:        archerctl
+    fromPackage: ./cmd/archerctl
+    installTo:   bin/
+  - name:        archer-migrate
+    fromPackage: ./cmd/archer-migrate
+    installTo:   bin/
+  - name:        archer-ni-agent
+    fromPackage: ./cmd/archer-ni-agent
+    installTo:   bin/
+
+dockerfile:
+  enabled: true
+  checkEnv: [ CHECK_SKIPS_FUNCTIONAL_TEST=true ]
+  entrypoint: [ "/usr/bin/archer-server" ]
+  extraPackages: [ "haproxy", "iproute2", "socat" ]
+  extraBuildDirectives:
+    - |
+      RUN wget https://cacerts.digicert.com/DigiCertGlobalG2TLSRSASHA2562020CA1-1.crt.pem -O /usr/local/share/ca-certificates/zDigiCertGlobalG2TLSRSASHA2562020CA1-1.crt.pem \
+        && update-ca-certificates
+  runAsRoot: true
+  useBuildKit: true
+  withLinkerdAwait: true
+
+golang:
+  autoupdateDependencies:
+    enabled: true
+    matchModule: ^github.com/(?:sapcc|sap-cloud-infrastructure)/
+  setGoModVersion: true
+
+golangciLint:
+  createConfig: false
+
+githubWorkflow:
+  ci:
+    enabled: true
+  global:
+    defaultBranch: main
+  release:
+    enabled: true
+  license:
+    enabled: true
+  securityChecks:
+    enabled: true
+
+renovate:
+  enabled: true
+  assignees:
+    - notandy
+    - ronchi-oss
+    - notque
+    - m-kratochvil
+    - sapcc/cc_github_managers_approval
+  packageRules:
+    - matchPackageNames: [ "github.com/getsentry/sentry-go" ]
+      allowedVersions: v0.20.0
+
+reuse:
+  annotations:
+    - paths:
+        - etc/*
+        - internal/agent/f5/mocks_test.go
+        - build/*
+        - internal/notifier/templates/*.tmpl
+      SPDX-FileCopyrightText: 'SAP SE or an SAP affiliate company'
+      SPDX-License-Identifier: Apache-2.0
+
+verbatim: |
+  mockery:
+      mockery
+  swagger:
+      swagger generate server --exclude-main --copyright-file COPYRIGHT.txt
+      swagger generate model --copyright-file COPYRIGHT.txt
+      swagger generate client --copyright-file COPYRIGHT.txt
+  markdown:
+      swagger generate markdown --copyright-file COPYRIGHT.txt --output=docs/api.md
+  # Invoked by the release-pr GitHub workflow with VERSION set to the bumped
+  # version. Keeps swagger.yaml's version in sync with the release tag.
+  release-prepare:
+      $(SED) -i 's/^  version: .*/  version: "$(VERSION)"/' swagger.yaml
+
+coverageTest:
+  only: '/internal'
+
+goReleaser:
+  createConfig: true
+  files: [ LICENSES/**, LICENSE, README.md, CHANGELOG.md ]
+  binaryName: archerctl
+  nameTemplate: 'archerctl-{{ replace .Version "v" "" }}-{{ .Os }}-{{ .Arch }}'
+
+
+typos:
+  enabled: true
+  extendWords:
+    recovr: recovr
+    Hashi: Hashi

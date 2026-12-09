@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright 2025 SAP SE or an SAP affiliate company
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/
+build/
+
+# Test binary, built with `go test -c`
+*.test
+.testdb/
+
+# Output of the go coverage tool, specifically when used with LiteIDE
+*.out
+
+# Dependency directories (remove the comment below to include it)
+# vendor/
+
+*.ini
+
+# Generated API documentation (produced by `make markdown`)
+/docs/api.md
+
+# Claude Code user-specific settings
+.claude/
+
+# Serena user-specific settings
+.serena/

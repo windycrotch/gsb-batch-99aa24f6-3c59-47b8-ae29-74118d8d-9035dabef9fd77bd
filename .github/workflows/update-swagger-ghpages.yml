@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright 2025 SAP SE or an SAP affiliate company
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: update-swagger-ghpages
+
+on:
+  push:
+    tags:
+      - v*
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-documentation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+      - name: redoc-cli generate index.html
+        uses: fluximus-prime/redocly-cli-github-action@v1.0.2
+        with:
+          args: 'build-docs https://raw.githubusercontent.com/sapcc/archer/main/swagger.yaml -o index.html'
+      - name: Commit documentation
+        run: |
+          git config --global user.name 'GitHub Pages Bot'
+          git config --global user.email 'gh-pages@users.noreply.github.com'
+          git commit -am "Update swagger.yml" || true
+          git push
