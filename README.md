@@ -85,8 +85,90 @@ Semantic correctness is maintained through precise state tracking:
 
 PgGate exposes a monitoring endpoint (default port 8080) providing standard metrics:
 - Active and total client connections.
-- Query distribution metrics (Primary vs. Replica routing).
+- Query distribution metrics (Primary vs. Replica routing decisions).
+- **`pggate_backend_queries_total{role,address}`** — queries actually dispatched to each backend (ground truth for read/write splitting and failover).
+- **`pggate_backend_healthy{role,address}`** — 1/0 routable-set state, updated immediately on request failures and by the fast background probe.
 - Error rates and backend health statistics.
+
+HTTP endpoints:
+- `/metrics` — Prometheus exposition.
+- `/healthz` — liveness (`ok`); the proxy process is serving.
+- `/readyz` — readiness JSON `{"ready":..., "backends":[{role,address,healthy}]}`; returns 200 when the proxy and the **primary** are usable (writes/auth depend on it); a replica outage is reported truthfully in the body and metrics while reads fail over to other replicas or the primary.
+- `/backends` — raw per-backend health JSON.
+
+## Connection Lifecycle and Failover Semantics
+
+PgGate multiplexes client sessions onto a bounded backend pool while preserving
+protocol correctness:
+
+- A backend connection is returned to the pool **only** after a protocol cycle
+  has fully drained to `ReadyForQuery` (simple query) or after an extended
+  `Sync` cycle completes.
+- After `COMMIT`/`ROLLBACK` the transaction pin is cleared and the primary
+  connection is returned immediately, so the following read-only query is routed
+  to a replica.
+- `SET` (durable) pins the session to the primary until `RESET`/`RESET ALL`;
+  `SET LOCAL` is scoped to the transaction. While pinned, the primary connection
+  stays checked out by the session and is never handed to another session.
+- Any connection that hits a transport/protocol error, or is still mid-cycle
+  when the client session ends, is **discarded (closed)**, never pooled. The
+  pool also drains idle connections on every health transition. This guarantees
+  an unfinished protocol cycle can never be reused by another session.
+- Read-only queries are transparently retried on another healthy replica (or the
+  primary) when the backend fails before any response bytes are streamed.
+- Replica health converges fast: the background probe runs every
+  `pool.health_check_interval` (default `1s`, probe timeout
+  `pool.health_check_timeout`, default `1s`) and probes all backends
+  concurrently; the first request failure against a replica also marks it
+  unhealthy immediately. Recovery is detected by the same probe and traffic
+  resumes automatically.
+
+## Reproducible Acceptance Load Test
+
+The repository ships a dependency-free (standard library + the in-repo mock
+PostgreSQL package) acceptance harness under `harness/loadtest` and reusable
+in-process integration tests under `internal/proxy` and `internal/pool`.
+
+One command runs the full acceptance scenario against the **real `pggate`
+binary** (the harness builds it, starts mock primary + replicas in-process, and
+orchestrates the load and failure injection):
+
+```bash
+make acceptance            # or: bash scripts/acceptance.sh
+# scale overrides:
+CLIENTS=200 ITERS=500 REPLICAS=1 bash scripts/acceptance.sh
+```
+
+The scenario asserts, matching the task acceptance criteria:
+
+1. 200 concurrent clients × 500 rounds of `BEGIN / write / COMMIT / SELECT`;
+   ≥ 90% of `SELECT`s land on replicas (counted at the mock backends, not at
+   routing decisions); aggregate request P95 ≤ 200ms and P99 ≤ 500ms.
+2. After load ends, checked-out pool connections return to zero and
+   established backend connections settle within `primary_size +
+   replicas*replica_size` within 5s (no leak).
+3. Killing one replica removes it from the routable set within 3s; the read
+   flood fails over with no post-convergence errors and no further dispatches
+   to the killed address.
+4. Reviving the replica restores the health gauge and traffic within 10s.
+5. `SET` pins reads to the primary; `RESET` returns reads to the replica; every
+   transaction block's statements share one backend connection.
+
+The fast CI-grade tests (also run with `-race` in CI):
+
+```bash
+go test ./... -count=1
+go test ./internal/proxy/ ./internal/pool/ -count=1
+```
+
+For manual topology testing, the harness can also act as a mock backend or load
+generator against an externally launched PgGate:
+
+```bash
+go run ./harness/loadtest mock -addr 127.0.0.1:5434 -name replica -ctl 127.0.0.1:18434
+go run ./harness/loadtest load -proxy 127.0.0.1:5432 -clients 200 -iters 500
+# control the mock: curl -X POST http://127.0.0.1:18434/kill ; /revive ; GET /stats
+```
 
 ---
 

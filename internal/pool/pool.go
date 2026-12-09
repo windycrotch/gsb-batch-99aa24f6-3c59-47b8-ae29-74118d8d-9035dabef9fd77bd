@@ -23,18 +23,37 @@ var bufPool = sync.Pool{
 func GetBuf() *[]byte  { return bufPool.Get().(*[]byte) }
 func PutBuf(b *[]byte) { bufPool.Put(b) }
 
+// PooledConn is an idle backend connection together with its last-use time.
 type PooledConn struct {
 	Conn     net.Conn
 	lastUsed time.Time
 }
 
+// Pool is a bounded, multiplexing connection pool for one backend endpoint.
+//
+// Capacity accounting:
+//   - `slots` is a counting semaphore (channel of capacity maxSize). Every
+//     live connection owns one token, acquired before dialing and released
+//     only when the connection is permanently closed. This makes maxSize a
+//     hard limit even under concurrent checkouts.
+//   - `idle` holds clean, protocol-boundary connections available for reuse.
+//   - `activeCount` is the number of connections currently checked out by a
+//     session (the Prometheus "active" gauge).
+//
+// A connection is returned via Put only after the session has drained the
+// backend protocol cycle to ReadyForQuery. Dirty connections (error,
+// mid-cycle teardown) must be removed with Discard so they can never be
+// handed to another session.
 type Pool struct {
 	address         string
 	role            string // "primary" or "replica"
-	connections     chan *PooledConn
+	idle            chan *PooledConn
+	slots           chan struct{}
 	maxSize         int
 	idleTimeout     time.Duration
 	cleanupInterval time.Duration
+	acquireTimeout  time.Duration
+	healthTimeout   time.Duration
 	activeCount     atomic.Int64
 	tlsConfig       *tls.Config
 
@@ -42,10 +61,9 @@ type Pool struct {
 	closed bool
 	done   chan struct{}
 
-	// Circuit breaker
-	healthy      atomic.Bool
-	failures     atomic.Int64
-	lastCheck    atomic.Int64 // unix nano
+	// Circuit breaker / health state.
+	healthy       atomic.Bool
+	failures      atomic.Int64
 	failThreshold int64
 }
 
@@ -55,31 +73,60 @@ type PoolConfig struct {
 	MaxSize         int
 	IdleTimeout     time.Duration
 	CleanupInterval time.Duration
+	AcquireTimeout  time.Duration
+	HealthTimeout   time.Duration
 	TLSConfig       *tls.Config
 }
 
 func NewPool(cfg PoolConfig) *Pool {
+	if cfg.MaxSize <= 0 {
+		cfg.MaxSize = 10
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 60 * time.Second
+	}
+	if cfg.CleanupInterval <= 0 {
+		cfg.CleanupInterval = 30 * time.Second
+	}
+	if cfg.AcquireTimeout <= 0 {
+		cfg.AcquireTimeout = 5 * time.Second
+	}
+	if cfg.HealthTimeout <= 0 {
+		cfg.HealthTimeout = 1 * time.Second
+	}
+
 	p := &Pool{
 		address:         cfg.Address,
 		role:            cfg.Role,
 		maxSize:         cfg.MaxSize,
 		idleTimeout:     cfg.IdleTimeout,
 		cleanupInterval: cfg.CleanupInterval,
-		connections:     make(chan *PooledConn, cfg.MaxSize),
+		acquireTimeout:  cfg.AcquireTimeout,
+		healthTimeout:   cfg.HealthTimeout,
+		idle:            make(chan *PooledConn, cfg.MaxSize),
+		slots:           make(chan struct{}, cfg.MaxSize),
 		done:            make(chan struct{}),
 		tlsConfig:       cfg.TLSConfig,
 		failThreshold:   3,
 	}
 	p.healthy.Store(true)
+	// Publish the initial health series so scrapers always see the backend.
+	metrics.SetBackendHealth(p.role, p.address, true)
 
-	// Pre-warm half the pool
+	// Pre-warm half the pool. Failures are non-fatal: Get dials on demand.
 	for i := 0; i < cfg.MaxSize/2; i++ {
+		select {
+		case p.slots <- struct{}{}:
+		default:
+			break
+		}
 		conn, err := p.createConn()
 		if err != nil {
+			p.releaseSlot()
 			logging.L().Warn("pool pre-warm failed", "address", cfg.Address, "error", err)
 			break
 		}
-		p.connections <- &PooledConn{Conn: conn, lastUsed: time.Now()}
+		p.idle <- &PooledConn{Conn: conn, lastUsed: time.Now()}
 	}
 
 	p.updateMetrics()
@@ -92,19 +139,25 @@ func (p *Pool) Address() string { return p.address }
 func (p *Pool) Role() string    { return p.role }
 func (p *Pool) Healthy() bool   { return p.healthy.Load() }
 
+// SetHealthy updates the routable flag and the metrics gauge. On every
+// transition it drains idle connections: when a backend goes down its idle
+// sockets are dead/steerable-away, and when it comes back the old idle
+// connections may predate the outage. Checked-out connections are owned by
+// sessions and handled via Put/Discard.
 func (p *Pool) SetHealthy(h bool) {
 	was := p.healthy.Swap(h)
+	metrics.SetBackendHealth(p.role, p.address, h)
+	if h {
+		p.failures.Store(0)
+	}
 	if was != h {
-		v := float64(0)
-		if h {
-			v = 1
-			p.failures.Store(0)
-		}
-		metrics.BackendHealth.WithLabelValues(p.role, p.address).Set(v)
 		logging.L().Info("backend health changed", "address", p.address, "healthy", h)
+		p.drainIdleConns()
 	}
 }
 
+// RecordFailure increments the consecutive-failure counter and trips the
+// pool unhealthy after failThreshold failures.
 func (p *Pool) RecordFailure() {
 	count := p.failures.Add(1)
 	if count >= p.failThreshold {
@@ -112,13 +165,14 @@ func (p *Pool) RecordFailure() {
 	}
 }
 
+// RecordSuccess clears the failure counter and marks the pool healthy.
 func (p *Pool) RecordSuccess() {
 	p.failures.Store(0)
 	p.SetHealthy(true)
 }
 
 func (p *Pool) createConn() (net.Conn, error) {
-	conn, err := net.DialTimeout("tcp", p.address, 5*time.Second)
+	conn, err := net.DialTimeout("tcp", p.address, 3*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -133,98 +187,143 @@ func (p *Pool) createConn() (net.Conn, error) {
 	return conn, nil
 }
 
+// Get checks out a connection: prefer a clean idle connection; otherwise
+// wait for a returned connection or a free capacity slot and dial.
+//
+// Dial failures are retried a few times with a short backoff (preserving
+// fast failure detection); pool exhaustion waits are event-driven on the
+// idle channel instead of polling with fixed sleeps.
 func (p *Pool) Get(ctx context.Context) (net.Conn, error) {
 	start := time.Now()
 	defer func() {
 		metrics.PoolGetDuration.WithLabelValues(p.role).Observe(time.Since(start).Seconds())
 	}()
 
-	maxRetries := 3
+	// Fast path: an idle connection is immediately available.
+	select {
+	case pc := <-p.idle:
+		return p.borrow(pc), nil
+	default:
+	}
+
+	acqCtx, cancel := context.WithTimeout(ctx, p.acquireTimeout)
+	defer cancel()
+
 	var lastErr error
-
-	for i := 0; i < maxRetries; i++ {
+	for attempt := 0; attempt < 3; attempt++ {
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-
-		// Try to get from pool
-		select {
-		case pooled := <-p.connections:
-			if !p.isConnAlive(pooled.Conn) {
-				pooled.Conn.Close()
-				conn, err := p.createConn()
-				if err != nil {
-					lastErr = err
-					p.RecordFailure()
-					break // retry
-				}
-				p.RecordSuccess()
-				p.activeCount.Add(1)
-				p.updateMetrics()
-				return conn, nil
+		case <-acqCtx.Done():
+			return nil, fmt.Errorf("pool %s acquire timed out: %w", p.address, acqCtx.Err())
+		case pc := <-p.idle:
+			return p.borrow(pc), nil
+		case p.slots <- struct{}{}:
+			// Acquired a capacity token. A return may have raced us into the
+			// idle channel, so prefer it and release the unused token.
+			select {
+			case pc := <-p.idle:
+				p.releaseSlot()
+				return p.borrow(pc), nil
+			default:
 			}
-			pooled.lastUsed = time.Now()
+
+			conn, err := p.createConn()
+			if err != nil {
+				p.releaseSlot()
+				lastErr = err
+				p.RecordFailure()
+				if attempt < 2 {
+					select {
+					case <-acqCtx.Done():
+						return nil, fmt.Errorf("pool %s acquire timed out: %w", p.address, acqCtx.Err())
+					case <-time.After(100 * time.Millisecond):
+					}
+				}
+				continue
+			}
+			p.RecordSuccess()
 			p.activeCount.Add(1)
 			p.updateMetrics()
-			p.RecordSuccess()
-			return pooled.Conn, nil
-		default:
-			// No idle connection — check if we can create a new one
-			// Only create if under maxSize
-			total := int(p.activeCount.Load()) + len(p.connections)
-			if total < p.maxSize {
-				conn, err := p.createConn()
-				if err != nil {
-					lastErr = err
-					p.RecordFailure()
-					break // retry
-				}
-				p.RecordSuccess()
-				p.activeCount.Add(1)
-				p.updateMetrics()
-				return conn, nil
-			}
-			// Pool exhausted — wait briefly for a return
-			lastErr = fmt.Errorf("pool exhausted (max %d)", p.maxSize)
-		}
-
-		if i < maxRetries-1 {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(100 * time.Millisecond):
-			}
+			return conn, nil
 		}
 	}
-	return nil, fmt.Errorf("failed to get connection after %d retries: %w", maxRetries, lastErr)
+	return nil, fmt.Errorf("failed to get connection after retries: %w", lastErr)
 }
 
+func (p *Pool) borrow(pc *PooledConn) net.Conn {
+	pc.lastUsed = time.Now()
+	p.activeCount.Add(1)
+	p.updateMetrics()
+	p.RecordSuccess()
+	return pc.Conn
+}
+
+// Put returns a clean, protocol-boundary-complete connection to the idle
+// pool. The caller MUST only call Put after the backend cycle reached
+// ReadyForQuery (or an equivalent clean boundary).
 func (p *Pool) Put(conn net.Conn) {
 	if conn == nil {
 		return
 	}
-
 	p.activeCount.Add(-1)
+	_ = conn.SetDeadline(time.Time{})
 
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		conn.Close()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		_ = conn.Close()
+		p.releaseSlot()
 		p.updateMetrics()
 		return
 	}
-	p.mu.Unlock()
 
-	pooled := &PooledConn{Conn: conn, lastUsed: time.Now()}
-
+	pc := &PooledConn{Conn: conn, lastUsed: time.Now()}
 	select {
-	case p.connections <- pooled:
+	case p.idle <- pc:
+		p.updateMetrics()
 	default:
-		conn.Close()
+		// Idle channel full: accounting says this cannot happen while
+		// maxSize is respected, but never block the returning session.
+		_ = conn.Close()
+		p.releaseSlot()
+		p.updateMetrics()
 	}
+}
+
+// Discard permanently closes a checked-out connection that is dirty (a
+// protocol error, a failed stream, or session teardown mid-cycle) and frees
+// its capacity slot. It must never be returned to the idle pool.
+func (p *Pool) Discard(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	p.activeCount.Add(-1)
+	_ = conn.SetDeadline(time.Time{})
+	_ = conn.Close()
+	p.releaseSlot()
 	p.updateMetrics()
+}
+
+// DiscardIdle closes and removes all currently idle connections and frees
+// their slots. Checked-out connections are untouched.
+func (p *Pool) drainIdleConns() {
+	for {
+		select {
+		case pc := <-p.idle:
+			_ = pc.Conn.Close()
+			p.releaseSlot()
+		default:
+			p.updateMetrics()
+			return
+		}
+	}
+}
+
+func (p *Pool) releaseSlot() {
+	select {
+	case <-p.slots:
+	default:
+	}
 }
 
 func (p *Pool) Close() {
@@ -237,32 +336,16 @@ func (p *Pool) Close() {
 	close(p.done)
 	p.mu.Unlock()
 
-	// Drain all idle connections
+	// Drain and close all idle connections.
 	for {
 		select {
-		case pooled := <-p.connections:
-			pooled.Conn.Close()
+		case pc := <-p.idle:
+			_ = pc.Conn.Close()
+			p.releaseSlot()
 		default:
 			return
 		}
 	}
-}
-
-func (p *Pool) isConnAlive(conn net.Conn) bool {
-	if conn == nil {
-		return false
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Millisecond))
-	var b [1]byte
-	_, err := conn.Read(b[:])
-	_ = conn.SetReadDeadline(time.Time{})
-	if err != nil {
-		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-			return true // timeout means connection is alive, just no data
-		}
-		return false
-	}
-	return true
 }
 
 func (p *Pool) cleanupIdleConnections() {
@@ -274,14 +357,21 @@ func (p *Pool) cleanupIdleConnections() {
 		case <-p.done:
 			return
 		case <-ticker.C:
-			n := len(p.connections)
+			n := len(p.idle)
 			for i := 0; i < n; i++ {
 				select {
-				case pooled := <-p.connections:
-					if time.Since(pooled.lastUsed) > p.idleTimeout {
-						pooled.Conn.Close()
+				case pc := <-p.idle:
+					if time.Since(pc.lastUsed) > p.idleTimeout {
+						_ = pc.Conn.Close()
+						p.releaseSlot()
 					} else {
-						p.connections <- pooled
+						select {
+						case p.idle <- pc:
+						default:
+							// Channel unexpectedly full; drop the connection.
+							_ = pc.Conn.Close()
+							p.releaseSlot()
+						}
 					}
 				default:
 					goto done
@@ -294,26 +384,35 @@ func (p *Pool) cleanupIdleConnections() {
 }
 
 func (p *Pool) updateMetrics() {
-	idle := float64(len(p.connections))
+	idle := float64(len(p.idle))
 	active := float64(p.activeCount.Load())
 	metrics.PoolIdleConnections.WithLabelValues(p.role, p.address).Set(idle)
 	metrics.PoolActiveConnections.WithLabelValues(p.role, p.address).Set(active)
 }
 
+// CheckHealth performs a fast TCP reachability probe and updates the health
+// flag. A TCP connect success means the backend listener is accepting; the
+// request-driven failure path plus the protocol-aware session handling cover
+// deeper failures.
 func (p *Pool) CheckHealth(ctx context.Context) bool {
-	conn, err := net.DialTimeout("tcp", p.address, 3*time.Second)
+	dialTimeout := p.healthTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = time.Second
+	}
+	dialer := net.Dialer{Timeout: dialTimeout}
+	conn, err := dialer.DialContext(ctx, "tcp", p.address)
 	if err != nil {
 		p.SetHealthy(false)
 		return false
 	}
-	conn.Close()
+	_ = conn.Close()
 	p.SetHealthy(true)
 	return true
 }
 
 // IdleCount returns the number of idle connections in the pool.
 func (p *Pool) IdleCount() int {
-	return len(p.connections)
+	return len(p.idle)
 }
 
 // ActiveCount returns the number of active (checked-out) connections.

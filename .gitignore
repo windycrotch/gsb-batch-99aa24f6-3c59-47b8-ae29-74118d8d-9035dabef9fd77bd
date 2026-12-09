@@ -1,0 +1,14 @@
+# Build outputs
+/bin/
+/pggate
+/pggate.exe
+/loadtest
+/loadtest.exe
+
+# Acceptance harness output
+/acceptance-result.json
+*.test
+*.out
+
+# Go
+/vendor/

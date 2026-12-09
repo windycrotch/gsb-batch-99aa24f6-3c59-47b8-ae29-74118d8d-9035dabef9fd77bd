@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"flag"
 	"os"
 	"os/signal"
 	"syscall"
@@ -19,7 +20,10 @@ import (
 )
 
 func main() {
-	cfg, err := config.Load("config.yaml")
+	configPath := flag.String("config", "config.yaml", "path to the configuration file")
+	flag.Parse()
+
+	cfg, err := config.Load(*configPath)
 	if err != nil {
 		panic("failed to load config: " + err.Error())
 	}
@@ -68,6 +72,9 @@ func main() {
 		ReplicaSize:     cfg.Pool.ReplicaSize,
 		IdleTimeout:     cfg.Pool.IdleTimeout,
 		CleanupInterval: cfg.Pool.CleanupInterval,
+		AcquireTimeout:  cfg.Pool.AcquireTimeout,
+		HealthInterval:  cfg.Pool.HealthCheckInterval,
+		HealthTimeout:   cfg.Pool.HealthCheckTimeout,
 		TLSConfig:       backendTLS,
 		MaxReplicaLag:   cfg.Pool.MaxReplicaLag,
 	})
@@ -77,10 +84,12 @@ func main() {
 
 	// Proxy
 	p := proxy.NewProxy(proxy.ProxyConfig{
-		PoolManager:  pm,
-		Router:       r,
-		QueryTimeout: cfg.Pool.QueryTimeout,
-		TLSConfig:    clientTLS,
+		PoolManager:        pm,
+		Router:             r,
+		QueryTimeout:       cfg.Pool.QueryTimeout,
+		ClientReadTimeout:  cfg.Listener.ReadTimeout,
+		ClientWriteTimeout: cfg.Listener.WriteTimeout,
+		TLSConfig:          clientTLS,
 	})
 
 	// Rate limiter
@@ -98,6 +107,7 @@ func main() {
 	}, p, rl)
 
 	ms := metrics.NewMetricsServer(cfg.Metrics.Address)
+	ms.SetBackendStatusProvider(pm.BackendStatuses)
 	go func() {
 		log.Info("metrics server listening", "address", cfg.Metrics.Address)
 		if err := ms.ListenAndServe(); err != nil {
@@ -128,7 +138,7 @@ func main() {
 		sig := <-sigChan
 		if sig == syscall.SIGHUP {
 			log.Info("reloading configuration...")
-			newCfg, err := config.Load("config.yaml")
+			newCfg, err := config.Load(*configPath)
 			if err != nil {
 				log.Error("failed to reload config", "error", err)
 				continue

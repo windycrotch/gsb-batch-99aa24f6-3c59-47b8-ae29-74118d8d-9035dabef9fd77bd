@@ -1,4 +1,4 @@
-.PHONY: build test bench lint clean docker run fmt vet
+.PHONY: build test bench lint clean docker run fmt vet acceptance integration
 
 BINARY=pggate
 BUILD_DIR=bin
@@ -12,6 +12,14 @@ run: build
 
 test:
 	$(GO) test ./... -v -count=1
+
+# Fast integration tests with in-process mock PostgreSQL backends.
+integration:
+	$(GO) test ./internal/proxy/ ./internal/pool/ -count=1 -timeout 300s
+
+# Full reproducible acceptance load (200 clients x 500 rounds + kill/recovery).
+acceptance:
+	bash scripts/acceptance.sh
 
 bench:
 	$(GO) test ./... -bench=. -benchmem -run=^$

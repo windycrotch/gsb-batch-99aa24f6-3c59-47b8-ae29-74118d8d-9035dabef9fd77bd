@@ -14,8 +14,14 @@ pool:
   primary_size: 10
   replica_size: 20
   idle_timeout: 60s
-  cleanup_interval: 30s
+  cleanup_interval: 5s
   query_timeout: 30s
+  acquire_timeout: 5s
+  # Fast health convergence: a crashed replica is probed every second and is
+  # also removed immediately on the first connection/query failure, so it is
+  # out of the routing set within the 3s acceptance window.
+  health_check_interval: 1s
+  health_check_timeout: 1s
   max_replica_lag: 0  # seconds; 0 disables lag check. e.g. 30 = skip replicas >30s behind
 
 tls:
