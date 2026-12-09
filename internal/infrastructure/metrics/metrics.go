@@ -79,6 +79,15 @@ var (
 		[]string{"sink"},
 	)
 
+	SinkStallPending = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "cdc",
+			Name:      "sink_stall_pending_batches",
+			Help:      "Batches buffered in a sink's delivery lane while it is unavailable (0 once it recovers)",
+		},
+		[]string{"sink"},
+	)
+
 	WALLagBytes = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: "cdc",

@@ -2,18 +2,14 @@ package ports
 
 import (
 	"context"
-
-	"github.com/emoss08/gtc/internal/core/domain"
 )
 
-// WALBatchHandler receives events in stream order. A batch may span several
-// transactions and may hold part of one; the reader confirms a position only
-// after every event up to it was handled. An error tears the stream down and
-// the unconfirmed events are redelivered.
-type WALBatchHandler func(ctx context.Context, events []domain.CDCEvent) error
-
+// WALReader consumes the PostgreSQL replication stream and drives a
+// BatchDriver, assigning each ordered unit a gap-free sequence number and
+// confirming the replication position only once the driver's frontier reaches
+// the unit that carries it.
 type WALReader interface {
-	Start(ctx context.Context, handler WALBatchHandler) error
+	Start(ctx context.Context, driver BatchDriver) error
 	Stop(ctx context.Context) error
 	CurrentLSN() string
 }

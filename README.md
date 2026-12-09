@@ -322,8 +322,11 @@ lives in an optional YAML file.
 | `CDC_AUTO_CREATE_SLOT` | `true` | Create the slot if missing |
 | `CDC_AUTO_CREATE_PUBLICATION` | `true` | Create the publication (`FOR ALL TABLES`) if missing |
 | `CDC_STANDBY_TIMEOUT` | `10s` | Standby keepalive interval |
-| `CDC_PARALLEL_SINKS` | `true` | Deliver each batch to all sinks concurrently |
+| `CDC_PARALLEL_SINKS` | `true` | Deliver each batch to all sinks concurrently (each sink has its own ordered lane) |
 | `CDC_PROCESS_TIMEOUT` | `30s` | Timeout of one delivery attempt of one batch to one sink (keepalives continue meanwhile) |
+| `CDC_LANE_DEPTH` | `8` | Batches one sink's lane buffers while that sink is unavailable before backpressure pauses reading |
+| `CDC_STALL_BACKOFF_INITIAL` | `1s` | Initial backoff between retries in a stalled sink lane |
+| `CDC_STALL_BACKOFF_MAX` | `30s` | Maximum backoff for a stalled sink lane |
 | `CDC_BATCH_MAX_EVENTS` | `5000` | Most events handed to the sinks at once |
 | `CDC_BATCH_LINGER` | `10ms` | Longest an event waits for its batch to fill when the stream is quiet |
 | `CDC_EXCLUDED_TABLES` | – | Comma-separated tables to skip (`public.migrations,audit_logs`) |
@@ -692,26 +695,35 @@ GTC is **at-least-once**:
 1. Events are decoded from the WAL in commit order and handed to the sinks in
    batches. A batch closes at `CDC_BATCH_MAX_EVENTS`, after `CDC_BATCH_LINGER`
    once the stream goes quiet, or before a backfill watermark; it may span
-   transactions and may hold part of a large one. Each batch goes to every
-   sink concurrently, and each sink applies it in order.
-2. An LSN is confirmed to PostgreSQL only at a transaction boundary, and only
-   after every sink processed every event up to it. Decoding runs a couple of
-   batches ahead of delivery, but confirmation never does.
-3. If a sink is **unavailable** (see below), GTC holds the batch and keeps
-   retrying that sink with backoff (up to 30s apart) until it takes it; the
-   stream does not move on. If a sink fails for any other reason (after
-   retries and the circuit breaker), the replication connection is torn down
-   and PostgreSQL redelivers everything after the last confirmed LSN on
-   reconnect.
+   transactions and may hold part of a large one. Each batch is fanned out to
+   every sink's independent, ordered delivery lane, and each sink applies its
+   batches in order.
+2. Every batch gets a gap-free sequence number. GTC confirms an LSN to
+   PostgreSQL only once the **frontier** — the highest sequence applied by
+   *every* sink lane — reaches the batch carrying it, so confirmation never
+   overtakes the slowest sink. Decoding runs ahead of delivery, but
+   confirmation never does.
+3. If a sink is **unavailable** (see below), only that sink's lane stalls: it
+   keeps retrying the not-yet-applied part of its batches with its own backoff
+   (up to 30s apart) until the sink recovers, while the other sinks' lanes keep
+   receiving new batches in order. The stalled lane buffers at most
+   `CDC_LANE_DEPTH` batches and then applies backpressure to reading (the
+   connection keeps sending keepalives), so memory stays bounded however long
+   the outage lasts. If a process stops mid-outage, unconfirmed batches are
+   redelivered from the slot after the last confirmed LSN on reconnect — no
+   change is lost and nothing already delivered is re-sent within a process.
 
 Consequences worth knowing:
 
-- A down sink **stalls the pipeline** rather than losing data; WAL retention
-  on the slot grows until the sink recovers. Monitor `cdc_wal_lag_bytes` and
-  `cdc_sink_stalled{sink}` (1 while GTC waits for that sink). While a sink is
-  stalled, `/readiness` is not ready and names it, GTC logs a warning when
-  the stall starts and once a minute while it lasts, and one line when the
-  sink is back.
+- A down sink **stalls its own lane** rather than losing data or blocking the
+  healthy sinks; WAL retention on the slot grows for the unconfirmed range
+  until that sink recovers. Monitor `cdc_wal_lag_bytes`,
+  `cdc_sink_stalled{sink}` (1 while GTC waits for that sink) and
+  `cdc_sink_stall_pending_batches{sink}` (queued depth). While a sink is
+  stalled, `/readiness` is not ready and names it together with how long it has
+  waited and how many batches are queued; GTC logs a warning when the stall
+  starts and once a minute while it lasts, and one line when the sink is back.
+  The stall entries are cleared on recovery and on shutdown.
 - A sink is unavailable when its failure is about the sink, not the change:
   connection refused, reset or dropped, DNS or network timeouts, an attempt
   that timed out, an open circuit breaker, a 5xx, 408, 429, 401 or 403 from

@@ -46,10 +46,12 @@ func TestReadinessReflectsStalledSink(t *testing.T) {
 	}
 
 	stall := domain.SinkStall{
-		Sink:     "meilisearch",
-		Since:    time.Now().Add(-time.Minute).UTC(),
-		Attempts: 12,
-		Error:    "dial tcp: connection refused",
+		Sink:           "meilisearch",
+		Since:          time.Now().Add(-time.Minute).UTC(),
+		WaitingFor:     time.Minute,
+		Attempts:       12,
+		PendingBatches: 5,
+		Error:          "dial tcp: connection refused",
 	}
 	code, resp = readinessOf(t, health, fakeStalls{stall})
 	if code != http.StatusServiceUnavailable || resp.Status != "not_ready" {
@@ -58,6 +60,9 @@ func TestReadinessReflectsStalledSink(t *testing.T) {
 	if len(resp.StalledSinks) != 1 || resp.StalledSinks[0].Sink != "meilisearch" ||
 		resp.StalledSinks[0].Attempts != 12 {
 		t.Errorf("readiness must name the stalled sink, got %+v", resp.StalledSinks)
+	}
+	if resp.StalledSinks[0].PendingBatches != 5 || resp.StalledSinks[0].WaitingFor <= 0 {
+		t.Errorf("readiness must carry wait duration and pending depth, got %+v", resp.StalledSinks[0])
 	}
 }
 

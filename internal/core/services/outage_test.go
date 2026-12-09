@@ -138,16 +138,19 @@ func newPipeline(t *testing.T) *pipeline {
 
 	search := newOutageSink("meilisearch")
 	cache := newOutageSink("redis-json")
+	wrapped := []domain.Sink{wrap(search), wrap(cache)}
 	svc := NewCDCService(CDCServiceParams{
 		WALReader: fakeWALReader{},
-		Registry:  NewSinkRegistryWithSinks(RegistryParams{Sinks: []domain.Sink{wrap(search), wrap(cache)}}),
+		Registry:  NewSinkRegistryWithSinks(RegistryParams{Sinks: wrapped}),
 		Logger:    logger,
 		Config: CDCServiceConfig{
 			ParallelSinks:       true,
 			StallBackoffInitial: time.Millisecond,
 			StallBackoffMax:     5 * time.Millisecond,
+			LaneDepth:           8,
 		},
 	}).(*cdcService)
+	svc.startLanes(wrapped)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -155,6 +158,31 @@ func newPipeline(t *testing.T) *pipeline {
 	})
 
 	return &pipeline{svc: svc, store: store, search: search, cache: cache}
+}
+
+// dispatch hands a numbered unit to the service the way the WAL reader does.
+func (p *pipeline) dispatch(t *testing.T, seq uint64, b []domain.CDCEvent) {
+	t.Helper()
+	if err := p.svc.Dispatch(context.Background(), seq, b); err != nil {
+		t.Fatalf("dispatch seq %d: %v", seq, err)
+	}
+}
+
+// waitFrontier blocks until every lane applied through seq.
+func (p *pipeline) waitFrontier(t *testing.T, seq uint64) {
+	t.Helper()
+	ch := p.svc.Frontier()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case f := <-ch:
+			if f >= seq {
+				return
+			}
+		case <-time.After(time.Until(deadline)):
+			t.Fatalf("timed out waiting for frontier to reach %d", seq)
+		}
+	}
 }
 
 func batch(ids ...string) []domain.CDCEvent {
@@ -192,63 +220,140 @@ func (p *pipeline) parked(t *testing.T) int64 {
 	return n
 }
 
-func TestSearchOutageLongerThanThresholdLosesNothing(t *testing.T) {
+// TestSearchOutageIsLocalAndLosesNothing is the central local-stall test:
+// while one sink (meilisearch) is unavailable, the healthy sink (redis-json)
+// keeps receiving every later batch in order, the stalled sink's lane holds
+// the batches without dead-lettering, and after recovery the stalled sink
+// applies every change exactly once and catches up in order.
+func TestSearchOutageIsLocalAndLosesNothing(t *testing.T) {
 	p := newPipeline(t)
-	ctx := context.Background()
 
 	p.search.setDown(true)
-	result := make(chan error, 1)
-	go func() { result <- p.svc.handleBatch(ctx, batch("0/100")) }()
 
-	// Many times more failed deliveries than the old dead-letter threshold
-	// (3 cycles) and the circuit breaker's (5), with the breaker opening
-	// and half-opening along the way.
+	// Unit 1 dispatched while the search sink is down: its lane holds it and
+	// reports a stall; the cache lane is free to apply it.
+	p.dispatch(t, 1, batch("0/100"))
+	eventually(t, "the search stall to appear", func() bool {
+		return p.search.attemptCount() >= 1 && len(p.svc.Stalls()) == 1
+	})
+
+	// Outlast the old DLQ threshold and the circuit breaker threshold.
 	eventually(t, "the outage to outlast the thresholds", func() bool {
 		return p.search.attemptCount() >= 30
 	})
+
 	stalls := p.svc.Stalls()
 	if len(stalls) != 1 || stalls[0].Sink != "meilisearch" || stalls[0].Since.IsZero() {
 		t.Fatalf("the stalled sink must be reported, got %+v", stalls)
 	}
+	if stalls[0].WaitingFor <= 0 {
+		t.Errorf("the stall must report how long it has waited, got %s", stalls[0].WaitingFor)
+	}
 	if n := p.parked(t); n != 0 {
 		t.Fatalf("a down sink must never park a change, got %d dead letters", n)
 	}
-	select {
-	case err := <-result:
-		t.Fatalf("the batch must be held while the sink is down, returned %v", err)
-	default:
+
+	// The healthy sink keeps advancing through later units while search is down.
+	p.dispatch(t, 2, batch("0/101", "0/102"))
+	p.dispatch(t, 3, batch("0/103"))
+	eventually(t, "the healthy sink to apply every unit despite the outage", func() bool {
+		return len(p.cache.appliedIDs()) == 4
+	})
+	cacheWant := []string{"0/100", "0/101", "0/102", "0/103"}
+	if got := p.cache.appliedIDs(); !slices.Equal(got, cacheWant) {
+		t.Errorf("healthy cache applied %v, want %v in order while search is down", got, cacheWant)
 	}
 
+	// The stalled lane now holds the blocked unit plus the units queued behind.
+	if st := p.svc.Stalls(); len(st) != 1 || st[0].PendingBatches < 1 {
+		t.Errorf("the stall must report its pending depth, got %+v", st)
+	}
+
+	// Recover: the search lane drains its queue in order, each change once.
 	p.search.setDown(false)
-	select {
-	case err := <-result:
-		if err != nil {
-			t.Fatalf("the held batch must be delivered once the sink is back: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the held batch was not delivered after the sink came back")
-	}
+	p.waitFrontier(t, 3)
 
-	// The changes that arrived meanwhile were kept by the slot and follow.
-	for _, b := range [][]domain.CDCEvent{batch("0/101", "0/102"), batch("0/103")} {
-		if err := p.svc.handleBatch(ctx, b); err != nil {
-			t.Fatal(err)
-		}
+	searchWant := []string{"0/100", "0/101", "0/102", "0/103"}
+	if got := p.search.appliedIDs(); !slices.Equal(got, searchWant) {
+		t.Errorf("search applied %v, want every change exactly once in order %v", got, searchWant)
 	}
-
-	want := []string{"0/100", "0/101", "0/102", "0/103"}
-	if got := p.search.appliedIDs(); !slices.Equal(got, want) {
-		t.Errorf("search applied %v, want every change in order %v", got, want)
-	}
-	if got := p.cache.appliedIDs(); !slices.Equal(got, want) {
-		t.Errorf("cache applied %v, want %v once each: the held batch is not re-sent to sinks that took it", got, want)
+	// The healthy sink must never have been re-sent the units it already took.
+	if got := p.cache.appliedIDs(); !slices.Equal(got, cacheWant) {
+		t.Errorf("cache applied %v, want %v (no duplicates from retries)", got, cacheWant)
 	}
 	if n := p.parked(t); n != 0 {
 		t.Errorf("the dead-letter queue must be empty, got %d", n)
 	}
-	if stalls := p.svc.Stalls(); len(stalls) != 0 {
-		t.Errorf("the stall must clear once the sink takes the batch, got %+v", stalls)
+	eventually(t, "the stall to clear after recovery", func() bool { return len(p.svc.Stalls()) == 0 })
+}
+
+// TestTwoSinksDownBackOffIndependently verifies two unavailable sinks each
+// stall their own lane and recover independently without blocking each other.
+func TestTwoSinksDownBackOffIndependently(t *testing.T) {
+	mr := miniredis.RunT(t)
+	store, err := dlq.NewRedisStore("redis://"+mr.Addr(), "test", 100)
+	if err != nil {
+		t.Fatal(err)
 	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	manager := dlq.NewManager(dlq.ManagerParams{Store: store, Threshold: 3, RetryTimeout: time.Second, Logger: logger})
+	wrap := func(s domain.Sink) domain.Sink {
+		return manager.WrapSink(resilience.NewResilientSink(s, resilience.ResilienceConfig{
+			AttemptTimeout: time.Second, MaxRetries: 1,
+			InitialBackoff: time.Millisecond, MaxBackoff: 2 * time.Millisecond,
+			CircuitOpenDuration: 10 * time.Millisecond, FailureThreshold: 5,
+		}))
+	}
+	a := newOutageSink("sink-a")
+	b := newOutageSink("sink-b")
+	wrapped := []domain.Sink{wrap(a), wrap(b)}
+	svc := NewCDCService(CDCServiceParams{
+		WALReader: fakeWALReader{},
+		Registry:  NewSinkRegistryWithSinks(RegistryParams{Sinks: wrapped}),
+		Logger:    logger,
+		Config: CDCServiceConfig{
+			StallBackoffInitial: time.Millisecond, StallBackoffMax: 2 * time.Millisecond, LaneDepth: 4,
+		},
+	}).(*cdcService)
+	svc.startLanes(wrapped)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = svc.Stop(ctx)
+	})
+
+	a.setDown(true)
+	b.setDown(true)
+	if err := svc.Dispatch(context.Background(), 1, batch("0/1")); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "both sinks to stall independently", func() bool {
+		st := svc.Stalls()
+		return len(st) == 2
+	})
+
+	// Recover only A: its lane drains while B stays stalled.
+	a.setDown(false)
+	eventually(t, "sink-a to recover while sink-b stays down", func() bool {
+		got := a.appliedIDs()
+		return len(got) == 1 && got[0] == "0/1"
+	})
+	// B stays down and never applies; its lane remains the only stalled one.
+	eventually(t, "only sink-b to remain stalled", func() bool {
+		st := svc.Stalls()
+		return len(st) == 1 && st[0].Sink == "sink-b"
+	})
+	if got := b.appliedIDs(); len(got) != 0 {
+		t.Errorf("sink-b must not have applied while down, got %v", got)
+	}
+
+	b.setDown(false)
+	p := &pipeline{svc: svc}
+	p.waitFrontier(t, 1)
+	if got, want := b.appliedIDs(), []string{"0/1"}; !slices.Equal(got, want) {
+		t.Errorf("sink-b applied %v after recovery, want %v", got, want)
+	}
+	eventually(t, "all stalls to clear", func() bool { return len(svc.Stalls()) == 0 })
 }
 
 func TestRejectedChangeIsParkedAndDoesNotBlockLaterChanges(t *testing.T) {
@@ -256,11 +361,9 @@ func TestRejectedChangeIsParkedAndDoesNotBlockLaterChanges(t *testing.T) {
 	ctx := context.Background()
 	p.search.setRejects("0/201")
 
-	for _, b := range [][]domain.CDCEvent{batch("0/200", "0/201", "0/202"), batch("0/203")} {
-		if err := p.svc.handleBatch(ctx, b); err != nil {
-			t.Fatalf("a rejected change must not stall the stream: %v", err)
-		}
-	}
+	p.dispatch(t, 1, batch("0/200", "0/201", "0/202"))
+	p.dispatch(t, 2, batch("0/203"))
+	p.waitFrontier(t, 2)
 
 	if got, want := p.search.appliedIDs(), []string{"0/200", "0/202", "0/203"}; !slices.Equal(got, want) {
 		t.Errorf("search applied %v, want %v", got, want)
@@ -279,38 +382,78 @@ func TestRejectedChangeIsParkedAndDoesNotBlockLaterChanges(t *testing.T) {
 	}
 }
 
-func TestHoldStopsOnShutdown(t *testing.T) {
+// TestStalledLaneStopsWithinBudget verifies the shutdown contract: a batch
+// waiting on an unavailable sink ends its wait promptly (well under 5s),
+// returns unconfirmed (its events were never fully applied), nothing is parked,
+// and the stall list is emptied.
+func TestStalledLaneStopsWithinBudget(t *testing.T) {
 	p := newPipeline(t)
 	p.search.setDown(true)
 
-	result := make(chan error, 1)
-	go func() { result <- p.svc.handleBatch(context.Background(), batch("0/400")) }()
+	p.dispatch(t, 1, batch("0/400"))
 	eventually(t, "the stall", func() bool { return len(p.svc.Stalls()) == 1 })
 
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := p.svc.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	err := <-result
-	if err == nil || !errors.Is(err, domain.ErrSinkProcessFailed) {
-		t.Fatalf("a held batch must fail on shutdown so its position is not confirmed, got %v", err)
+	elapsed := time.Since(start)
+	if elapsed > 5*time.Second {
+		t.Fatalf("a held batch must end its wait within 5s, took %s", elapsed)
+	}
+	t.Logf("held-batch shutdown completed in %s (budget 5s)", elapsed)
+	// The design cancels in-flight delivery and the backoff wait immediately,
+	// so expect a large margin; guard against an accidental blocking wait.
+	if elapsed > time.Second {
+		t.Errorf("shutdown of a held batch took %s, expected well under 1s", elapsed)
+	}
+	// The search sink never applied the held batch.
+	if got := p.search.appliedIDs(); len(got) != 0 {
+		t.Errorf("the unconfirmed batch must not be applied on shutdown, got %v", got)
 	}
 	if n := p.parked(t); n != 0 {
 		t.Errorf("shutdown must not park anything, got %d", n)
 	}
+	if stalls := p.svc.Stalls(); len(stalls) != 0 {
+		t.Errorf("stall entries must be cleared on shutdown, got %+v", stalls)
+	}
 }
 
-func TestHoldResumesAtTheFailedPiece(t *testing.T) {
+// TestShutdownWinsOverRecovery: a lane parked in its backoff wait when the
+// stop signal arrives must abandon its batch (never deliver it) rather than
+// resume on the next retry. The sink stays down so the only way the batch
+// could be applied would be for the lane to ignore shutdown.
+func TestShutdownWinsOverRecovery(t *testing.T) {
+	p := newPipeline(t)
+	p.search.setDown(true)
+	p.dispatch(t, 1, batch("0/500"))
+	eventually(t, "the stall", func() bool { return len(p.svc.Stalls()) == 1 })
+
+	// Stop while the sink is still down: the lane is either in a backoff wait
+	// or an in-flight failed attempt; both must unwind without applying.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.svc.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.search.appliedIDs(); len(got) != 0 {
+		t.Errorf("shutdown must win: nothing delivered after Stop, got %v", got)
+	}
+}
+
+func TestLaneResumesAtTheFailedPiece(t *testing.T) {
 	sink := &limitedSink{outageSink: newOutageSink("webhook"), failAt: 2}
 	svc := newTestService(t, CDCServiceConfig{
 		StallBackoffInitial: time.Millisecond,
 		StallBackoffMax:     time.Millisecond,
 	}, sink)
 
-	if err := svc.handleBatch(context.Background(), batch("0/1", "0/2", "0/3")); err != nil {
+	if err := svc.Dispatch(context.Background(), 1, batch("0/1", "0/2", "0/3")); err != nil {
 		t.Fatal(err)
 	}
+	waitFrontier(t, svc, 1)
 	if got, want := sink.appliedIDs(), []string{"0/1", "0/2", "0/3"}; !slices.Equal(got, want) {
 		t.Errorf("applied %v, want %v: pieces already delivered are not posted again", got, want)
 	}

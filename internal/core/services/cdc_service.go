@@ -3,7 +3,6 @@ package services
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -17,10 +16,19 @@ type CDCServiceConfig struct {
 	ParallelSinks  bool
 	ExcludedTables map[string]struct{}
 	// StallBackoffInitial and StallBackoffMax pace the retries of a batch
-	// held for an unavailable sink (defaults 1s and 30s).
+	// held in a sink lane for an unavailable sink (defaults 1s and 30s).
 	StallBackoffInitial time.Duration
 	StallBackoffMax     time.Duration
+	// LaneDepth bounds how many batches one sink lane may buffer (the batch it
+	// is applying plus waiting ones). It caps resident memory during an outage
+	// and is the point at which a stalled sink applies backpressure to reading.
+	LaneDepth int
 }
+
+// defaultLaneDepth keeps a stalled lane's buffered units small and bounded:
+// even a long outage grows no queue beyond this, so memory stays flat while
+// healthy lanes continue.
+const defaultLaneDepth = 8
 
 type cdcService struct {
 	config    CDCServiceConfig
@@ -28,9 +36,21 @@ type cdcService struct {
 	registry  ports.SinkRegistry
 	logger    *slog.Logger
 	stalls    *stalls
-	wg        sync.WaitGroup
 	shutdown  chan struct{}
 	stopOnce  sync.Once
+
+	laneCtx    context.Context
+	laneCancel context.CancelFunc
+	lanes      []*lane
+
+	// Frontier (min applied sequence across lanes) bookkeeping.
+	frontMu    sync.Mutex
+	frontier   uint64
+	applied    []uint64 // per-lane highest applied sequence
+	frontierCh chan uint64
+	// batchSizes maps sequence -> event count for units still in flight, so
+	// the in-flight gauge is decremented as the frontier passes each unit.
+	batchSizes map[uint64]int
 }
 
 type CDCServiceParams struct {
@@ -48,18 +68,26 @@ func NewCDCService(params CDCServiceParams) ports.CDCService {
 	if cfg.StallBackoffMax < cfg.StallBackoffInitial {
 		cfg.StallBackoffMax = max(30*time.Second, cfg.StallBackoffInitial)
 	}
+	if cfg.LaneDepth < 1 {
+		cfg.LaneDepth = defaultLaneDepth
+	}
+	laneCtx, laneCancel := context.WithCancel(context.Background())
 	logger := params.Logger.With(slog.String("component", "cdc_service"))
 	return &cdcService{
-		config:    cfg,
-		walReader: params.WALReader,
-		registry:  params.Registry,
-		logger:    logger,
-		stalls:    newStalls(logger),
-		shutdown:  make(chan struct{}),
+		config:     cfg,
+		walReader:  params.WALReader,
+		registry:   params.Registry,
+		logger:     logger,
+		stalls:     newStalls(logger),
+		shutdown:   make(chan struct{}),
+		laneCtx:    laneCtx,
+		laneCancel: laneCancel,
+		frontierCh: make(chan uint64, 1),
+		batchSizes: make(map[uint64]int),
 	}
 }
 
-// Stalls lists the sinks the pipeline is waiting for.
+// Stalls lists the sinks whose lanes the pipeline is waiting for.
 func (s *cdcService) Stalls() []domain.SinkStall {
 	sinks := s.registry.All()
 	order := make([]string, len(sinks))
@@ -85,6 +113,7 @@ func (s *cdcService) Start(ctx context.Context) error {
 		slog.Bool("parallel_sinks", s.config.ParallelSinks),
 		slog.Int("sink_count", len(sinks)),
 		slog.Any("sinks", sinkNames),
+		slog.Int("lane_depth", s.config.LaneDepth),
 		slog.Int("excluded_table_count", len(excludedTables)),
 		slog.Any("excluded_tables", excludedTables),
 	)
@@ -97,26 +126,187 @@ func (s *cdcService) Start(ctx context.Context) error {
 	s.logger.Info("all sinks initialized", slog.Int("count", len(sinks)))
 	metrics.ActiveSinks.Set(float64(len(sinks)))
 
-	return s.walReader.Start(ctx, s.handleBatch)
+	s.startLanes(sinks)
+
+	return s.walReader.Start(ctx, s)
+}
+
+// startLanes builds one ordered delivery lane per sink. Each lane reports its
+// applied sequence through noteApplied, which recomputes the shared frontier.
+func (s *cdcService) startLanes(sinks []domain.Sink) {
+	s.applied = make([]uint64, len(sinks))
+	s.lanes = make([]*lane, len(sinks))
+	for i, sink := range sinks {
+		idx := i
+		l := newLane(sink, s.config.LaneDepth, s.config, s.logger, s.stalls, s.shutdown, s.laneCtx,
+			func(seq uint64) { s.noteApplied(idx, seq) })
+		s.lanes[i] = l
+		l.start()
+	}
+}
+
+// noteApplied records that lane idx applied through seq and, when the minimum
+// across all lanes advances, publishes the new frontier. Lane workers call it
+// in their own sequence order; taking the min keeps the global frontier
+// gap-free. The channel is capacity 1 and is drained before send, so a slow
+// reader never blocks delivery.
+func (s *cdcService) noteApplied(idx int, seq uint64) {
+	var advanced bool
+	var frontier uint64
+	var settled []uint64
+
+	s.frontMu.Lock()
+	if seq > s.applied[idx] {
+		s.applied[idx] = seq
+	}
+	frontier = s.applied[0]
+	for _, v := range s.applied[1:] {
+		if v < frontier {
+			frontier = v
+		}
+	}
+	if frontier > s.frontier {
+		// Every unit up to frontier is now applied by every lane: retire their
+		// in-flight accounting.
+		for n := s.frontier + 1; n <= frontier; n++ {
+			if size, ok := s.batchSizes[n]; ok {
+				settled = append(settled, n)
+				metrics.InFlightEvents.Sub(float64(size))
+			}
+		}
+		for _, n := range settled {
+			delete(s.batchSizes, n)
+		}
+		s.frontier = frontier
+		advanced = true
+	}
+	s.frontMu.Unlock()
+
+	if advanced {
+		s.publishFrontier(frontier)
+	}
+}
+
+// publishFrontier signals a frontier advance, coalescing with an unread value.
+func (s *cdcService) publishFrontier(frontier uint64) {
+	select {
+	case <-s.frontierCh:
+	default:
+	}
+	s.frontierCh <- frontier
+}
+
+// Frontier exposes the highest sequence every lane has applied.
+func (s *cdcService) Frontier() <-chan uint64 { return s.frontierCh }
+
+// Dispatch admits one ordered unit (dropping excluded tables), accounts its
+// in-flight size and fans it out to every sink lane. The events slice is
+// shared read-only across lanes (no per-sink copy). It returns once every lane
+// has accepted the unit into its bounded queue, or an error when shutdown
+// intervenes; a healthy lane keeps draining even while another lane is
+// stalled. A unit admitted away entirely (excluded tables, or no sinks) is
+// retired at once so the reader's frontier and position confirmation keep
+// moving.
+func (s *cdcService) Dispatch(ctx context.Context, seq uint64, raw []domain.CDCEvent) error {
+	events := s.admit(raw)
+
+	select {
+	case <-s.shutdown:
+		return domain.ErrShuttingDown
+	default:
+	}
+
+	if len(events) > 0 {
+		metrics.BatchSize.Observe(float64(len(events)))
+		metrics.InFlightEvents.Add(float64(len(events)))
+		s.frontMu.Lock()
+		s.batchSizes[seq] = len(events)
+		s.frontMu.Unlock()
+	}
+
+	if len(s.lanes) == 0 {
+		if len(events) > 0 {
+			s.logger.Warn("no sinks registered, events will not be persisted",
+				slog.Int("events", len(events)))
+		}
+		s.retireUnit(seq, len(events))
+		return nil
+	}
+
+	if len(events) == 0 {
+		// Every event was excluded: nothing reaches the lanes, settle at once.
+		s.retireUnit(seq, 0)
+		return nil
+	}
+
+	unit := laneUnit{seq: seq, events: events}
+	for _, lane := range s.lanes {
+		if !lane.offer(ctx, unit) {
+			s.forgetUnit(seq, len(events))
+			return domain.ErrShuttingDown
+		}
+	}
+	return nil
+}
+
+// forgetUnit drops in-flight/bookkeeping for a unit the lanes never accepted.
+func (s *cdcService) forgetUnit(seq uint64, size int) {
+	s.frontMu.Lock()
+	if _, ok := s.batchSizes[seq]; ok {
+		delete(s.batchSizes, seq)
+		metrics.InFlightEvents.Sub(float64(size))
+	}
+	s.frontMu.Unlock()
+}
+
+// retireUnit advances accounting for a unit with no sink work (no sinks, or
+// fully excluded), keeping the frontier and in-flight gauge consistent.
+func (s *cdcService) retireUnit(seq uint64, size int) {
+	var advanced bool
+	var frontier uint64
+	s.frontMu.Lock()
+	if _, ok := s.batchSizes[seq]; ok {
+		delete(s.batchSizes, seq)
+		if size > 0 {
+			metrics.InFlightEvents.Sub(float64(size))
+		}
+	}
+	if seq > s.frontier {
+		s.frontier = seq
+		frontier = seq
+		advanced = true
+	}
+	s.frontMu.Unlock()
+	if advanced {
+		s.publishFrontier(frontier)
+	}
 }
 
 func (s *cdcService) Stop(ctx context.Context) error {
 	s.logger.Info("stopping CDC service")
 	s.stopOnce.Do(func() { close(s.shutdown) })
 
-	s.logger.Debug("waiting for in-flight events to complete")
+	// Cancel any in-flight sink Process and stop lane backoff waits so a held
+	// batch ends within the stop budget instead of sleeping out a backoff.
+	s.laneCancel()
+
 	done := make(chan struct{})
 	go func() {
-		s.wg.Wait()
+		for _, lane := range s.lanes {
+			lane.close()
+		}
 		close(done)
 	}()
 
 	select {
 	case <-done:
-		s.logger.Debug("all in-flight events completed")
+		s.logger.Debug("all in-flight deliveries completed or abandoned")
 	case <-ctx.Done():
-		s.logger.Warn("shutdown timeout exceeded, some events may not have completed")
+		s.logger.Warn("shutdown timeout exceeded, some deliveries may still be finishing")
 	}
+
+	// No sink may be reported as waiting once delivery has stopped.
+	s.stalls.clearAll()
 
 	if err := s.walReader.Stop(ctx); err != nil {
 		s.logger.Error("failed to stop WAL reader", slog.String("error", err.Error()))
@@ -129,53 +319,6 @@ func (s *cdcService) Stop(ctx context.Context) error {
 	}
 
 	s.logger.Info("CDC service stopped")
-	return nil
-}
-
-// handleBatch fans a batch out to all sinks. It returns an error when any
-// sink fails so the WAL reader does not confirm the batch's positions and the
-// events are redelivered after reconnect — sinks must tolerate duplicates
-// (at-least-once delivery).
-func (s *cdcService) handleBatch(ctx context.Context, events []domain.CDCEvent) error {
-	s.wg.Add(1)
-	defer s.wg.Done()
-
-	select {
-	case <-s.shutdown:
-		return domain.ErrShuttingDown
-	default:
-	}
-
-	events = s.admit(events)
-	if len(events) == 0 {
-		return nil
-	}
-
-	metrics.BatchSize.Observe(float64(len(events)))
-	metrics.InFlightEvents.Add(float64(len(events)))
-	defer metrics.InFlightEvents.Sub(float64(len(events)))
-
-	results := s.ProcessBatch(ctx, events)
-
-	var errs []error
-	for _, r := range results {
-		if r.Success {
-			continue
-		}
-		s.logger.Error("sink processing failed",
-			slog.String("sink", r.SinkName),
-			slog.String("error", r.Error.Error()),
-			slog.Int("events", len(events)),
-			slog.String("first_event_id", events[0].ID),
-			slog.String("last_lsn", events[len(events)-1].Metadata.LSN),
-			slog.Duration("duration", r.Duration),
-		)
-		errs = append(errs, fmt.Errorf("sink %s: %w", r.SinkName, r.Error))
-	}
-
-	if len(errs) > 0 {
-		return fmt.Errorf("%w: %w", domain.ErrSinkProcessFailed, errors.Join(errs...))
-	}
 	return nil
 }
 
@@ -218,6 +361,11 @@ func (s *cdcService) admit(events []domain.CDCEvent) []domain.CDCEvent {
 	return kept
 }
 
+// ProcessBatch delivers one batch synchronously to every sink and returns
+// each sink's result. It is the request/response form for direct callers; the
+// streaming path uses per-sink lanes (Dispatch) so an unavailable sink cannot
+// block the others. Each sink is attempted independently, so an outage in one
+// never delays the others.
 func (s *cdcService) ProcessBatch(ctx context.Context, events []domain.CDCEvent) []domain.SinkResult {
 	sinks := s.registry.All()
 	results := make([]domain.SinkResult, len(sinks))
@@ -229,31 +377,23 @@ func (s *cdcService) ProcessBatch(ctx context.Context, events []domain.CDCEvent)
 		return results
 	}
 
-	if s.config.ParallelSinks && len(sinks) > 1 {
-		var wg sync.WaitGroup
-		for i, sink := range sinks {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				results[i] = s.processSink(ctx, sink, events)
-			}()
-		}
-		wg.Wait()
-	} else {
-		for i, sink := range sinks {
-			results[i] = s.processSink(ctx, sink, events)
-		}
+	var wg sync.WaitGroup
+	for i, sink := range sinks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i] = s.processSinkSync(ctx, sink, events)
+		}()
 	}
+	wg.Wait()
 
 	return results
 }
 
-// processSink delivers the batch to one sink. Attempts are bounded by the
-// resilience layer's per-attempt timeout; the stream's keepalives continue
-// while sinks work, so a long delivery cannot time the replication
-// connection out. A sink that is unavailable holds the batch here (see
-// hold) rather than failing it.
-func (s *cdcService) processSink(
+// processSinkSync delivers a batch to one sink, holding it through an
+// unavailable period exactly as a lane would (resuming after a partial apply),
+// but bounded by the passed context rather than a lane's lifecycle.
+func (s *cdcService) processSinkSync(
 	ctx context.Context,
 	sink domain.Sink,
 	events []domain.CDCEvent,
@@ -261,8 +401,8 @@ func (s *cdcService) processSink(
 	start := time.Now()
 	done, err := deliver(ctx, sink, events)
 	if domain.IsUnavailable(err) {
-		err = s.hold(ctx, sink, events[done:], err)
-	} else {
+		err = s.holdSync(ctx, sink, events[done:], err)
+	} else if err == nil {
 		s.stalls.clear(sink.Name())
 	}
 	duration := time.Since(start)
@@ -283,19 +423,10 @@ func (s *cdcService) processSink(
 	}
 }
 
-// hold keeps delivering a batch to a sink that is unavailable, with
-// exponential backoff, until it takes the batch, fails it for a reason that
-// is not about its availability, or the service stops. The stream does not
-// advance meanwhile: its position is confirmed only after every sink took the
-// batch, the replication slot keeps the changes, and the reader keeps the
-// connection alive and stops reading ahead once its small queue is full.
-// Nothing is dead-lettered: a sink that is down is not a bad change.
-//
-// Holding the batch here, instead of failing it and replaying the stream,
-// means the sinks that took it are not sent it again on every retry and the
-// replication connection is not torn down once per attempt. A sink with a
-// smaller delivery unit resumes at the piece that failed.
-func (s *cdcService) hold(
+// holdSync keeps delivering to an unavailable sink with exponential backoff
+// until it takes the remainder, fails for a non-availability reason, or the
+// context ends. Pieces already delivered are not re-sent.
+func (s *cdcService) holdSync(
 	ctx context.Context,
 	sink domain.Sink,
 	events []domain.CDCEvent,
@@ -304,7 +435,7 @@ func (s *cdcService) hold(
 	name := sink.Name()
 	backoff := s.config.StallBackoffInitial
 	for {
-		s.stalls.record(name, err)
+		s.stalls.record(name, 1, err)
 
 		timer := time.NewTimer(backoff)
 		select {
@@ -321,7 +452,9 @@ func (s *cdcService) hold(
 		var done int
 		done, err = deliver(ctx, sink, events)
 		if !domain.IsUnavailable(err) {
-			s.stalls.clear(name)
+			if err == nil {
+				s.stalls.clear(name)
+			}
 			return err
 		}
 		events = events[done:]
@@ -375,3 +508,6 @@ func (s *cdcService) isTableExcluded(schema, table string) bool {
 	_, ok := s.config.ExcludedTables[schema+"."+table]
 	return ok
 }
+
+// Compile-time assertion that the service satisfies the streaming dispatcher.
+var _ ports.BatchDispatcher = (*cdcService)(nil)

@@ -3,6 +3,15 @@ import { z } from 'zod';
 // API responses are validated with zod so a contract drift between the Go
 // server and the dashboard surfaces as a loud error, not silent NaNs.
 
+export const sinkStallSchema = z.object({
+  sink: z.string(),
+  since: z.string(),
+  waiting_for: z.number(),
+  attempts: z.number(),
+  pending_batches: z.number(),
+  error: z.string(),
+});
+
 export const sinkStatsSchema = z.object({
   name: z.string(),
   healthy: z.boolean(),
@@ -15,6 +24,7 @@ export const sinkStatsSchema = z.object({
     .record(z.string(), z.number())
     .nullable()
     .transform((v) => v ?? {}),
+  stalled: sinkStallSchema.optional(),
 });
 
 export const tableStatsSchema = z.object({

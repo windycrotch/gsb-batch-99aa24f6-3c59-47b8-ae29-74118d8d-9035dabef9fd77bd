@@ -24,6 +24,15 @@ type Config struct {
 	SlotRetryTimeout  time.Duration
 	Backfill          BackfillConfig
 	DLQ               DLQConfig
+	// LaneDepth bounds how many batches one sink's delivery lane buffers while
+	// that sink is unavailable, capping resident memory during an outage. Once
+	// full, the stalled lane applies backpressure to reading (keepalives
+	// continue) instead of growing without bound.
+	LaneDepth int
+	// StallBackoffInitial/Max pace retries of a batch held in a sink lane
+	// while that sink is unavailable.
+	StallBackoffInitial time.Duration
+	StallBackoffMax     time.Duration
 	// MaskHMACKey keys the hmac256 mask strategy in sink transforms. Empty
 	// means the strategy is unavailable (configs using it fail at startup).
 	MaskHMACKey string

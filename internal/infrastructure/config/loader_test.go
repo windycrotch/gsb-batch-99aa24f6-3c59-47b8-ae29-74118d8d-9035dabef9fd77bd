@@ -49,6 +49,39 @@ func TestParseTableSet(t *testing.T) {
 	}
 }
 
+func TestLoadLaneAndStallSettings(t *testing.T) {
+	t.Setenv("CDC_LANE_DEPTH", "16")
+	t.Setenv("CDC_STALL_BACKOFF_INITIAL", "250ms")
+	t.Setenv("CDC_STALL_BACKOFF_MAX", "7s")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LaneDepth != 16 {
+		t.Errorf("LaneDepth = %d, want 16", cfg.LaneDepth)
+	}
+	if cfg.StallBackoffInitial != 250*time.Millisecond {
+		t.Errorf("StallBackoffInitial = %v, want 250ms", cfg.StallBackoffInitial)
+	}
+	if cfg.StallBackoffMax != 7*time.Second {
+		t.Errorf("StallBackoffMax = %v, want 7s", cfg.StallBackoffMax)
+	}
+}
+
+func TestLoadLaneSettingsDefault(t *testing.T) {
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LaneDepth <= 0 {
+		t.Errorf("LaneDepth must default to a positive value, got %d", cfg.LaneDepth)
+	}
+	if cfg.StallBackoffInitial <= 0 || cfg.StallBackoffMax < cfg.StallBackoffInitial {
+		t.Errorf("stall backoff defaults invalid: initial=%v max=%v", cfg.StallBackoffInitial, cfg.StallBackoffMax)
+	}
+}
+
 func TestKeyedSinkConfig(t *testing.T) {
 	cfg := KeyedSinkConfig{
 		SyncAll:           false,

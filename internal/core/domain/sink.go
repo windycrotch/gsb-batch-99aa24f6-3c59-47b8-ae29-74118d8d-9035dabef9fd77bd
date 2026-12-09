@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
@@ -33,13 +34,50 @@ type SinkResult struct {
 }
 
 // SinkStall describes a sink the pipeline is waiting for: it was unavailable
-// when a batch reached it, and the stream holds its position until it takes
-// the batch.
+// when a batch reached it. A stall is local to that sink's delivery lane —
+// every other sink keeps receiving new batches — so it also carries how long
+// the wait has lasted and how many batches are queued behind the one blocked.
 type SinkStall struct {
-	Sink     string    `json:"sink"`
-	Since    time.Time `json:"since"`
-	Attempts int       `json:"attempts"`
-	Error    string    `json:"error"`
+	Sink  string    `json:"sink"`
+	Since time.Time `json:"since"`
+	// WaitingFor is how long the sink has been unavailable (filled in at read
+	// time from Since), so the management page shows the current wait rather
+	// than a timestamp it has to age itself.
+	WaitingFor time.Duration `json:"-"`
+	Attempts   int           `json:"attempts"`
+	// PendingBatches is how many batches this sink's lane still has to apply,
+	// including the one it is blocked on.
+	PendingBatches int    `json:"pending_batches"`
+	Error          string `json:"error"`
+}
+
+// MarshalJSON emits WaitingFor in seconds (the unit the dashboard's duration
+// formatter expects) rather than Go's default nanosecond integer.
+func (s SinkStall) MarshalJSON() ([]byte, error) {
+	type alias SinkStall
+	return json.Marshal(struct {
+		alias
+		WaitingForSeconds float64 `json:"waiting_for"`
+	}{
+		alias:             alias(s),
+		WaitingForSeconds: s.WaitingFor.Seconds(),
+	})
+}
+
+// UnmarshalJSON reads waiting_for back as seconds into the duration, the
+// inverse of MarshalJSON.
+func (s *SinkStall) UnmarshalJSON(data []byte) error {
+	type alias SinkStall
+	aux := struct {
+		alias
+		WaitingForSeconds float64 `json:"waiting_for"`
+	}{}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*s = SinkStall(aux.alias)
+	s.WaitingFor = time.Duration(aux.WaitingForSeconds * float64(time.Second))
+	return nil
 }
 
 // BatchLimiter is implemented by sinks whose unit of delivery is smaller than

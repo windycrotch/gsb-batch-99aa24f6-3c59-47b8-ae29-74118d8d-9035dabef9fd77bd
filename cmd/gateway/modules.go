@@ -404,8 +404,11 @@ func newCDCService(
 		Registry:  registry,
 		Logger:    logger,
 		Config: services.CDCServiceConfig{
-			ParallelSinks:  cfg.ParallelSinks,
-			ExcludedTables: excluded,
+			ParallelSinks:       cfg.ParallelSinks,
+			ExcludedTables:      excluded,
+			LaneDepth:           cfg.LaneDepth,
+			StallBackoffInitial: cfg.StallBackoffInitial,
+			StallBackoffMax:     cfg.StallBackoffMax,
 		},
 	})
 }

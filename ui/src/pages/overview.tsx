@@ -97,6 +97,27 @@ const sinkColumns: Array<ColumnDef<typeof features, SinkStats>> = [
       </span>
     ),
   },
+  {
+    id: 'stalled',
+    header: 'Stall',
+    cell: ({ row }) => {
+      const stall = row.original.stalled;
+      if (!stall) {
+        return <span className="text-muted-foreground">–</span>;
+      }
+      return (
+        <span
+          className="inline-flex items-center gap-1.5"
+          title={`${stall.error}\nretries: ${stall.attempts}`}
+        >
+          <CircleX className="text-destructive size-3.5" />
+          <span className="text-destructive font-medium tabular-nums">
+            {formatDuration(stall.waiting_for)} · {formatNumber(stall.pending_batches)} queued
+          </span>
+        </span>
+      );
+    },
+  },
 ];
 
 function InfoRow({ label, value }: { label: string; value: React.ReactNode }) {

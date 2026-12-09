@@ -78,7 +78,7 @@ func NewReader(cfg Config, logger *slog.Logger) *Reader {
 	}
 }
 
-func (r *Reader) Start(ctx context.Context, handler ports.WALBatchHandler) error {
+func (r *Reader) Start(ctx context.Context, driver ports.BatchDriver) error {
 	defer close(r.done)
 	defer r.closeConnection()
 
@@ -131,7 +131,7 @@ func (r *Reader) Start(ctx context.Context, handler ports.WALBatchHandler) error
 		}
 
 		r.logger.Info("WAL streaming started, listening for changes")
-		if err := r.streamLoop(ctx, handler); err != nil {
+		if err := r.streamLoop(ctx, driver); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -362,33 +362,31 @@ func (r *Reader) startReplicationWithRetry(ctx context.Context, startLSN pglogre
 	}
 }
 
-// delivery is one ordered unit of work for the delivery goroutine.
-type delivery struct {
-	events []domain.CDCEvent
-	// ack is confirmed once events are handled (0: nothing to confirm).
-	ack pglogrepl.LSN
-	// watermark, when set, is reported delivered once events are handled.
-	watermark []byte
+// pendingUnit is one ordered item the reader has dispatched but not yet
+// confirmed. Event units carry a sequence the driver reports through its
+// frontier; ack-only units (seq 0, no events) become confirmable once every
+// preceding event unit has settled.
+type pendingUnit struct {
+	seq       uint64
+	ack       pglogrepl.LSN // 0: nothing to confirm
+	watermark []byte        // reported delivered once the frontier reaches seq
 }
 
-// deliveryQueueDepth is how many batches may wait behind the one the sinks
-// are working on. Decoding runs ahead of delivery by at most this much.
-const deliveryQueueDepth = 2
-
-// streamLoop reads the replication stream and hands events to the handler in
-// batches. A batch closes when it reaches MaxBatchEvents, when BatchLinger has
-// passed since its first event, or before a backfill watermark is handled;
+// streamLoop reads the replication stream and dispatches ordered units to the
+// sink driver. A batch closes when it reaches MaxBatchEvents, when BatchLinger
+// has passed since its first event, or before a backfill watermark is handled;
 // under load the socket backlog fills each batch, and when the stream is quiet
 // the linger bounds the added latency. A batch may span transactions and may
 // hold part of a large one.
 //
-// Decoding and delivery overlap: batches go to a delivery goroutine through a
-// small ordered queue, so the next batch is decoded while sinks write the
-// current one. Positions are confirmed by the delivery goroutine only after
-// the batch holding every event before them was handled, so delivery stays
-// at-least-once. This goroutine keeps sole use of the connection and keeps
-// sending keepalives however long the sinks take.
-func (r *Reader) streamLoop(ctx context.Context, handler ports.WALBatchHandler) error {
+// Each unit gets a gap-free sequence number. The driver fans each unit out to
+// independent per-sink lanes: an unavailable sink stalls only its own lane and
+// applies backpressure only when that lane's bounded queue fills, while this
+// goroutine keeps sole use of the connection and keeps sending keepalives.
+// Positions are confirmed only after the frontier reaches the unit carrying
+// them, so every event before a confirmed LSN was applied by every sink and
+// delivery stays at-least-once.
+func (r *Reader) streamLoop(ctx context.Context, driver ports.BatchDriver) error {
 	r.streaming.Store(true)
 	defer r.streaming.Store(false)
 
@@ -413,48 +411,21 @@ func (r *Reader) streamLoop(ctx context.Context, handler ports.WALBatchHandler) 
 		}
 	}
 
-	// --- delivery goroutine ---
-	queue := make(chan delivery, deliveryQueueDepth)
-	failed := make(chan error, 1)
-	var outstanding atomic.Int64 // queued or being delivered
-	var eventsProcessed atomic.Int64
-	deliverCtx, cancelDeliver := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for d := range queue {
-			if len(d.events) > 0 {
-				if err := r.deliver(deliverCtx, handler, d.events); err != nil {
-					failed <- err
-					return
-				}
-				eventsProcessed.Add(int64(len(d.events)))
-			}
-			if d.watermark != nil {
-				r.config.Controller.WatermarkDelivered(d.watermark)
-			}
-			if d.ack > 0 {
-				confirm(d.ack)
-			}
-			outstanding.Add(-1)
-		}
-	}()
-	defer func() {
-		// Batches still queued were never confirmed and are redelivered
-		// after reconnect; drop them and let the one in progress finish.
-		for {
-			select {
-			case <-queue:
-				continue
-			default:
-			}
-			break
-		}
-		close(queue)
-		wg.Wait()
-		cancelDeliver()
-	}()
+	// Frontier bookkeeping. pending holds units in sequence order; nextSeq is
+	// the gap-free sequence of the last event unit dispatched.
+	var (
+		pending     []pendingUnit
+		nextSeq     uint64
+		eventsProcd int64
+		frontierCh  = driver.Frontier()
+	)
+
+	// settle advances confirmation up to the latest frontier by delegating to
+	// the connection-free settlePending helper, which also fires any backfill
+	// watermark riding on a now-confirmed unit.
+	settle := func(frontier uint64) {
+		pending = r.settlePending(pending, frontier, confirm)
+	}
 
 	nextDeadline := time.Now().Add(r.config.StandbyTimeout)
 	keepalive := func() error {
@@ -466,29 +437,27 @@ func (r *Reader) streamLoop(ctx context.Context, handler ports.WALBatchHandler) 
 		return nil
 	}
 
-	// enqueue hands a unit to the delivery goroutine, keeping the
-	// connection alive while the queue is full.
-	enqueue := func(d delivery) error {
-		outstanding.Add(1)
-		for {
-			wait := time.Until(nextDeadline)
-			timer := time.NewTimer(max(wait, 0))
-			select {
-			case queue <- d:
-				timer.Stop()
-				return nil
-			case err := <-failed:
-				timer.Stop()
+	// dispatch hands one unit to the driver and records it as pending. Event
+	// units get a gap-free sequence; an ack-only unit (no events) is queued
+	// without a sequence and settles after every earlier unit. When a stalled
+	// sink lane exerts backpressure (its bounded queue is full), Dispatch
+	// blocks; this wrapper keeps sending PostgreSQL keepalives while it waits,
+	// so however long the outage lasts the replication connection never times
+	// out and the slot keeps the unconfirmed changes.
+	dispatch := func(events []domain.CDCEvent, ack pglogrepl.LSN, watermark []byte) error {
+		u := pendingUnit{ack: ack, watermark: watermark}
+		if len(events) > 0 {
+			nextSeq++
+			u.seq = nextSeq
+			if err := r.dispatchWithKeepalive(ctx, driver, u.seq, events, keepalive, func() time.Time {
+				return nextDeadline
+			}); err != nil {
 				return err
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-				if err := keepalive(); err != nil {
-					return err
-				}
 			}
+			eventsProcd += int64(len(events))
 		}
+		pending = append(pending, u)
+		return nil
 	}
 
 	var (
@@ -501,27 +470,33 @@ func (r *Reader) streamLoop(ctx context.Context, handler ports.WALBatchHandler) 
 		if len(batch) == 0 {
 			return nil
 		}
-		d := delivery{events: batch, ack: pendingAck}
-		// A fresh slice: the delivery goroutine owns the old one.
+		events := batch
+		// A fresh slice: the sink lanes own the old one (shared read-only).
 		batch = nil
 		flushAt = time.Time{}
+		ack := pendingAck
 		pendingAck = 0
-		return enqueue(d)
+		return dispatch(events, ack, nil)
 	}
 
 	for {
+		// Apply any frontier advances before deciding what to do next.
+		select {
+		case frontier := <-frontierCh:
+			settle(frontier)
+		default:
+		}
+
 		select {
 		case <-r.shutdown:
 			r.logger.Info(
 				"shutdown signal received",
-				slog.Int64("events_processed", eventsProcessed.Load()),
+				slog.Int64("events_processed", eventsProcd),
 			)
 			return nil
 		case <-ctx.Done():
-			r.logger.Info("context cancelled", slog.Int64("events_processed", eventsProcessed.Load()))
+			r.logger.Info("context cancelled", slog.Int64("events_processed", eventsProcd))
 			return ctx.Err()
-		case err := <-failed:
-			return err
 		default:
 		}
 
@@ -530,12 +505,6 @@ func (r *Reader) streamLoop(ctx context.Context, handler ports.WALBatchHandler) 
 			if err := flush(); err != nil {
 				return err
 			}
-		}
-		// An ack with no batch to ride on is confirmed once everything
-		// handed over before it is delivered.
-		if pendingAck > 0 && len(batch) == 0 && outstanding.Load() == 0 {
-			confirm(pendingAck)
-			pendingAck = 0
 		}
 
 		if !now.Before(nextDeadline) {
@@ -548,8 +517,9 @@ func (r *Reader) streamLoop(ctx context.Context, handler ports.WALBatchHandler) 
 		if len(batch) > 0 && flushAt.Before(receiveBy) {
 			receiveBy = flushAt
 		}
-		if pendingAck > 0 && len(batch) == 0 {
-			// Come back soon to confirm it once deliveries drain.
+		// Wake promptly when there is something to confirm or a frontier may
+		// advance, while still bounding the wait by the keepalive deadline.
+		if (pendingAck > 0 && len(batch) == 0) || len(pending) > 0 {
 			if soon := now.Add(50 * time.Millisecond); soon.Before(receiveBy) {
 				receiveBy = soon
 			}
@@ -564,6 +534,13 @@ func (r *Reader) streamLoop(ctx context.Context, handler ports.WALBatchHandler) 
 				return ctx.Err()
 			}
 			if pgconn.Timeout(err) {
+				// A timeout may just mean no WAL arrived; still drain a pending
+				// frontier advance before looping.
+				select {
+				case frontier := <-frontierCh:
+					settle(frontier)
+				default:
+				}
 				continue
 			}
 			r.logger.Error("receive message failed", slog.String("error", err.Error()))
@@ -613,20 +590,21 @@ func (r *Reader) streamLoop(ctx context.Context, handler ports.WALBatchHandler) 
 
 		if msg := result.Message; msg != nil && msg.Prefix == WatermarkPrefix && r.config.Controller != nil {
 			// Backfill chunk rows are emitted at the high-watermark position,
-			// queued behind every live event streamed before it. A delivery
-			// error tears the stream down and the coordinator retries the
-			// chunk with fresh watermarks.
+			// dispatched behind every live event streamed before it. If the
+			// stream is torn down before the frontier reaches the watermark,
+			// the coordinator retries the chunk with fresh watermarks.
 			if err := flush(); err != nil {
 				return err
 			}
 			events := r.config.Controller.HandleWatermark(msg.LSN.String(), msg.Content)
 			for start := 0; ; start += maxBatch {
 				end := min(start+maxBatch, len(events))
-				d := delivery{events: events[start:end]}
+				part := events[start:end]
+				var wm []byte
 				if end == len(events) {
-					d.watermark = msg.Content
+					wm = msg.Content
 				}
-				if err := enqueue(d); err != nil {
+				if err := dispatch(part, 0, wm); err != nil {
 					return err
 				}
 				if end == len(events) {
@@ -637,6 +615,15 @@ func (r *Reader) streamLoop(ctx context.Context, handler ports.WALBatchHandler) 
 
 		if result.AckLSN > 0 && result.AckLSN > pendingAck {
 			pendingAck = result.AckLSN
+		}
+		// An ack with no open batch is rideable on a zero-event unit so it can
+		// be confirmed once every earlier unit is applied.
+		if pendingAck > 0 && len(batch) == 0 {
+			ack := pendingAck
+			pendingAck = 0
+			if err := dispatch(nil, ack, nil); err != nil {
+				return err
+			}
 		}
 		if result.ServerWALEnd > 0 {
 			if lag := int64(uint64(result.ServerWALEnd) - r.clientLSN.Load()); lag >= 0 {
@@ -652,17 +639,78 @@ func (r *Reader) streamLoop(ctx context.Context, handler ports.WALBatchHandler) 
 	}
 }
 
-// deliver runs the handler for one batch.
-func (r *Reader) deliver(ctx context.Context, handler ports.WALBatchHandler, events []domain.CDCEvent) error {
-	if err := handler(ctx, events); err != nil {
-		r.logger.Error("handler failed",
-			slog.String("error", err.Error()),
-			slog.Int("events", len(events)),
-			slog.String("first_event_id", events[0].ID),
-		)
-		return fmt.Errorf("handler failed: %w", err)
+// settlePending releases every pending unit the frontier has reached, in
+// order. Event units (seq > 0) are released once the frontier reaches their
+// sequence; an ack-only unit (seq 0) is released as soon as it reaches the
+// head, because every preceding event unit has by then settled. Released
+// watermarks are reported delivered and released LSNs confirmed through the
+// supplied callback. It returns the units still unconfirmed. This is the
+// at-least-once guarantee: a position is confirmed only when every event up to
+// it was applied by every sink lane.
+func (r *Reader) settlePending(pending []pendingUnit, frontier uint64, confirm func(pglogrepl.LSN)) []pendingUnit {
+	for len(pending) > 0 {
+		u := pending[0]
+		if u.seq > frontier {
+			return pending
+		}
+		pending = pending[1:]
+		if u.watermark != nil && r.config.Controller != nil {
+			r.config.Controller.WatermarkDelivered(u.watermark)
+		}
+		if u.ack > 0 {
+			confirm(u.ack)
+		}
 	}
-	return nil
+	return pending
+}
+
+// dispatchWithKeepalive calls driver.Dispatch but keeps the replication
+// connection alive when a stalled sink lane applies backpressure. Dispatch
+// runs on a goroutine; this goroutine services the standby-status deadline
+// until the unit is accepted, the context ends, or a keepalive fails. The
+// driver's own offer() also returns on context cancellation, so shutdown still
+// interrupts the wait promptly.
+func (r *Reader) dispatchWithKeepalive(
+	ctx context.Context,
+	driver ports.BatchDriver,
+	seq uint64,
+	events []domain.CDCEvent,
+	keepalive func() error,
+	deadline func() time.Time,
+) error {
+	accepted := make(chan error, 1)
+	go func() { accepted <- driver.Dispatch(ctx, seq, events) }()
+
+	var result error
+	for {
+		wait := time.Until(deadline())
+		if wait < 0 {
+			wait = 0
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case err := <-accepted:
+			timer.Stop()
+			return err
+		case <-ctx.Done():
+			timer.Stop()
+			result = ctx.Err()
+		case <-r.shutdown:
+			timer.Stop()
+			result = nil
+		case <-timer.C:
+			if err := keepalive(); err != nil {
+				result = err
+			}
+		}
+		// On shutdown/context/keepalive failure the Dispatch goroutine unwinds
+		// through the same cancellation (the driver's offer selects on it);
+		// wait for it so it never leaks, then surface the cause.
+		if result != nil {
+			<-accepted
+			return result
+		}
+	}
 }
 
 func (r *Reader) sendStandbyStatus(ctx context.Context) error {

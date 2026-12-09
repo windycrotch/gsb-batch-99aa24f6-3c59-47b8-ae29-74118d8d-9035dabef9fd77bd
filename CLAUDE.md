@@ -59,27 +59,43 @@ trip the circuit breaker.
 
 Consequences to keep in mind:
 
-- One rule for every sink: a sink that is down stalls the pipeline and loses
-  nothing; only a change the sink rejects is parked. Sink errors are of three
-  kinds (`internal/core/domain/errors.go`): `domain.Permanent` (the data;
-  parked at once), `domain.Unavailable` (the sink; never counted, split or
-  parked) and the rest (transient while the sink is up; parked after
+- One rule for every sink: a sink that is down stalls its own delivery lane
+  and loses nothing; only a change the sink rejects is parked. Sink errors are
+  of three kinds (`internal/core/domain/errors.go`): `domain.Permanent` (the
+  data; parked at once), `domain.Unavailable` (the sink; never counted, split
+  or parked) and the rest (transient while the sink is up; parked after
   CDC_DLQ_THRESHOLD cycles). `domain.IsUnavailable` also recognizes an open
   circuit, a timeout and transport errors; each sink marks its own
   sink-wide failures (5xx, auth, throttling, Redis LOADING/OOM/READONLY,
   NATS disconnected), and the resilience layer marks an unclassified failure
   Unavailable when the sink's health check fails too. Sinks must classify
   new failure modes the same way.
-- An unavailable sink holds the batch inside the CDC service
-  (`cdcService.hold`): retried with backoff (1s to 30s) until the sink takes
-  it, without tearing the stream down, so the sinks that took the batch are
-  not sent it again. The position is shared, so the other sinks wait too.
-  The stall shows in `/readiness` (`stalled_sinks`), `/api/stats`,
-  `cdc_sink_stalled{sink}` and a warning at the start and once a minute.
+- An unavailable sink stalls **only its own delivery lane**, never the whole
+  pipeline. Each sink has an independent, ordered, single-worker lane
+  (`internal/core/services/lane.go`) with a bounded queue (`CDC_LANE_DEPTH`,
+  default 8): while one sink is down its lane holds the batch and retries the
+  not-yet-applied remainder with that lane's own backoff
+  (`CDC_STALL_BACKOFF_INITIAL`/`_MAX`, 1s to 30s), while every healthy lane
+  keeps taking later batches in stream order. A full stalled lane applies
+  backpressure to the WAL reader, which keeps sending standby keepalives, so
+  the replication connection never times out and memory stays bounded by the
+  lane depth rather than the outage length (all lanes share one read-only
+  event slice — no per-sink copies). The WAL reader numbers each unit with a
+  gap-free sequence and confirms a position only once the **frontier** (the
+  smallest sequence applied by every lane) reaches it; after a crash the slot
+  replays unconfirmed units, preserving at-least-once. A partial delivery
+  resumes at the first un-applied event, so sinks that already took part are
+  never re-sent it; two down sinks back off independently. On shutdown every
+  held batch stops within the stop budget and stays unconfirmed (nothing is
+  delivered after Stop), and stalls are cleared. The stall — with how long it
+  has waited and how many batches are queued — shows in `/readiness`
+  (`stalled_sinks`), `/api/stats`, `cdc_sink_stalled{sink}`,
+  `cdc_sink_stall_pending_batches{sink}` and a warning at the start and once a
+  minute.
 - A *poison event* is parked in the Redis dead-letter queue, and triaged via
   GET /dlq, POST /dlq/retry, POST /dlq/discard. The DLQ layer isolates it by
   bisecting the failing batch (halves in order; succeeding halves are
-  delivered), counted against its first event (stable across replays), and
+  delivered), counted against its first event (stable across retries), and
   stops isolating as soon as the sink turns out to be unavailable. A
   full/unreachable DLQ stalls rather than drops. Nothing retries dead
   letters automatically: replaying a parked event can write an older version
@@ -139,8 +155,11 @@ Consequences to keep in mind:
 | CDC_AUTO_CREATE_SLOT | true | Create the replication slot if missing |
 | CDC_AUTO_CREATE_PUBLICATION | true | Create the publication (FOR ALL TABLES) if missing |
 | CDC_STANDBY_TIMEOUT | 10s | Standby message interval |
-| CDC_PARALLEL_SINKS | true | Deliver each batch to all sinks concurrently |
+| CDC_PARALLEL_SINKS | true | Deliver each batch to all sinks concurrently (each sink has its own ordered delivery lane) |
 | CDC_PROCESS_TIMEOUT | 30s | Timeout of one delivery attempt of one batch to one sink |
+| CDC_LANE_DEPTH | 8 | Batches one sink's delivery lane buffers while that sink is unavailable before it applies backpressure to reading |
+| CDC_STALL_BACKOFF_INITIAL | 1s | Initial backoff between retries of a batch held in a stalled sink lane |
+| CDC_STALL_BACKOFF_MAX | 30s | Maximum backoff for a stalled sink lane |
 | CDC_BATCH_MAX_EVENTS | 5000 | Most events handed to the sinks at once |
 | CDC_BATCH_LINGER | 10ms | Longest an event waits for its batch to fill when the stream is quiet |
 | CDC_EXCLUDED_TABLES | - | Comma-separated tables to exclude (e.g., public.migrations,audit_logs) |

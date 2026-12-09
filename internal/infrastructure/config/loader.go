@@ -33,6 +33,12 @@ func Load() (*Config, error) {
 		AutoCreatePub:     getBool("CDC_AUTO_CREATE_PUBLICATION", true),
 		SlotRetryInterval: getDuration("CDC_SLOT_RETRY_INTERVAL", 5*time.Second),
 		SlotRetryTimeout:  getDuration("CDC_SLOT_RETRY_TIMEOUT", 60*time.Second),
+		// Per-sink delivery lanes. A stalled sink buffers at most LaneDepth
+		// batches before applying backpressure to reading, so memory stays flat
+		// however long the outage lasts while healthy sinks keep advancing.
+		LaneDepth:           getInt("CDC_LANE_DEPTH", 8),
+		StallBackoffInitial: getDuration("CDC_STALL_BACKOFF_INITIAL", time.Second),
+		StallBackoffMax:     getDuration("CDC_STALL_BACKOFF_MAX", 30*time.Second),
 		Backfill: BackfillConfig{
 			Mode:       getEnv("CDC_BACKFILL_MODE", "auto"),
 			ChunkSize:  getInt("CDC_BACKFILL_CHUNK_SIZE", 5000),
