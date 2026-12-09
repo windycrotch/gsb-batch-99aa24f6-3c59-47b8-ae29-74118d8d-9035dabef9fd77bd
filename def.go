@@ -7,6 +7,9 @@ const (
 	STInited
 	// STRunning Running
 	STRunning
+	// STStopping is the transitional state while shutdown is in progress:
+	// no new connections are accepted.
+	STStopping
 	// STStop Stop
 	STStop
 )

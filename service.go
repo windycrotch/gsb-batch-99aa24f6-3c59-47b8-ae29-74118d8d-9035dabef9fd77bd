@@ -5,37 +5,49 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// SocketService struct
+// shutdownGrace is the maximum time Stop waits for in-flight sessions,
+// broadcasts and heartbeat goroutines to finish before returning.
+const shutdownGrace = 3 * time.Second
+
+// SocketService is a lightweight TCP long-connection service.
 type SocketService struct {
 	onMessage    func(*Session, *Message)
 	onConnect    func(*Session)
 	onDisconnect func(*Session, error)
-	sessions     *sync.Map
-	hbInterval   time.Duration
-	hbTimeout    time.Duration
-	laddr        string
-	status       int
-	listener     net.Listener
-	stopCh       chan error
+
+	sessions  *sync.Map
+	sessionWg sync.WaitGroup
+
+	hbInterval time.Duration
+	hbTimeout  time.Duration
+	laddr      string
+	status     int32 // one of ST*, accessed atomically
+	listener   net.Listener
+
+	stopMu     sync.Mutex
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	stopReason error
+	servExited chan struct{}
 }
 
 // NewSocketService create a new socket service
 func NewSocketService(laddr string) (*SocketService, error) {
-
 	l, err := net.Listen("tcp", laddr)
-
 	if err != nil {
 		return nil, err
 	}
 
 	s := &SocketService{
 		sessions:   &sync.Map{},
-		stopCh:     make(chan error),
-		hbInterval: 0 * time.Second,
-		hbTimeout:  0 * time.Second,
+		stopCh:     make(chan struct{}),
+		servExited: make(chan struct{}),
+		hbInterval: 0,
+		hbTimeout:  0,
 		laddr:      laddr,
 		status:     STInited,
 		listener:   l,
@@ -59,92 +71,154 @@ func (s *SocketService) RegDisconnectHandler(handler func(*Session, error)) {
 	s.onDisconnect = handler
 }
 
-// Serv Start socket service
-func (s *SocketService) Serv() {
-
-	s.status = STRunning
+// Serv starts accepting and blocks until Stop is called. It returns the
+// shutdown reason (nil for an orderly Stop).
+func (s *SocketService) Serv() error {
+	atomic.StoreInt32(&s.status, STRunning)
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	defer func() {
-		s.status = STStop
-		cancel()
-		s.listener.Close()
+	go s.acceptLoop(ctx)
+
+	<-s.stopCh
+	atomic.StoreInt32(&s.status, STStopping)
+
+	// 1. Stop accepting new connections.
+	_ = s.listener.Close()
+
+	// 2. Close every live session. This unblocks the read/write loops and
+	//    allows in-flight broadcasts to fail fast on those sessions.
+	s.sessions.Range(func(k, v interface{}) bool {
+		v.(*Session).GetConn().Close()
+		return true
+	})
+
+	// 3. Wait for all per-connection goroutines (including heartbeat
+	//    watchers) to finish their cleanup, bounded by the grace period.
+	done := make(chan struct{})
+	go func() {
+		s.sessionWg.Wait()
+		close(done)
 	}()
 
-	go s.acceptHandler(ctx)
-
-	for {
-		select {
-
-		case <-s.stopCh:
-			return
-		}
+	var waitErr error
+	select {
+	case <-done:
+	case <-time.After(shutdownGrace):
+		waitErr = errors.New("shutdown timed out waiting for sessions to terminate")
 	}
+
+	atomic.StoreInt32(&s.status, STStop)
+	close(s.servExited)
+
+	s.stopMu.Lock()
+	reason := s.stopReason
+	s.stopMu.Unlock()
+	if reason != nil {
+		return reason
+	}
+	return waitErr
 }
 
-func (s *SocketService) acceptHandler(ctx context.Context) {
+func (s *SocketService) acceptLoop(ctx context.Context) {
 	for {
 		c, err := s.listener.Accept()
 		if err != nil {
-			s.stopCh <- err
+			// Listener closed by an orderly shutdown: stop quietly.
+			if atomic.LoadInt32(&s.status) != STRunning {
+				return
+			}
+			// Transient accept error: surface it as a shutdown trigger.
+			s.Stop(err.Error())
 			return
 		}
 
+		s.sessionWg.Add(1)
 		go s.connectHandler(ctx, c)
 	}
 }
 
 func (s *SocketService) connectHandler(ctx context.Context, c net.Conn) {
+	defer s.sessionWg.Done()
+
 	conn := NewConn(c, s.hbInterval, s.hbTimeout)
 	session := NewSession(conn)
 	s.sessions.Store(session.GetSessionID(), session)
 
-	connctx, cancel := context.WithCancel(ctx)
-
-	defer func() {
-		cancel()
-		conn.Close()
+	// Removal from the online set happens exactly once here, when the
+	// connection's Done channel fires.
+	go func() {
+		<-conn.Done()
 		s.sessions.Delete(session.GetSessionID())
 	}()
-
-	go conn.readCoroutine(connctx)
-	go conn.writeCoroutine(connctx)
 
 	if s.onConnect != nil {
 		s.onConnect(session)
 	}
 
-	for {
-		select {
-		case err := <-conn.done:
-
-			if s.onDisconnect != nil {
-				s.onDisconnect(session, err)
-			}
-			return
-
-		case msg := <-conn.messageCh:
-			if s.onMessage != nil {
-				s.onMessage(session, msg)
+	// Dispatch decoded inbound business messages until the connection ends.
+	go func() {
+		ch := conn.MessageCh()
+		for {
+			select {
+			case msg := <-ch:
+				if s.onMessage != nil {
+					s.onMessage(session, msg)
+				}
+			case <-conn.Done():
+				return
 			}
 		}
+	}()
+
+	conn.serve(ctx, s.stopCh)
+
+	// conn.serve only returns once the read/write loops have terminated and
+	// the raw socket is closed. Fire the disconnect callback exactly once.
+	if s.onDisconnect != nil {
+		s.onDisconnect(session, conn.Err())
 	}
 }
 
 // GetStatus get socket service status
 func (s *SocketService) GetStatus() int {
-	return s.status
+	return int(atomic.LoadInt32(&s.status))
 }
 
-// Stop stop socket service with reason
+// Addr returns the address the service is listening on. Useful with port 0
+// to discover the ephemeral port assigned by the OS.
+func (s *SocketService) Addr() net.Addr {
+	return s.listener.Addr()
+}
+
+// Stop requests an orderly shutdown. It is safe to call concurrently and
+// multiple times; subsequent calls are no-ops.
 func (s *SocketService) Stop(reason string) {
-	s.stopCh <- errors.New(reason)
+	s.stopOnce.Do(func() {
+		s.stopMu.Lock()
+		s.stopReason = errors.New(reason)
+		s.stopMu.Unlock()
+		close(s.stopCh)
+	})
 }
 
-// SetHeartBeat set heart beat
+// WaitForStop blocks until Serv has completed its shutdown, or timeout.
+// It returns true when the service has fully stopped within the timeout.
+func (s *SocketService) WaitForStop(timeout time.Duration) bool {
+	select {
+	case <-s.servExited:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// SetHeartBeat set heart beat. hbInterval is the period of server->client
+// heartbeat frames; hbTimeout is the idle timeout after which a connection
+// receiving no data at all is declared offline.
 func (s *SocketService) SetHeartBeat(hbInterval time.Duration, hbTimeout time.Duration) error {
-	if s.status == STRunning {
-		return errors.New("Can't set heart beat on service running")
+	if atomic.LoadInt32(&s.status) == STRunning {
+		return errors.New("can't set heart beat on service running")
 	}
 
 	s.hbInterval = hbInterval
@@ -153,7 +227,7 @@ func (s *SocketService) SetHeartBeat(hbInterval time.Duration, hbTimeout time.Du
 	return nil
 }
 
-// GetConnsCount get connect count
+// GetConnsCount get the number of currently online connections.
 func (s *SocketService) GetConnsCount() int {
 	var count int
 	s.sessions.Range(func(k, v interface{}) bool {
@@ -163,25 +237,41 @@ func (s *SocketService) GetConnsCount() int {
 	return count
 }
 
-// Unicast Unicast with session ID
-func (s *SocketService) Unicast(sid string, msg *Message) {
+// Unicast sends a message to one session. It is safe against dead or
+// dying sessions: an unknown session ID or a failed/closed connection simply
+// returns an error instead of panicking or blocking.
+func (s *SocketService) Unicast(sid string, msg *Message) error {
 	v, ok := s.sessions.Load(sid)
-	if ok {
-		session := v.(*Session)
-		err := session.GetConn().SendMessage(msg)
-		if err != nil {
-			return
-		}
+	if !ok {
+		return errSessionNotFound
 	}
+	session := v.(*Session)
+	return session.GetConn().SendMessage(msg)
 }
 
-// Broadcast Broadcast to all connections
-func (s *SocketService) Broadcast(msg *Message) {
+// Broadcast delivers one message to every session that is online at the
+// moment of the call.
+//
+// Guarantees:
+//   - each online session is offered the message exactly once (sync.Map
+//     visits every key once, and a successful SendMessage enqueues exactly
+//     one frame drained by the single writer);
+//   - never blocks: SendMessage is non-blocking and a saturated/dead peer is
+//     disconnected on the spot rather than stalling the range;
+//   - the message is encoded once and shared immutably across sessions.
+func (s *SocketService) Broadcast(msg *Message) error {
+	pkg, err := Encode(msg)
+	if err != nil {
+		return err
+	}
+
+	var firstErr error
 	s.sessions.Range(func(k, v interface{}) bool {
-		s := v.(*Session)
-		if err := s.GetConn().SendMessage(msg); err != nil {
-			// log.Println(err)
+		session := v.(*Session)
+		if err := session.GetConn().sendPacket(pkg); err != nil && firstErr == nil {
+			firstErr = err
 		}
 		return true
 	})
+	return firstErr
 }
