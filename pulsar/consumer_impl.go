@@ -70,6 +70,13 @@ type consumer struct {
 	errorCh       chan error
 	stopDiscovery func()
 
+	// alignMu serializes partition-alignment runs so the background discovery
+	// loop cannot overlap with itself or with Close. closed is set under the
+	// same lock by Close, guaranteeing no partition consumer is created (and
+	// leaked) after shutdown has started.
+	alignMu sync.Mutex
+	closed  bool
+
 	log     log.Logger
 	metrics *internal.LeveledMetrics
 }
@@ -374,108 +381,155 @@ func (c *consumer) runBackgroundPartitionDiscovery(period time.Duration) (cancel
 	}
 }
 
+// internalTopicSubscribeToPartitions aligns the active partition consumers with the
+// topic's current partition set. It runs on every background discovery tick.
+//
+// The alignment is a set-diff against the published consumer snapshot rather than a
+// length comparison, which makes all four topology changes converge without a restart:
+//
+//   - expansion: consumers for the added partition indexes are created and start
+//     dispatching within this discovery cycle.
+//   - contraction: consumers for indexes that disappeared are removed from the
+//     snapshot and then closed so no goroutine, connection or handler is leaked.
+//   - delete-and-recreate with the same partition count: indexes whose partition
+//     topic identity changed are rebuilt, instead of being silently skipped.
+//   - creation failure: every consumer created during this run is released, the
+//     previously published snapshot is left untouched, and the next tick retries.
+//
+// Reads (Receive/Ack/Pause/Resume) keep working throughout because the in-use slice is
+// replaced atomically via copy-on-write and the returned snapshot is treated as
+// immutable.
 func (c *consumer) internalTopicSubscribeToPartitions() error {
 	partitions, err := c.client.TopicPartitions(c.topic)
 	if err != nil {
 		return err
 	}
 
-	newNumPartitions := len(partitions)
+	// Serialize against concurrent discovery ticks and against Close so that two
+	// alignments can never interleave and a closing consumer never races a publish.
+	c.alignMu.Lock()
+	defer c.alignMu.Unlock()
+
+	if c.closed {
+		return newError(ConsumerClosed, "consumer is closed")
+	}
 
 	oldConsumers := c.partitionConsumers()
-	oldNumPartitions := len(oldConsumers)
+	newNumPartitions := len(partitions)
 
-	if oldConsumers != nil {
-		if oldNumPartitions == newNumPartitions {
-			c.log.Debug("Number of partitions in topic has not changed")
-			return nil
-		}
-
-		c.log.WithField("old_partitions", oldNumPartitions).
-			WithField("new_partitions", newNumPartitions).
-			Info("Changed number of partitions in topic")
-	}
-
-	newConsumers := make([]*partitionConsumer, newNumPartitions)
-
-	// When for some reason (eg: forced deletion of sub partition) causes oldNumPartitions> newNumPartitions,
-	// we need to rebuild the cache of new consumers, otherwise the array will be out of bounds.
-	if oldConsumers != nil && oldNumPartitions < newNumPartitions {
-		// Copy over the existing consumer instances
-		for i := 0; i < oldNumPartitions; i++ {
-			newConsumers[i] = oldConsumers[i]
+	// Build the desired snapshot. A partition consumer is reused only when it already
+	// serves the exact same partition topic at that index; anything else is replaced.
+	desired := make([]*partitionConsumer, newNumPartitions)
+	toCreate := make([]int, 0)
+	for idx, partitionTopic := range partitions {
+		if idx < len(oldConsumers) && oldConsumers[idx] != nil && oldConsumers[idx].topic == partitionTopic {
+			desired[idx] = oldConsumers[idx]
+		} else {
+			toCreate = append(toCreate, idx)
 		}
 	}
 
-	type ConsumerError struct {
-		err       error
+	// Nothing to create and the desired set has the same size as the one currently
+	// published: every index was reused, so the partition set is unchanged. A non-empty
+	// old set shrinking to zero still reaches the create/publish/close path below.
+	if len(toCreate) == 0 && newNumPartitions == len(oldConsumers) {
+		c.log.Debug("Partition set has not changed")
+		return nil
+	}
+
+	// Create every missing partition consumer concurrently through the real
+	// newPartitionConsumer path (broker lookup + subscribe + dispatcher resources).
+	type createResult struct {
 		partition int
 		consumer  *partitionConsumer
+		err       error
 	}
-
-	startPartition := oldNumPartitions
-	partitionsToAdd := newNumPartitions - oldNumPartitions
-
-	if partitionsToAdd < 0 {
-		partitionsToAdd = newNumPartitions
-		startPartition = 0
-	}
-
+	resultCh := make(chan createResult, len(toCreate))
 	var wg sync.WaitGroup
-	ch := make(chan ConsumerError, partitionsToAdd)
-	wg.Add(partitionsToAdd)
-
-	for partitionIdx := startPartition; partitionIdx < newNumPartitions; partitionIdx++ {
+	wg.Add(len(toCreate))
+	for _, partitionIdx := range toCreate {
 		partitionTopic := partitions[partitionIdx]
-
 		go func(partitionIdx int, partitionTopic string) {
 			defer wg.Done()
 			opts := newPartitionConsumerOpts(partitionTopic, c.consumerName, partitionIdx, c.options)
-			cons, err := newPartitionConsumer(c, c.client, opts, c.messageCh, c.dlq, c.metrics, false)
-			ch <- ConsumerError{
-				err:       err,
-				partition: partitionIdx,
-				consumer:  cons,
-			}
+			pc, createErr := newPartitionConsumer(c, c.client, opts, c.messageCh, c.dlq, c.metrics, false)
+			resultCh <- createResult{partition: partitionIdx, consumer: pc, err: createErr}
 		}(partitionIdx, partitionTopic)
 	}
+	wg.Wait()
+	close(resultCh)
 
-	go func() {
-		wg.Wait()
-		close(ch)
-	}()
-
-	for ce := range ch {
-		if ce.err != nil {
-			err = ce.err
-		} else {
-			newConsumers[ce.partition] = ce.consumer
+	var createErr error
+	for res := range resultCh {
+		if res.err != nil {
+			createErr = res.err
+			continue
 		}
+		desired[res.partition] = res.consumer
 	}
 
-	if err != nil {
-		// Since there were some failures,
-		// cleanup all the partitions that succeeded in creating the consumer
-		for _, c := range newConsumers {
-			if c != nil {
-				c.Close()
+	if createErr != nil {
+		// Roll back only the consumers created in this run. Reused consumers stay in the
+		// published snapshot and must not be touched, so a failed discovery leaves the
+		// consumer fully functional and the next tick can retry from a clean state.
+		for _, idx := range toCreate {
+			if pc := desired[idx]; pc != nil {
+				pc.Close()
 			}
 		}
-		return err
+		c.log.WithError(createErr).Warn("Failed to align partition consumers; will retry on the next discovery cycle")
+		return createErr
 	}
 
-	c.consumers.Store(append([]*partitionConsumer(nil), newConsumers...))
-	for partitionIdx := startPartition; partitionIdx < newNumPartitions; partitionIdx++ {
-		if c.paused.Load() {
-			newConsumers[partitionIdx].pause()
+	// New partitions must inherit the parent's pause state before they can deliver.
+	// Pause them privately before the snapshot is published so that no dispatcher can
+	// issue permits or emit messages between publication and the Pause() call.
+	paused := c.paused.Load()
+	for _, idx := range toCreate {
+		if paused {
+			desired[idx].pause()
 		}
-		newConsumers[partitionIdx].startDispatcher()
 	}
-	if newNumPartitions < oldNumPartitions {
-		c.metrics.ConsumersPartitions.Set(float64(newNumPartitions))
-	} else {
-		c.metrics.ConsumersPartitions.Add(float64(partitionsToAdd))
+
+	// Publish the complete new snapshot before starting any new dispatcher. Readers that
+	// loaded the old snapshot keep using it; new readers observe all partitions at once.
+	c.consumers.Store(append([]*partitionConsumer(nil), desired...))
+
+	for _, idx := range toCreate {
+		desired[idx].startDispatcher()
 	}
+
+	// Release consumers that no longer map to a partition in the new snapshot. This runs
+	// after publication so in-flight Receive/Ack calls that hold the old snapshot still
+	// reach a live consumer; the swap is what removes them from routing, guaranteeing a
+	// partition is never served by two consumers at once.
+	kept := make(map[*partitionConsumer]struct{}, newNumPartitions)
+	for _, pc := range desired {
+		kept[pc] = struct{}{}
+	}
+	removed := 0
+	var closeWg sync.WaitGroup
+	for _, pc := range oldConsumers {
+		if pc == nil {
+			continue
+		}
+		if _, ok := kept[pc]; ok {
+			continue
+		}
+		removed++
+		closeWg.Add(1)
+		go func(pc *partitionConsumer) {
+			defer closeWg.Done()
+			pc.Close()
+		}(pc)
+	}
+	closeWg.Wait()
+
+	c.metrics.ConsumersPartitions.Set(float64(newNumPartitions))
+	c.log.WithField("partitions", newNumPartitions).
+		WithField("created", len(toCreate)).
+		WithField("removed", removed).
+		Info("Aligned partition consumers with the topic partition set")
 	return nil
 }
 
@@ -749,10 +803,18 @@ func (c *consumer) Close() {
 // race the value.
 func (c *consumer) closeWithCause(err error) {
 	c.closeOnce.Do(func() {
+		// Stop the background discovery loop first, then take the alignment lock. Any
+		// in-flight alignment finishes before we proceed, and no new partition consumer
+		// can be created once closed is set, so every consumer we are about to close is
+		// the complete set and nothing is leaked behind us.
 		c.stopDiscovery()
 
-		var wg sync.WaitGroup
+		c.alignMu.Lock()
+		c.closed = true
 		consumers := c.partitionConsumers()
+		c.alignMu.Unlock()
+
+		var wg sync.WaitGroup
 		for i := range consumers {
 			wg.Add(1)
 			go func(pc *partitionConsumer) {
