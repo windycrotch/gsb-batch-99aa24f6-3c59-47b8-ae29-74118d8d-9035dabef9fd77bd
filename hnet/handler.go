@@ -3,7 +3,6 @@ package hnet
 import (
 	"encoding/hex"
 	"fmt"
-	"math"
 
 	"github.com/hexis-revival/hexagon/common"
 )
@@ -120,27 +119,25 @@ func handleStatusChange(stream *common.IOStream, player *Player) error {
 		return fmt.Errorf("failed to read status change")
 	}
 
-	if player.Stats.Status.Action == ACTION_PLAYING {
-		time := player.Stats.Status.TimeSinceChanged()
-		seconds := math.Min(time.Seconds(), 3600*5)
-
-		// Update user's playtime
-		err := common.UpdatePlaytime(
-			int(player.Info.Id),
-			int(seconds),
-			player.Server.State,
-		)
-
-		if err != nil {
-			player.Logger.Errorf("Failed to update playtime: %s", err)
-		}
-	}
+	// Never trust the user id carried in the packet: the authenticated
+	// session identity is authoritative, so a stale/forged status cannot
+	// publish state under another account.
+	status.UserId = player.Info.Id
 
 	player.LogIncomingPacket(CLIENT_CHANGE_STATUS, status)
-	player.Stats.Status = status
 
-	if player.HasSpectators() {
-		player.Spectators.Broadcast(SERVER_SPECTATE_STATUS_UPDATE, player.Stats.Status)
+	// Apply in chronological order. A late old status is discarded inside
+	// ApplyStatus and must not overwrite the newer state or broadcast.
+	accepted := player.ApplyStatus(status)
+
+	if !accepted {
+		return nil
+	}
+
+	currentStatus := player.CurrentStatus()
+
+	if player.HasSpectators() && currentStatus != nil {
+		player.Spectators.Broadcast(SERVER_SPECTATE_STATUS_UPDATE, currentStatus)
 	}
 
 	return nil
@@ -209,11 +206,18 @@ func handleHasMap(stream *common.IOStream, player *Player) error {
 
 	player.LogIncomingPacket(CLIENT_SPECTATE_HAS_MAP, request)
 
+	host := player.CurrentHost()
+	if host == nil {
+		// The host left or the relationship was cleaned up; there is nobody
+		// to forward the map state to.
+		return nil
+	}
+
 	response := &HasMapResponse{
 		UserId: player.Info.Id,
 		HasMap: request.HasMap,
 	}
-	player.Host.SendPacket(SERVER_SPECTATE_HAS_MAP, response)
+	host.SendPacket(SERVER_SPECTATE_HAS_MAP, response)
 
 	return nil
 }

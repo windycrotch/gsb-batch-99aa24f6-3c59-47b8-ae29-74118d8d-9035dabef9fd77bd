@@ -16,7 +16,13 @@ func (response LoginResponse) Serialize(stream *common.IOStream) {
 	stream.WriteString(response.Username)
 	stream.WriteString(response.Password)
 	stream.WriteU32(response.UserId)
-	response.Client.Serialize(stream)
+
+	if response.Client != nil {
+		response.Client.Serialize(stream)
+	} else {
+		ClientInfo{}.Serialize(stream)
+	}
+
 	stream.WriteString(response.IRCToken)
 }
 
@@ -27,7 +33,12 @@ func (version VersionInfo) Serialize(stream *common.IOStream) {
 }
 
 func (info ClientInfo) Serialize(stream *common.IOStream) {
-	info.Version.Serialize(stream)
+	if info.Version != nil {
+		info.Version.Serialize(stream)
+	} else {
+		VersionInfo{}.Serialize(stream)
+	}
+
 	parts := []string{
 		info.ExecutableHash,
 		strings.Join(info.Adapters, ","),
