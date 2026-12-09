@@ -2,6 +2,7 @@ package ibm
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path"
 	"slices"
@@ -31,7 +32,11 @@ func BuildRegionList(ctx context.Context, d *plugin.QueryData) []map[string]inte
 	// cache matrix
 	cacheKey := "RegionListMatrix"
 	if cachedData, ok := d.ConnectionCache.Get(ctx, cacheKey); ok {
-		return cachedData.([]map[string]interface{})
+		if matrix, ok := cachedData.([]map[string]interface{}); ok {
+			return matrix
+		}
+		plugin.Logger(ctx).Warn("region matrix cache entry has unexpected type; rebuilding", "cache_key", cacheKey, "actual_type", fmt.Sprintf("%T", cachedData))
+		d.ConnectionCache.Delete(ctx, cacheKey)
 	}
 
 	var allRegions []string
@@ -116,7 +121,11 @@ func GetDefaultIBMRegion(ctx context.Context, d *plugin.QueryData) string {
 	// have we already created and cached the service?
 	serviceCacheKey := "GetDefaultIBMRegion"
 	if cachedData, ok := d.ConnectionCache.Get(ctx, serviceCacheKey); ok {
-		return cachedData.(string)
+		if region, ok := cachedData.(string); ok {
+			return region
+		}
+		plugin.Logger(ctx).Warn("default region cache entry has unexpected type; recomputing", "cache_key", serviceCacheKey, "actual_type", fmt.Sprintf("%T", cachedData))
+		d.ConnectionCache.Delete(ctx, serviceCacheKey)
 	}
 	allIBMRegions := Regions()
 

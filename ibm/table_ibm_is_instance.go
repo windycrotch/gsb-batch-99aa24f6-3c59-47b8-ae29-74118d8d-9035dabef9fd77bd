@@ -3,8 +3,10 @@ package ibm
 import (
 	"context"
 
+	"github.com/IBM/go-sdk-core/v5/core"
 	"github.com/IBM/vpc-go-sdk/vpcv1"
 
+	"github.com/turbot/steampipe-plugin-ibm/ibm/inventory"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin/transform"
@@ -56,7 +58,7 @@ func tableIbmIsInstance(ctx context.Context) *plugin.Table {
 			{Name: "zone", Type: proto.ColumnType_JSON, Description: "The zone this virtual server instance resides in."},
 
 			// Standard columns
-			{Name: "region", Type: proto.ColumnType_STRING, Hydrate: plugin.HydrateFunc(getRegion), Description: "The region of this instance."},
+			{Name: "region", Type: proto.ColumnType_STRING, Hydrate: plugin.HydrateFunc(getRegion), Transform: transform.FromValue(), Description: "The region of this instance."},
 			{Name: "title", Type: proto.ColumnType_STRING, Transform: transform.FromField("Name"), Description: resourceInterfaceDescription("title")},
 			{Name: "akas", Type: proto.ColumnType_JSON, Transform: transform.FromField("CRN").Transform(ensureStringArray), Description: resourceInterfaceDescription("akas")},
 			{Name: "tags", Type: proto.ColumnType_JSON, Hydrate: getInstanceTags, Transform: transform.FromValue(), Description: resourceInterfaceDescription("tags")},
@@ -76,9 +78,8 @@ func listIsInstance(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateD
 		return nil, err
 	}
 
-	// Retrieve the list of vpcs for your account.
+	// Retrieve the list of instances for this region.
 	maxResult := int64(100)
-	start := ""
 
 	// Reduce the basic request limit down if the user has only requested a small number of rows
 	limit := d.QueryContext.Limit
@@ -97,27 +98,19 @@ func listIsInstance(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateD
 		opts.SetName(d.EqualsQuals["name"].GetStringValue())
 	}
 
-	for {
-		if start != "" {
-			opts.Start = &start
-		}
-		result, resp, err := conn.ListInstancesWithContext(ctx, opts)
-		if err != nil {
-			plugin.Logger(ctx).Error("ibm_is_instance.listIsInstance", "query_error", err, "resp", resp)
-			return nil, err
-		}
-		for _, i := range result.Instances {
-			d.StreamListItem(ctx, i)
-
-			// Context can be cancelled due to manual cancellation or the limit has been hit
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
+	// Retry/pagination boundary is per region page and never fans back out to
+	// other regions or the account catalog. Exhausted retries fail the region
+	// explicitly via *inventory.RegionError.
+	_, err = inventory.StreamInstancePages(ctx, region, inventory.PolicyFromEnv(),
+		func(ctx context.Context, pageStart string) (*vpcv1.InstanceCollection, *core.DetailedResponse, error) {
+			if pageStart != "" {
+				opts.Start = &pageStart
 			}
-		}
-		start = GetNext(result.Next)
-		if start == "" {
-			break
-		}
+			return conn.ListInstancesWithContext(ctx, opts)
+		}, queryRowSink{d: d})
+	if err != nil {
+		plugin.Logger(ctx).Error("ibm_is_instance.listIsInstance", "query_error", err)
+		return nil, err
 	}
 
 	return nil, nil

@@ -37,7 +37,7 @@ func tableIbmIsNetworkAcl(ctx context.Context) *plugin.Table {
 			{Name: "subnets", Type: proto.ColumnType_JSON, Description: "The subnets to which this network ACL is attached."},
 			{Name: "vpc", Type: proto.ColumnType_JSON, Transform: transform.FromField("VPC"), Description: "he VPC this network ACL is a part of."},
 			// Standard columns
-			{Name: "region", Type: proto.ColumnType_STRING, Hydrate: plugin.HydrateFunc(getRegion), Description: "The region of this subnet."},
+			{Name: "region", Type: proto.ColumnType_STRING, Hydrate: plugin.HydrateFunc(getRegion), Transform: transform.FromValue(), Description: "The region of this subnet."},
 			{Name: "title", Type: proto.ColumnType_STRING, Transform: transform.FromField("Name"), Description: resourceInterfaceDescription("title")},
 			{Name: "akas", Type: proto.ColumnType_JSON, Transform: transform.FromField("CRN").Transform(ensureStringArray), Description: resourceInterfaceDescription("akas")},
 			{Name: "tags", Type: proto.ColumnType_JSON, Hydrate: getNetworkAclTags, Transform: transform.FromValue(), Description: resourceInterfaceDescription("tags")},

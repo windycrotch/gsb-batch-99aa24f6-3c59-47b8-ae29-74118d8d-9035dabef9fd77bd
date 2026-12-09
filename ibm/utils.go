@@ -27,7 +27,11 @@ func configApiKey(ctx context.Context, d *plugin.QueryData) (string, error) {
 	// Load API key from cache
 	cacheKey := "ibm_api_key"
 	if cachedData, ok := d.ConnectionCache.Get(ctx, cacheKey); ok {
-		return cachedData.(string), nil
+		if apiKey, ok := cachedData.(string); ok {
+			return apiKey, nil
+		}
+		plugin.Logger(ctx).Warn("api key cache entry has unexpected type; reloading", "cache_key", cacheKey, "actual_type", fmt.Sprintf("%T", cachedData))
+		d.ConnectionCache.Delete(ctx, cacheKey)
 	}
 
 	// First, prefer the most specific env var
@@ -62,7 +66,11 @@ func connect(ctx context.Context, d *plugin.QueryData) (*session.Session, error)
 	// Load connection from cache, which preserves throttling protection etc
 	cacheKey := "ibm"
 	if cachedData, ok := d.ConnectionCache.Get(ctx, cacheKey); ok {
-		return cachedData.(*session.Session), nil
+		if conn, ok := cachedData.(*session.Session); ok {
+			return conn, nil
+		}
+		plugin.Logger(ctx).Warn("bluemix session cache entry has unexpected type; discarding", "cache_key", cacheKey, "actual_type", fmt.Sprintf("%T", cachedData))
+		d.ConnectionCache.Delete(ctx, cacheKey)
 	}
 
 	apiKey, err := configApiKey(ctx, d)
@@ -171,7 +179,11 @@ func getAccountIdUncached(ctx context.Context, d *plugin.QueryData, _ *plugin.Hy
 
 	// if found in cache, return the result
 	if cachedData, ok := d.ConnectionCache.Get(ctx, cacheKey); ok {
-		return cachedData.(string), nil
+		if accountID, ok := cachedData.(string); ok {
+			return accountID, nil
+		}
+		plugin.Logger(ctx).Warn("account id cache entry has unexpected type; refetching", "cache_key", cacheKey, "actual_type", fmt.Sprintf("%T", cachedData))
+		d.ConnectionCache.Delete(ctx, cacheKey)
 	}
 
 	conn, err := connect(ctx, d)

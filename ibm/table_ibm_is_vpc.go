@@ -5,8 +5,10 @@ import (
 	"net/url"
 	"reflect"
 
+	"github.com/IBM/go-sdk-core/v5/core"
 	"github.com/IBM/vpc-go-sdk/vpcv1"
 
+	"github.com/turbot/steampipe-plugin-ibm/ibm/inventory"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin/transform"
@@ -50,7 +52,7 @@ func tableIbmIsVpc(ctx context.Context) *plugin.Table {
 			{Name: "resource_group", Type: proto.ColumnType_JSON, Description: "The resource group for this VPC."},
 			{Name: "status", Type: proto.ColumnType_STRING, Description: "The status of this VPC."},
 			// Standard columns
-			{Name: "region", Type: proto.ColumnType_STRING, Hydrate: plugin.HydrateFunc(getRegion), Description: "The region of this VPC."},
+			{Name: "region", Type: proto.ColumnType_STRING, Hydrate: plugin.HydrateFunc(getRegion), Transform: transform.FromValue(), Description: "The region of this VPC."},
 			{Name: "title", Type: proto.ColumnType_STRING, Transform: transform.FromField("Name"), Description: resourceInterfaceDescription("title")},
 			{Name: "akas", Type: proto.ColumnType_JSON, Transform: transform.FromField("CRN").Transform(ensureStringArray), Description: resourceInterfaceDescription("akas")},
 			{Name: "tags", Type: proto.ColumnType_JSON, Hydrate: getTags, Transform: transform.FromValue(), Description: resourceInterfaceDescription("tags")},
@@ -84,7 +86,6 @@ func listIsVpc(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) 
 
 	// Retrieve the list of vpcs for your account.
 	maxResult := int64(100)
-	start := ""
 
 	// Reduce the basic request limit down if the user has only requested a small number of rows
 	limit := d.QueryContext.Limit
@@ -116,27 +117,22 @@ func listIsVpc(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) 
 		}
 	}
 
-	for {
-		if start != "" {
-			opts.Start = &start
-		}
-		result, resp, err := conn.ListVpcsWithContext(ctx, opts)
-		if err != nil {
-			plugin.Logger(ctx).Error("ibm_is_vpc.listIsVpc", "query_error", err, "resp", resp)
-			return nil, err
-		}
-		for _, i := range result.Vpcs {
-			d.StreamListItem(ctx, i)
-
-			// Context can be cancelled due to manual cancellation or the limit has been hit
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
+	// Paginate all VPC pages for this matrix region. The retry boundary is
+	// per page and scoped to this region: a throttled region is retried
+	// locally and can never trigger re-fetches of other regions or of the
+	// account service-instance catalog. Exhausted retries return a
+	// *inventory.RegionError which fails the query explicitly instead of
+	// silently streaming an empty region.
+	_, err = inventory.StreamVPCPages(ctx, region, inventory.PolicyFromEnv(),
+		func(ctx context.Context, pageStart string) (*vpcv1.VPCCollection, *core.DetailedResponse, error) {
+			if pageStart != "" {
+				opts.Start = &pageStart
 			}
-		}
-		start = GetNext(result.Next)
-		if start == "" {
-			break
-		}
+			return conn.ListVpcsWithContext(ctx, opts)
+		}, queryRowSink{d: d})
+	if err != nil {
+		plugin.Logger(ctx).Error("ibm_is_vpc.listIsVpc", "query_error", err)
+		return nil, err
 	}
 
 	return nil, nil

@@ -2,9 +2,11 @@ package ibm
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/IBM/ibm-cos-sdk-go/service/s3"
+	"github.com/turbot/steampipe-plugin-ibm/ibm/inventory"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin/transform"
@@ -42,18 +44,42 @@ func tableCosBucket(ctx context.Context) *plugin.Table {
 
 //// LIST FUNCTION
 
+// cosBucketRegion resolves the regional COS client for a bucket: prefer the
+// bucket's own LocationConstraint (trimming the IBM "-smart" suffix), falling
+// back to the matrix region qual when the field is absent. It never
+// dereferences a nil LocationConstraint.
+func cosBucketRegion(d *plugin.QueryData, bucket *s3.BucketExtended) string {
+	if bucket != nil && bucket.LocationConstraint != nil {
+		if loc := strings.TrimSuffix(*bucket.LocationConstraint, "-smart"); loc != "" {
+			return loc
+		}
+	}
+	return d.EqualsQualString("region")
+}
+
 func listBucket(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-	region := GetDefaultIBMRegion(ctx, d)
 	plugin.Logger(ctx).Trace("listBucket")
 
 	serviceType := d.EqualsQualString("service_type")
 
-	// Invalid service type
+	// Invalid service type: the ServiceInstanceList matrix contains one item
+	// per account service instance; only cloud-object-storage instances own
+	// buckets for this table.
 	if serviceType != "cloud-object-storage" {
 		return nil, nil
 	}
 
-	// Create service connection
+	// The matrix item's region (CRN-derived) is the region this COS instance
+	// belongs to. Using GetDefaultIBMRegion here previously sent every matrix
+	// item to the connection's default region, causing whole regions to be
+	// missing and rows to be attributed across regions.
+	region := d.EqualsQualString("region")
+	if region == "" {
+		return nil, fmt.Errorf("ibm_cos_bucket.listBucket: empty matrix region for service_type=%q instance_crn=%q",
+			serviceType, d.EqualsQualString("instance_crn"))
+	}
+
+	// Create service connection (region-scoped, cached with a safe type check)
 	conn, err := cosService(ctx, d, region)
 	if err != nil {
 		plugin.Logger(ctx).Error("ibm_cos_bucket.listBucket", "connection_error", err)
@@ -62,18 +88,16 @@ func listBucket(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData)
 
 	opt := &s3.ListBucketsExtendedInput{}
 
-	data, err := conn.ListBucketsExtended(opt)
+	// Context-aware, retry-bounded extended listing. Retries are local to this
+	// COS region scope; exhaustion returns an explicit RegionError rather than
+	// an empty bucket list.
+	_, err = inventory.StreamCOSBuckets(ctx, region, inventory.PolicyFromEnv(),
+		func(ctx context.Context) (*s3.ListBucketsExtendedOutput, error) {
+			return conn.ListBucketsExtendedWithContext(ctx, opt)
+		}, queryRowSink{d: d})
 	if err != nil {
 		plugin.Logger(ctx).Error("ibm_cos_bucket.listBucket", "query_error", err)
 		return nil, err
-	}
-	for _, i := range data.Buckets {
-		d.StreamListItem(ctx, i)
-
-		// Context can be cancelled due to manual cancellation or the limit has been hit
-		if d.RowsRemaining(ctx) == 0 {
-			return nil, nil
-		}
 	}
 	return nil, nil
 }
@@ -90,7 +114,7 @@ func headBucket(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData)
 	}
 	bucket := h.Item.(*s3.BucketExtended)
 
-	location := strings.TrimSuffix(*bucket.LocationConstraint, "-smart")
+	location := cosBucketRegion(d, bucket)
 	// Create Session
 	conn, err := cosService(ctx, d, location)
 	if err != nil {
@@ -122,7 +146,7 @@ func getBucketLifecycle(ctx context.Context, d *plugin.QueryData, h *plugin.Hydr
 	}
 	bucket := h.Item.(*s3.BucketExtended)
 
-	location := strings.TrimSuffix(*bucket.LocationConstraint, "-smart")
+	location := cosBucketRegion(d, bucket)
 	// Create Session
 	conn, err := cosService(ctx, d, location)
 	if err != nil {
@@ -154,7 +178,7 @@ func getBucketRetention(ctx context.Context, d *plugin.QueryData, h *plugin.Hydr
 	}
 	bucket := h.Item.(*s3.BucketExtended)
 
-	location := strings.TrimSuffix(*bucket.LocationConstraint, "-smart")
+	location := cosBucketRegion(d, bucket)
 	// Create Session
 	conn, err := cosService(ctx, d, location)
 	if err != nil {
@@ -187,7 +211,7 @@ func getBucketVersioning(ctx context.Context, d *plugin.QueryData, h *plugin.Hyd
 	}
 	bucket := h.Item.(*s3.BucketExtended)
 
-	location := strings.TrimSuffix(*bucket.LocationConstraint, "-smart")
+	location := cosBucketRegion(d, bucket)
 
 	// Create Session
 	conn, err := cosService(ctx, d, location)
@@ -222,7 +246,7 @@ func getBucketWebsite(ctx context.Context, d *plugin.QueryData, h *plugin.Hydrat
 	}
 	bucket := h.Item.(*s3.BucketExtended)
 
-	location := strings.TrimSuffix(*bucket.LocationConstraint, "-smart")
+	location := cosBucketRegion(d, bucket)
 
 	// Create Session
 	conn, err := cosService(ctx, d, location)
@@ -256,7 +280,7 @@ func getBucketACL(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateDat
 	}
 	bucket := h.Item.(*s3.BucketExtended)
 
-	location := strings.TrimSuffix(*bucket.LocationConstraint, "-smart")
+	location := cosBucketRegion(d, bucket)
 
 	// Create Session
 	conn, err := cosService(ctx, d, location)
@@ -286,7 +310,7 @@ func getBucketPublicAccessBlockConfiguration(ctx context.Context, d *plugin.Quer
 	}
 	bucket := h.Item.(*s3.BucketExtended)
 
-	location := strings.TrimSuffix(*bucket.LocationConstraint, "-smart")
+	location := cosBucketRegion(d, bucket)
 
 	// Create Session
 	conn, err := cosService(ctx, d, location)
