@@ -1557,11 +1557,17 @@ func (s *Server) handleJoin(client *ClientConn, req proto.JoinRequest) (closeCon
 		return s.rejectBlockedDevice(client)
 	}
 
-	// 暂停期：所有 join 一律回固定标记（原因 joins_paused），判断在协助码查找之前，
-	// 不论协助码对错、对端在不在都只有这一个响应，不给枚举信号；不计失败、不计封禁分。
-	// 仍受 per-IP / 全局 join 限流约束，突发上限以内不断连，超出限流后回同样标记并断开，
-	// 防止暂停窗口内单连接高频刷请求。
-	if s.JoinsPaused() {
+	// 暂停期：所有「新的加入」一律回固定标记（原因 joins_paused），判断在协助码查找
+	// 之前，不论协助码对错、对端在不在都只有这一个响应，不给枚举信号；不计失败、不计
+	// 封禁分。仍受 per-IP / 全局 join 限流约束，突发上限以内不断连，超出限流后回同样
+	// 标记并断开，防止暂停窗口内单连接高频刷请求。
+	//
+	// 唯一例外是「协助端断连去抖窗口内用原码回来」：该码的会话已有 pending 断连槽，
+	// 这是既有配对的恢复而不是新加入。暂停若拦下它，分钟级的升级窗口会让秒级去抖先
+	// 到期、清空 Help 槽并通知 share 对端离开，普通抖动被放大成配对拆毁（见
+	// SessionManager.PendingHelpRejoin）。命中例外时落到下面的正常 JoinSession 路径，
+	// 由它取消去抖计时器并原子接管槽位。
+	if s.JoinsPaused() && !s.sessions.PendingHelpRejoin(code) {
 		rateLimited := (!s.sourceIPLimitsDisabled() && s.joinLimiterPerIP != nil && !s.joinLimiterPerIP.Allow(host)) ||
 			(s.joinLimiterGlobal != nil && !s.joinLimiterGlobal.Allow())
 		s.rejectJoinWithMessage(client, code, joinsPausedReason, proto.ErrJoinUnavailable)

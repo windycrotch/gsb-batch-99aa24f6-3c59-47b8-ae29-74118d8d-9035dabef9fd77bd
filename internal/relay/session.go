@@ -726,6 +726,24 @@ func (sm *SessionManager) JoinSession(code string, help *ClientConn) (*JoinSessi
 	}, nil
 }
 
+// PendingHelpRejoin 报告 code 对应的会话是否正处于协助端断连去抖窗口：上一位 Help
+// 连接刚断开、Help 槽仍保留（指向旧连接）且 pendingHelpID 非空，等待同一配对的协助端
+// 用原码回来——JoinSession 在这个状态下允许新连接接管并取消去抖计时器。
+//
+// 用途：暂停新 join 时区分「去抖窗口内的配对恢复」与「真正的新加入」。升级暂停窗口
+// 通常以分钟计、远长于秒级去抖，若暂停判定把这种重连也一并拦下，去抖回调到期会清空
+// Help 槽并通知 share 对端离开，一次普通抖动就会被升级窗口放大成配对拆毁。暂停只应
+// 拦截后者，故 handleJoin 在暂停分支里先用本方法识别例外。只读，不改变任何状态。
+func (sm *SessionManager) PendingHelpRejoin(code string) bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	session, exists := sm.byCode[code]
+	if !exists || session.closed {
+		return false
+	}
+	return session.Help != nil && session.pendingHelpID != ""
+}
+
 // HelperHost 返回指定协助码当前协助端的来源 IP；不存在或协助端处于待断开（可被顶替）
 // 时返回 ok=false。调用方只用它判断「同源地址再次加入」，不对外暴露。
 func (sm *SessionManager) HelperHost(code string) (string, bool) {
