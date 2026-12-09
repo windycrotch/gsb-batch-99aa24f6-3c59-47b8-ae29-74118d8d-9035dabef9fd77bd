@@ -92,12 +92,27 @@ func safeErrorMessage(err error) string {
 	}
 }
 
-// logRequestFailed logs a final (non-retried) transport-layer failure at
-// ERROR: retry disabled, attempts exhausted, or the failure was otherwise
-// ineligible for retry. err may be the raw transport error or the
-// *StreamError wrapping it; classification and message redaction work
-// either way (see safeErrorMessage).
+// logRequestFailed logs a final (non-retried) failure at ERROR: retry
+// disabled, attempts exhausted, or the failure was otherwise ineligible for
+// retry. err may be the raw transport error or the *StreamError wrapping it;
+// classification and message redaction work either way (see safeErrorMessage).
+// error.type — the closed transport-only classifier enum — is included only
+// for transport failures; a final rate-limit (429) failure carries no
+// error.type, matching the retry-record schema in logRetryScheduled.
 func (c *Client) logRequestFailed(method, path string, err error, d time.Duration) {
+	if !errors.Is(err, ErrTransport) {
+		// For API-response errors (e.g. an exhausted 429) the StreamError's
+		// own Message is the log-safe summary; unwrapping would surface the
+		// JSON-parse cause instead of the API error text.
+		msg := safeErrorMessage(err)
+		var se *StreamError
+		if errors.As(err, &se) && se.Message != "" {
+			msg = se.Message
+		}
+		c.logger.Error("http.request.failed http.request.method=%s url.path=%s error.message=%q duration_ms=%d",
+			method, path, msg, d.Milliseconds())
+		return
+	}
 	c.logger.Error("http.request.failed http.request.method=%s url.path=%s error.type=%s error.message=%q duration_ms=%d",
 		method, path, classifyTransportError(err), safeErrorMessage(err), d.Milliseconds())
 }

@@ -3,10 +3,15 @@ package getstream
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -206,6 +211,144 @@ func TestRetryExhaustionSurfacesLastError(t *testing.T) {
 	err := doGET(c)
 	if !errors.Is(err, ErrRateLimited) || script.calls != 3 {
 		t.Fatalf("want 3 calls ending rate-limited, got calls=%d err=%v", script.calls, err)
+	}
+}
+
+// With retry enabled, exhausting the attempt budget on 429 must emit exactly
+// one ERROR http.request.failed (the final failure), on top of the DEBUG
+// retry records — and the rate-limit ERROR must not carry the transport-only
+// error.type field. With retry disabled a 429 logs no http.request.failed at
+// all (see TestRetryDisabledLoggingMatchesPreRetryBehavior).
+func TestRetryExhausted429EmitsFinalErrorLog(t *testing.T) {
+	rec := &recordingLogger{}
+	script := &scriptedRetryClient{responses: []func() (*http.Response, error){
+		canned(429, `{}`, nil), canned(429, `{}`, nil), canned(429, `{}`, nil),
+	}}
+	c, err := newClient("key", "secret",
+		WithHTTPClient(script), WithLogger(rec),
+		WithRetry(RetryConfig{Enabled: true, MaxAttempts: 3, MaxBackoff: time.Millisecond}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := doGET(c); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("want ErrRateLimited, got %v", err)
+	}
+
+	errCount := 0
+	for _, e := range rec.errs {
+		if !strings.Contains(e, "http.request.failed") {
+			continue
+		}
+		errCount++
+		if strings.Contains(e, "error.type=") {
+			t.Fatalf("rate-limit final failure must not carry error.type: %q", e)
+		}
+	}
+	if errCount != 1 {
+		t.Fatalf("want exactly 1 ERROR http.request.failed, got %d: %v", errCount, rec.errs)
+	}
+
+	debugRetries := 0
+	for _, e := range rec.debug {
+		if strings.Contains(e, "http.request.failed") && strings.Contains(e, "retry.attempt=") {
+			debugRetries++
+		}
+	}
+	if debugRetries != 2 {
+		t.Fatalf("want 2 DEBUG retry records before the final ERROR, got %d: %v", debugRetries, rec.debug)
+	}
+}
+
+// Cancelling the context during the backoff wait must return within ~100ms
+// (generous bound here for CI jitter; the wait itself is 30s) and must not
+// start another attempt.
+func TestRetryBackoffCancelReturnsPromptly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	script := &scriptedRetryClient{responses: []func() (*http.Response, error){
+		canned(429, `{}`, map[string]string{"Retry-After": "30"}),
+		canned(200, `{}`, nil),
+	}}
+	c := newRetryTestClient(t, script, &RetryConfig{Enabled: true, MaxAttempts: 3, MaxBackoff: 30 * time.Second})
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	var out map[string]any
+	_, err := MakeRequest[map[string]any, map[string]any](c, ctx, http.MethodGet, "/api/v2/x", url.Values{}, nil, &out, nil)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("want error after cancel")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("cancel during backoff took %s, want prompt return", elapsed)
+	}
+	if script.calls != 1 {
+		t.Fatalf("no new attempt after cancel: want 1 call, got %d", script.calls)
+	}
+}
+
+// 100 concurrent GETs each hit one 429 then succeed on retry. The backoff
+// waits must not block other goroutines: P95 per-request latency stays well
+// under the 2s budget.
+func TestRetryConcurrent429RecoveryP95(t *testing.T) {
+	var seen sync.Map
+	var total atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		total.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		key := r.URL.Query().Get("client")
+		if _, loaded := seen.LoadOrStore(key, struct{}{}); !loaded {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	c, err := newClient("key", "secret",
+		WithBaseUrl(srv.URL),
+		WithRetry(RetryConfig{Enabled: true, MaxAttempts: 3, MaxBackoff: 100 * time.Millisecond}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 100
+	durations := make([]time.Duration, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			start := time.Now()
+			var out map[string]any
+			q := url.Values{"client": {fmt.Sprintf("%d", i)}}
+			_, errs[i] = MakeRequest[map[string]any, map[string]any](c, context.Background(), http.MethodGet, "/api/v2/x", q, nil, &out, nil)
+			durations[i] = time.Since(start)
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("request %d failed: %v", i, err)
+		}
+	}
+	if got := int(total.Load()); got != 2*n {
+		t.Fatalf("want %d server hits (1x429 + 1x200 per request), got %d", 2*n, got)
+	}
+
+	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+	p95 := durations[int(0.95*float64(n))-1]
+	if p95 > 2*time.Second {
+		t.Fatalf("P95 latency %s exceeds 2s budget", p95)
 	}
 }
 

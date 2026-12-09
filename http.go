@@ -404,6 +404,15 @@ func (c *Client) createMultipartRequest(r *http.Request, data any) (*http.Reques
 		return nil, stackWrap(err, "failed to copy file content")
 	}
 
+	// The body is fully buffered above, so the source file (opened by
+	// getFileContent when only a file name was given) can be closed here
+	// instead of leaking the handle until GC.
+	if closer, ok := fileContent.(io.Closer); ok {
+		if cerr := closer.Close(); cerr != nil {
+			return nil, stackWrap(cerr, "failed to close file")
+		}
+	}
+
 	err = writer.Close()
 	if err != nil {
 		return nil, stackWrap(err, "failed to close multipart writer")
@@ -527,8 +536,11 @@ func MakeRequest[GRequest any, GResponse any](c *Client, ctx context.Context, me
 		if !c.shouldRetry(err, method, attempt) {
 			// Only transport failures ever reached http.request.failed before
 			// retry existed (4xx/5xx, including 429, log via
-			// http.response.received instead) — preserve that split here.
-			if errors.Is(err, ErrTransport) {
+			// http.response.received instead) — preserve that split when
+			// retry is off. With retry on, a final rate-limit failure
+			// (attempts exhausted, unrecoverable, or non-idempotent method)
+			// also logs one ERROR so the exhaustion is visible.
+			if errors.Is(err, ErrTransport) || (c.retry.Enabled && errors.Is(err, ErrRateLimited)) {
 				c.logRequestFailed(method, path, err, time.Since(start))
 			}
 			return result, err
