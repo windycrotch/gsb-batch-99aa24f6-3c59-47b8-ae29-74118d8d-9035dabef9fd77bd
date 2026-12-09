@@ -61,6 +61,10 @@ func (c *FactsEngine) Subscribe() error {
 func (c *FactsEngine) Unsubscribe() error {
 	slog.Info("Unsubscribing agent from the facts engine service", "agentID", c.agentID)
 
+	if c.factsServiceAdapter == nil {
+		return nil
+	}
+
 	err := c.factsServiceAdapter.Unsubscribe()
 	if err != nil {
 		return err
