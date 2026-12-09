@@ -1,0 +1,36 @@
+name: Tests
+
+on:
+  push:
+    branches: [ main, develop, feature/* ]
+  pull_request:
+    branches: [ main, develop ]
+
+jobs:
+    test:
+        name: Test Suite
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v5
+            
+            - name: Set up Go
+              uses: actions/setup-go@v5
+              with:
+                go-version-file: 'go.mod'
+            
+            - name: Download Dependencies
+              run: go mod download
+            
+            - name: Run Tests
+              run: go test -v ./... -v -race -coverprofile=coverage.out
+            
+            - name: Upload Coverage Report
+              uses: codecov/codecov-action@v5
+              with:
+                token: ${{ secrets.CODECOV_TOKEN }}
+                files: coverage.out
+                flags: unittests
+                name: codecov-umbrella
+            

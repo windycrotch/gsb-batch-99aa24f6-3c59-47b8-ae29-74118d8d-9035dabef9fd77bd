@@ -1,0 +1,31 @@
+# Binaries
+expose
+bin/
+*.exe
+*.so
+*.dylib
+
+# Test binary
+*.test
+
+# Go
+*.out
+vendor/
+
+# Config
+.expose/
+.env*
+!.env.example
+.expose.yml
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+
+# Documentation build
+site/
+
+# OS
+.DS_Store
+!assets/mock/**
