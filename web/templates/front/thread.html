@@ -1,0 +1,613 @@
+{{ define "content" }}
+<div class="container forum-container py-3 py-md-4">
+  <nav class="forum-breadcrumb mb-3" aria-label="面包屑导航">
+    <a href="/">首页</a> <span class="mx-1">/</span>
+    <a href="/b/{{ .Thread.Board.Slug }}">{{ .Thread.Board.Name }}</a> <span class="mx-1">/</span>
+    <span>主题正文</span>
+  </nav>
+
+  <div class="row g-3 g-lg-4 align-items-start">
+    <main class="col-lg-9">
+      {{ if .CanModerate }}
+      <section class="forum-mod-bar mb-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div class="d-flex align-items-center gap-2 small fw-semibold">
+          <span class="forum-mod-bar-dot"><i class="bi bi-shield-lock-fill" aria-hidden="true"></i></span>
+          <span>版务治理</span>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-1">
+          <button type="button" class="btn btn-sm {{ if .Thread.IsPinned }}forum-btn-primary{{ else }}forum-btn-ghost{{ end }} py-0 px-2 js-front-mod-thread" data-id="{{ .Thread.ID }}" data-action="toggle_pin">
+            <i class="bi bi-pin-angle me-1"></i>{{ if .Thread.IsPinned }}取消置顶{{ else }}置顶{{ end }}
+          </button>
+          <button type="button" class="btn btn-sm {{ if .Thread.IsDigest }}forum-btn-primary{{ else }}forum-btn-ghost{{ end }} py-0 px-2 js-front-mod-thread" data-id="{{ .Thread.ID }}" data-action="toggle_digest">
+            <i class="bi bi-award me-1"></i>{{ if .Thread.IsDigest }}取消精华{{ else }}设为精华{{ end }}
+          </button>
+          <button type="button" class="btn btn-sm {{ if .Thread.IsLocked }}forum-btn-primary{{ else }}forum-btn-ghost{{ end }} py-0 px-2 js-front-mod-thread" data-id="{{ .Thread.ID }}" data-action="toggle_lock">
+            <i class="bi {{ if .Thread.IsLocked }}bi-unlock{{ else }}bi-lock{{ end }} me-1"></i>{{ if .Thread.IsLocked }}解锁回复{{ else }}锁定回复{{ end }}
+          </button>
+          {{ if .AllBoards }}
+          <div class="dropdown">
+            <button type="button" class="btn btn-sm forum-btn-ghost py-0 px-2 dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false">
+              <i class="bi bi-folder-symlink me-1"></i>移动版块
+            </button>
+            <ul class="dropdown-menu dropdown-menu-end shadow-sm small">
+              {{ range .AllBoards }}
+              {{ if ne .ID $.Thread.BoardID }}
+              <li>
+                <button type="button" class="dropdown-item js-front-mod-thread" data-id="{{ $.Thread.ID }}" data-action="move_board" data-target-slug="{{ .Slug }}" data-target-name="{{ .Name }}">
+                  <i class="bi {{ .Icon }} text-muted me-2"></i>移至「{{ .Name }}」
+                </button>
+              </li>
+              {{ end }}
+              {{ end }}
+            </ul>
+          </div>
+          {{ end }}
+          <button type="button" class="btn btn-sm btn-outline-danger py-0 px-2 js-front-mod-thread" data-id="{{ .Thread.ID }}" data-action="delete" data-title="{{ .Thread.Title }}">
+            <i class="bi bi-trash3 me-1"></i>下架删帖
+          </button>
+        </div>
+      </section>
+      {{ end }}
+
+      <!-- 1楼主题详情主卡片 -->
+      <article class="forum-card forum-thread-article mb-3" id="floor-1">
+        <header class="forum-thread-hero">
+          <div class="forum-thread-title-row">
+            <h1 class="forum-thread-headline">
+              {{- if .Thread.IsLocked }}<span class="forum-thread-lock-chip me-1"><i class="bi bi-lock-fill me-1" aria-hidden="true"></i>已锁定</span>{{ end -}}
+              {{- if gt .Thread.BountyCoins 0 -}}
+                {{- if .Thread.BountyPaid }}<span class="f-badge f-badge-accepted me-1"><i class="bi bi-check-circle-fill me-1" aria-hidden="true"></i>已结悬赏 {{ .Thread.BountyCoins }} 酷币</span>
+                {{- else }}<span class="f-badge f-badge-bounty me-1"><i class="bi bi-coin me-1" aria-hidden="true"></i>悬赏 {{ .Thread.BountyCoins }} 酷币</span>{{ end -}}
+              {{- end -}}
+              <span>{{ .Thread.Title }}</span>
+            </h1>
+            <span class="forum-thread-op-pill">#1楼 · 楼主</span>
+          </div>
+
+          <div class="forum-thread-byline">
+            <a href="/u/{{ .Thread.Author.Username }}" class="forum-thread-author-avatar-wrap js-user-card-trigger" data-username="{{ .Thread.Author.Username }}" aria-haspopup="dialog" aria-label="查看 {{ .Thread.Author.Username }} 的个人信息卡片">
+              <img src="{{ .Thread.Author.AvatarURL }}" alt="" class="forum-thread-author-avatar forum-avatar-img">
+            </a>
+            <div class="forum-thread-author-meta">
+              <div class="forum-thread-author-row">
+                <a href="/u/{{ .Thread.Author.Username }}" class="forum-thread-author-name js-user-card-trigger" data-username="{{ .Thread.Author.Username }}" aria-haspopup="dialog">{{ .Thread.Author.Username }}</a>
+                {{ if .Thread.Author.IsAdmin }}<span class="f-staff-admin"><i class="bi bi-shield-check" aria-hidden="true"></i>管理员</span>{{ else if and .BoardModIDs (index .BoardModIDs .Thread.UserID) }}<span class="f-staff-mod"><i class="bi bi-patch-check-fill" aria-hidden="true"></i>本版版主</span>{{ end }}
+                {{ template "level_badge_compact.html" .Thread.Author }}
+                {{ with .Thread.Author.EquippedAchievementDef }}
+                {{ template "medal_badge.html" . }}
+                {{ end }}
+              </div>
+              <div class="forum-thread-submeta">
+                <span><i class="bi bi-clock me-1" aria-hidden="true"></i>发布于 {{ formatTime .Thread.CreatedAt }}</span>
+                <span class="forum-dot">·</span>
+                <span class="forum-num"><i class="bi bi-eye me-1" aria-hidden="true"></i>{{ .Thread.ViewsCount }} 阅读</span>
+                <span class="forum-dot">·</span>
+                <a href="#replies" class="forum-thread-submeta-link forum-num"><i class="bi bi-chat-dots me-1" aria-hidden="true"></i>{{ .TotalReplies }} 回复</a>
+              </div>
+            </div>
+
+            {{ if .IsAuthor }}
+            <div class="forum-thread-owner-ops">
+              <a href="/t/{{ .Thread.ID }}/edit" class="forum-thread-owner-btn" title="编辑主题"><i class="bi bi-pencil" aria-hidden="true"></i><span>编辑</span></a>
+              <button type="button" class="forum-thread-owner-btn is-danger js-delete-own-thread" data-id="{{ .Thread.ID }}" data-title="{{ .Thread.Title }}" title="删除主题"><i class="bi bi-trash3" aria-hidden="true"></i><span>删除</span></button>
+            </div>
+            {{ end }}
+          </div>
+        </header>
+
+        <div class="forum-thread-stage">
+          {{ if and (gt .Thread.BountyCoins 0) (not .Thread.BountyPaid) }}
+          <div class="forum-bounty-callout mb-4">
+            <div class="forum-bounty-callout-icon"><i class="bi bi-coin" aria-hidden="true"></i></div>
+            <div class="min-w-0 flex-grow-1">
+              <div class="forum-bounty-callout-title">悬赏问答进行中 · 已托管 <strong>{{ .Thread.BountyCoins }} 酷币</strong></div>
+              <div class="forum-bounty-callout-desc">楼主采纳最佳答案后赏金将自动全额发放给答主{{ if gt .SiteConfig.BountyAcceptRep 0 }}，并额外奖励 +{{ .SiteConfig.BountyAcceptRep }} 社区威望{{ end }}。</div>
+            </div>
+            <a href="#replyBox" class="btn btn-sm forum-btn-primary flex-shrink-0">我来解答</a>
+          </div>
+          {{ end }}
+
+          <div class="forum-post-content forum-thread-prose">{{ safeHTML .Thread.ContentHTML }}</div>
+
+          {{ if .Poll }}{{ template "poll_card.html" . }}{{ end }}
+
+          {{ if .Thread.Tags }}
+          <div class="forum-thread-tags" aria-label="主题标签">
+            {{ range .Thread.Tags }}
+            <a href="/?tag={{ . }}" class="forum-thread-tag-chip"><span class="opacity-50">#</span>{{ . }}</a>
+            {{ end }}
+          </div>
+          {{ end }}
+
+          {{ if .Thread.Author.Signature }}
+          <div class="forum-thread-sig">
+            <i class="bi bi-feather forum-thread-sig-mark" aria-hidden="true"></i>
+            <span>{{ .Thread.Author.Signature }}</span>
+          </div>
+          {{ end }}
+        </div>
+
+        <footer class="forum-thread-actionbar">
+          <div class="forum-thread-action-group">
+            <button type="button" id="btnLikeThread" data-thread-id="{{ .Thread.ID }}" aria-pressed="{{ .Liked }}" class="forum-thread-act-btn {{ if .Liked }}is-active{{ end }}">
+              <i class="bi {{ if .Liked }}bi-hand-thumbs-up-fill{{ else }}bi-hand-thumbs-up{{ end }}" aria-hidden="true"></i>
+              <span>赞同</span>
+              <span class="forum-num forum-thread-act-count" id="threadLikeCount">{{ .Thread.LikesCount }}</span>
+            </button>
+
+            <div class="dropdown d-inline-flex">
+              <button type="button" id="btnTipThreadToggle" class="forum-thread-act-btn {{ if gt .Thread.TipsTotal 0 }}is-tipped{{ end }}" data-bs-toggle="dropdown" aria-expanded="false" title="打赏酷币支持作者">
+                <i class="bi bi-coin" aria-hidden="true"></i>
+                <span>打赏</span>
+                <span class="forum-num forum-thread-act-count" id="threadTipCount">{{ .Thread.TipsTotal }}</span>
+              </button>
+              <div class="dropdown-menu forum-reply-tip-popover shadow-sm">
+                <div class="d-flex justify-content-between align-items-center">
+                  <span class="small fw-semibold">打赏楼主 · {{ .Thread.Author.Username }}</span>
+                  <i class="bi bi-coin text-warning" aria-hidden="true"></i>
+                </div>
+                <div class="forum-reply-tip-grid">
+                  <button class="forum-reply-tip-choice js-tip-thread" type="button" data-thread-id="{{ .Thread.ID }}" data-amount="5">+5<span>酷币</span></button>
+                  <button class="forum-reply-tip-choice js-tip-thread" type="button" data-thread-id="{{ .Thread.ID }}" data-amount="10">+10<span>酷币</span></button>
+                  <button class="forum-reply-tip-choice js-tip-thread" type="button" data-thread-id="{{ .Thread.ID }}" data-amount="20">+20<span>酷币</span></button>
+                </div>
+              </div>
+            </div>
+
+            <button type="button" id="btnBookmarkThread" data-thread-id="{{ .Thread.ID }}" aria-pressed="{{ .Bookmarked }}" class="forum-thread-act-btn {{ if .Bookmarked }}is-active{{ end }}">
+              <i class="bi {{ if .Bookmarked }}bi-bookmark-fill{{ else }}bi-bookmark{{ end }}" aria-hidden="true"></i>
+              <span data-bookmark-label>{{ if .Bookmarked }}已收藏{{ else }}收藏{{ end }}</span>
+            </button>
+
+            <button type="button" id="btnShareThread" class="forum-thread-act-btn" title="复制帖子链接">
+              <i class="bi bi-link-45deg" aria-hidden="true"></i>
+              <span class="d-none d-sm-inline">分享</span>
+            </button>
+
+            {{ if and .CurrentUser (not .IsAuthor) }}
+            <button type="button" class="forum-thread-act-btn is-muted js-open-report" data-type="thread" data-id="{{ .Thread.ID }}" data-label="主题《{{ .Thread.Title }}》" title="举报违规内容">
+              <i class="bi bi-flag" aria-hidden="true"></i>
+              <span class="d-none d-md-inline">举报</span>
+            </button>
+            {{ end }}
+          </div>
+
+          <a href="#replyBox" class="btn btn-sm forum-btn-primary forum-thread-reply-cta js-jump-reply">
+            <i class="bi bi-chat-text me-1" aria-hidden="true"></i>参与讨论
+          </a>
+        </footer>
+      </article>
+
+      {{ with index .Ads "thread-inline" }}{{ template "ad_banner" . }}{{ end }}
+
+      <!-- 回复列表 -->
+      <section class="forum-card forum-replies mb-3" id="replies" aria-labelledby="replies-heading">
+        <header class="forum-replies-toolbar">
+          <div class="forum-replies-title-wrap">
+            <h2 class="forum-replies-title" id="replies-heading">
+              全部回复
+              <span class="forum-replies-count">{{ .TotalReplies }}</span>
+            </h2>
+            {{ with .AcceptedReply }}
+            <a href="/t/{{ $.Thread.ID }}?sort={{ if or (eq $.ReplySort "author") (eq $.ReplySort "hot") }}asc{{ else }}{{ $.ReplySort }}{{ end }}&amp;floor={{ .FloorNum }}#floor-{{ .FloorNum }}" class="forum-accepted-anchor" title="定位至已采纳最佳答案楼层">
+              <i class="bi bi-check-circle-fill" aria-hidden="true"></i>
+              <span>最佳答案 #{{ .FloorNum }}楼</span>
+            </a>
+            {{ end }}
+          </div>
+          <div class="forum-replies-filter-seg" role="group" aria-label="回复排序与筛选">
+            <a href="/t/{{ .Thread.ID }}?sort=asc#replies" class="forum-replies-filter-btn {{ if eq .ReplySort "asc" }}active{{ end }}">正序</a>
+            <a href="/t/{{ .Thread.ID }}?sort=desc#replies" class="forum-replies-filter-btn {{ if eq .ReplySort "desc" }}active{{ end }}">倒序</a>
+            <a href="/t/{{ .Thread.ID }}?sort=hot#replies" class="forum-replies-filter-btn {{ if eq .ReplySort "hot" }}active{{ end }}">热门赞同</a>
+            <a href="/t/{{ .Thread.ID }}?sort=author#replies" class="forum-replies-filter-btn {{ if eq .ReplySort "author" }}active{{ end }}">只看楼主</a>
+          </div>
+        </header>
+
+        <div>
+          {{ range .Replies }}
+          <article class="forum-reply-floor" id="floor-{{ .FloorNum }}">
+            <div class="forum-reply-grid">
+              <a href="/u/{{ .Author.Username }}" class="forum-reply-avatar-link js-user-card-trigger" data-username="{{ .Author.Username }}" aria-haspopup="dialog" aria-label="查看 {{ .Author.Username }} 的个人信息卡片">
+                <img src="{{ .Author.AvatarURL }}" alt="" class="forum-reply-avatar forum-avatar-img">
+              </a>
+
+              <div class="forum-reply-main">
+                <header class="forum-reply-head">
+                  <div class="forum-reply-identity">
+                    <a href="/u/{{ .Author.Username }}" class="forum-reply-author js-user-card-trigger" data-username="{{ .Author.Username }}" aria-haspopup="dialog">{{ .Author.Username }}</a>
+                    {{ if .Author.IsAdmin }}<span class="f-staff-admin"><i class="bi bi-shield-check" aria-hidden="true"></i>管理员</span>{{ else if and $.BoardModIDs (index $.BoardModIDs .UserID) }}<span class="f-staff-mod"><i class="bi bi-patch-check-fill" aria-hidden="true"></i>本版版主</span>{{ end }}
+                    {{ if eq .UserID $.Thread.UserID }}<span class="forum-reply-op-badge">楼主</span>{{ end }}
+                    {{ if $.Thread.IsAcceptedReply .ID }}<span class="forum-reply-accepted-badge"><i class="bi bi-check-circle-fill" aria-hidden="true"></i>最佳答案</span>{{ end }}
+                  </div>
+                  <div class="forum-reply-meta-right">
+                    <time class="forum-reply-time" datetime="{{ .CreatedAt.Format "2006-01-02T15:04:05Z07:00" }}">{{ formatTime .CreatedAt }}</time>
+                    <a class="forum-reply-floor-pill {{ if ge .LikesCount 20 }}is-hot{{ end }}" href="#floor-{{ .FloorNum }}" title="本楼固定链接">#{{ .FloorNum }}楼</a>
+                  </div>
+                </header>
+
+                {{ with .QuoteReply }}
+                {{ if .DeletedAt }}
+                <div class="forum-reply-quote is-deleted"><i class="bi bi-slash-circle me-1" aria-hidden="true"></i>引用的 #{{ .FloorNum }}楼 回复已删除</div>
+                {{ else }}
+                <div class="forum-reply-quote">
+                  <div class="forum-reply-quote-head">
+                    <a href="/t/{{ $.Thread.ID }}?sort={{ if or (eq $.ReplySort "author") (eq $.ReplySort "hot") }}asc{{ else }}{{ $.ReplySort }}{{ end }}&amp;floor={{ .FloorNum }}#floor-{{ .FloorNum }}" class="forum-reply-quote-link">
+                      <i class="bi bi-reply-fill" style="transform:scaleX(-1);" aria-hidden="true"></i>
+                      <span>{{ .Author.Username }}</span>
+                      <span class="forum-reply-quote-floor">#{{ .FloorNum }}楼</span>
+                    </a>
+                    <a href="/t/{{ $.Thread.ID }}?sort={{ if or (eq $.ReplySort "author") (eq $.ReplySort "hot") }}asc{{ else }}{{ $.ReplySort }}{{ end }}&amp;floor={{ .FloorNum }}#floor-{{ .FloorNum }}" class="text-muted text-decoration-none small" title="定位至原楼层" aria-label="定位至第 {{ .FloorNum }} 楼">
+                      <i class="bi bi-arrow-up-right" aria-hidden="true"></i>
+                    </a>
+                  </div>
+                  <p class="forum-reply-quote-excerpt">{{ truncate .ContentMD 120 }}</p>
+                </div>
+                {{ end }}
+                {{ end }}
+
+                <div class="forum-post-content forum-reply-body">{{ safeHTML .ContentHTML }}</div>
+
+                <footer class="forum-reply-foot">
+                  <div class="forum-reply-actions-primary">
+                    <button type="button" class="forum-reply-btn {{ if .Liked }}is-liked{{ end }} js-like-reply" data-reply-id="{{ .ID }}" aria-pressed="{{ .Liked }}" aria-label="点赞，{{ .LikesCount }} 个赞" title="点赞">
+                      <i class="bi {{ if .Liked }}bi-hand-thumbs-up-fill{{ else }}bi-hand-thumbs-up{{ end }}" aria-hidden="true"></i>
+                      <span class="forum-num" data-reply-like-label>{{ if gt .LikesCount 0 }}{{ .LikesCount }}{{ else }}赞{{ end }}</span>
+                    </button>
+
+                    <div class="dropdown d-inline-flex">
+                      <button type="button" class="forum-reply-btn {{ if gt .TipsTotal 0 }}has-tips{{ end }}" data-reply-tip-btn data-bs-toggle="dropdown" aria-expanded="false" aria-label="打赏第 {{ .FloorNum }} 楼" title="打赏酷币鼓励答主">
+                        <i class="bi bi-coin" aria-hidden="true"></i>
+                        <span class="forum-num" data-reply-tip-label>{{ if gt .TipsTotal 0 }}{{ .TipsTotal }}{{ else }}打赏{{ end }}</span>
+                      </button>
+                      <div class="dropdown-menu forum-reply-tip-popover shadow-sm">
+                        <div class="d-flex justify-content-between align-items-center">
+                          <span class="small fw-semibold">打赏 #{{ .FloorNum }}楼 · {{ .Author.Username }}</span>
+                          <i class="bi bi-coin text-warning" aria-hidden="true"></i>
+                        </div>
+                        <div class="forum-reply-tip-grid">
+                          <button type="button" class="forum-reply-tip-choice js-tip-reply" data-reply-id="{{ .ID }}" data-amount="5">+5<span>酷币</span></button>
+                          <button type="button" class="forum-reply-tip-choice js-tip-reply" data-reply-id="{{ .ID }}" data-amount="10">+10<span>酷币</span></button>
+                          <button type="button" class="forum-reply-tip-choice js-tip-reply" data-reply-id="{{ .ID }}" data-amount="20">+20<span>酷币</span></button>
+                        </div>
+                        <div class="text-muted mt-2 pt-1 border-top" style="font-size:11px;" data-reply-tip-summary{{ if not .TipsTotal }} hidden{{ end }}>
+                          本楼已累计获赏 <strong class="forum-num" data-reply-tip-total>{{ .TipsTotal }}</strong> 酷币
+                        </div>
+                      </div>
+                    </div>
+
+                    <button type="button" class="forum-reply-btn js-quote-reply" data-reply-id="{{ .ID }}" data-author="{{ .Author.Username }}" data-floor="{{ .FloorNum }}" data-excerpt="{{ truncate .ContentMD 46 }}" aria-label="回复第 {{ .FloorNum }} 楼" title="回复此楼">
+                      <i class="bi bi-reply" aria-hidden="true"></i>
+                      <span>回复</span>
+                    </button>
+                  </div>
+
+                  <div class="forum-reply-actions-secondary">
+                    {{ if and $.IsAuthor (ne .UserID $.Thread.UserID) (not $.Thread.BountyPaid) (not $.Thread.AcceptedReplyID) }}
+                    <button type="button" class="forum-reply-btn forum-reply-accept-quick js-accept-answer" data-thread-id="{{ $.Thread.ID }}" data-reply-id="{{ .ID }}" title="{{ if gt $.Thread.BountyCoins 0 }}采纳并发放 {{ $.Thread.BountyCoins }} 酷币{{ else }}采纳此楼为最佳答案{{ end }}">
+                      <i class="bi bi-check2-circle" aria-hidden="true"></i>
+                      <span>采纳</span>
+                    </button>
+                    {{ end }}
+
+                    <div class="dropdown d-inline-flex">
+                      <button type="button" class="forum-reply-btn px-2" data-bs-toggle="dropdown" aria-expanded="false" aria-label="第 {{ .FloorNum }} 楼更多操作" title="更多操作">
+                        <i class="bi bi-three-dots" aria-hidden="true"></i>
+                      </button>
+                      <ul class="dropdown-menu dropdown-menu-end forum-reply-menu shadow-sm">
+                        {{ if and $.IsAuthor (ne .UserID $.Thread.UserID) (not $.Thread.BountyPaid) }}
+                          {{ if $.Thread.IsAcceptedReply .ID }}
+                          <li><button type="button" class="dropdown-item text-success js-accept-answer" data-thread-id="{{ $.Thread.ID }}" data-reply-id="0"><i class="bi bi-check-circle-fill me-2" aria-hidden="true"></i>取消采纳</button></li>
+                          {{ else }}
+                          <li><button type="button" class="dropdown-item text-success js-accept-answer" data-thread-id="{{ $.Thread.ID }}" data-reply-id="{{ .ID }}"><i class="bi bi-check-circle me-2" aria-hidden="true"></i>{{ if gt $.Thread.BountyCoins 0 }}采纳并发放 {{ $.Thread.BountyCoins }} 酷币{{ else }}采纳为最佳答案{{ end }}</button></li>
+                          {{ end }}
+                          <li><hr class="dropdown-divider my-1"></li>
+                        {{ end }}
+                        {{ if $.CurrentUser }}
+                          {{ if eq $.CurrentUser.ID .UserID }}
+                          <li><button type="button" class="dropdown-item js-edit-own-reply" data-reply-id="{{ .ID }}" data-content="{{ .ContentMD }}"><i class="bi bi-pencil me-2" aria-hidden="true"></i>编辑回复</button></li>
+                          <li><button type="button" class="dropdown-item text-danger js-delete-own-reply" data-reply-id="{{ .ID }}" data-floor="{{ .FloorNum }}"><i class="bi bi-trash3 me-2" aria-hidden="true"></i>删除回复</button></li>
+                          {{ else }}
+                            {{ if $.CanModerate }}
+                            <li><button type="button" class="dropdown-item text-danger js-front-mod-reply" data-reply-id="{{ .ID }}" data-floor="{{ .FloorNum }}"><i class="bi bi-shield-x me-2" aria-hidden="true"></i>版务移除此楼</button></li>
+                            {{ end }}
+                          <li><button type="button" class="dropdown-item js-open-report" data-type="reply" data-id="{{ .ID }}" data-label="#{{ .FloorNum }}楼回复"><i class="bi bi-flag me-2" aria-hidden="true"></i>举报违规</button></li>
+                          {{ end }}
+                        {{ end }}
+                        <li><button type="button" class="dropdown-item js-copy-floor-link" data-floor="{{ .FloorNum }}"><i class="bi bi-link-45deg me-2" aria-hidden="true"></i>复制本楼链接</button></li>
+                      </ul>
+                    </div>
+                  </div>
+                </footer>
+              </div>
+            </div>
+          </article>
+          {{ else }}
+          <div class="text-center py-5 text-muted small">
+            <i class="bi bi-chat-square-dots d-block fs-3 mb-2 opacity-50" aria-hidden="true"></i>
+            暂无回复，来做第一个发言的坛友吧。
+          </div>
+          {{ end }}
+        </div>
+        {{ if gt .TotalReplyPages 1 }}
+        <div class="forum-pager-bar d-flex flex-wrap justify-content-between align-items-center gap-2">
+          <span class="text-muted small">共 <strong>{{ .TotalReplies }}</strong> 条回复 · 第 {{ .ReplyPage }} / {{ .TotalReplyPages }} 页</span>
+          <div class="d-flex flex-wrap align-items-center gap-2">
+            <nav aria-label="回复分页">
+              <ul class="pagination pagination-sm forum-pagination mb-0">
+                <li class="page-item {{ if le .ReplyPage 1 }}disabled{{ end }}"><a class="page-link" href="/t/{{ .Thread.ID }}?sort={{ .ReplySort }}&page={{ sub .ReplyPage 1 }}#replies">上一页</a></li>
+                {{ range pageNumbers .ReplyPage .TotalReplyPages }}
+                  {{ if eq . 0 }}
+                  <li class="page-item disabled"><span class="page-link">…</span></li>
+                  {{ else }}
+                  <li class="page-item {{ if eq . $.ReplyPage }}active{{ end }}"><a class="page-link" href="/t/{{ $.Thread.ID }}?sort={{ $.ReplySort }}&page={{ . }}#replies">{{ . }}</a></li>
+                  {{ end }}
+                {{ end }}
+                <li class="page-item {{ if ge .ReplyPage .TotalReplyPages }}disabled{{ end }}"><a class="page-link" href="/t/{{ .Thread.ID }}?sort={{ .ReplySort }}&page={{ add .ReplyPage 1 }}#replies">下一页</a></li>
+              </ul>
+            </nav>
+            {{ if gt .TotalReplyPages 7 }}
+            <form action="/t/{{ .Thread.ID }}#replies" method="get" class="d-inline-flex align-items-center gap-1">
+              <input type="hidden" name="sort" value="{{ .ReplySort }}">
+              <span class="small text-muted">跳至</span>
+              <input type="number" name="page" min="1" max="{{ .TotalReplyPages }}" value="{{ .ReplyPage }}" class="form-control form-control-sm text-center font-monospace" style="width:62px;" aria-label="跳转回复页码">
+              <button type="submit" class="btn btn-sm forum-btn-ghost py-0 px-2" style="height:28px;">GO</button>
+            </form>
+            {{ end }}
+          </div>
+        </div>
+        {{ end }}
+      </section>
+
+      <!-- 发表回复 -->
+      <section class="forum-card forum-composer-card p-3 p-md-4" id="replyBox">
+        <div class="forum-composer-head">
+          <span class="forum-composer-title"><i class="bi bi-chat-square-text me-1" aria-hidden="true"></i>发表回复</span>
+          {{ if .CurrentUser }}
+          <span class="forum-composer-user">
+            <img src="{{ .CurrentUser.AvatarURL }}" alt="" class="forum-composer-user-avatar forum-avatar-img">
+            <span>{{ .CurrentUser.Username }}</span>
+          </span>
+          {{ end }}
+        </div>
+        <div id="replyQuotePreview" class="forum-composer-quote-bar d-none">
+          <div class="d-flex align-items-center gap-2 min-w-0">
+            <i class="bi bi-reply-fill flex-shrink-0" style="color:var(--f-brand);" aria-hidden="true"></i>
+            <span class="text-truncate" id="replyQuoteText"></span>
+          </div>
+          <button type="button" id="btnClearQuote" class="btn btn-link btn-sm text-muted p-0 text-decoration-none flex-shrink-0">
+            <i class="bi bi-x-lg me-1" aria-hidden="true"></i>取消引用
+          </button>
+        </div>
+        {{ if .Thread.IsLocked }}
+        <div class="forum-composer-empty">
+          <i class="bi bi-lock" aria-hidden="true"></i>
+          <span>该主题已被锁定，暂不接受新回复。</span>
+        </div>
+        {{ else if not .CanReplyInBoard }}
+        <div class="forum-composer-empty">
+          <i class="bi bi-shield-lock" aria-hidden="true"></i>
+          <span>{{ .BoardReplyBlockReason }}</span>
+        </div>
+        {{ else if .CurrentUser }}
+        <form id="replyForm" data-thread-id="{{ .Thread.ID }}" novalidate>
+          {{ template "md_toolbar.html" (dict
+            "ID" "replyTextarea"
+            "PreviewID" "replyPreviewBox"
+            "Scope" "reply"
+            "Rows" 3
+            "Placeholder" "写下你的回复（支持粘贴截图与 @用户名）..."
+            "ThreadID" .Thread.ID
+            "StatusID" "replyDraftHint"
+            "ReplyPreviewClass" true
+          ) }}
+          <div class="d-flex justify-content-between align-items-center mt-2 pt-1">
+            <span class="text-muted" style="font-size:12px;">{{ if gt .SiteConfig.ReplyCoins 0 }}<i class="bi bi-coin text-warning me-1" aria-hidden="true"></i>回复奖励 +{{ .SiteConfig.ReplyCoins }} 酷币{{ end }}</span>
+            <div class="d-flex align-items-center gap-2">
+              <span class="text-muted d-none d-sm-inline" style="font-size:12px;">Ctrl + Enter</span>
+              <button type="submit" class="btn btn-sm forum-btn-primary px-3">发表回复</button>
+            </div>
+          </div>
+        </form>
+        {{ else }}
+        <div class="forum-composer-empty">
+          <span class="text-muted small mb-2">登录后即可参与话题讨论与互动</span>
+          <a href="/auth?redirect=/t/{{ .Thread.ID }}" class="btn btn-sm forum-btn-primary px-3">登录 / 注册</a>
+        </div>
+        {{ end }}
+      </section>
+    </main>
+
+    <aside class="col-lg-3 d-flex flex-column gap-3 forum-thread-aside">
+      <!-- 作者封面名片卡 -->
+      <div class="forum-card forum-author-spotlight">
+        <div class="forum-author-spotlight-cover" style="background-image:url('{{ .Thread.Author.CoverURL }}');background-position:center {{ .Thread.Author.SafeCoverPosY }}%;"></div>
+        <div class="forum-author-spotlight-body">
+          <div class="forum-author-spotlight-top">
+            <a href="/u/{{ .Thread.Author.Username }}" class="d-inline-block">
+              <img src="{{ .Thread.Author.AvatarURL }}" alt="{{ .Thread.Author.Username }}" class="forum-author-spotlight-avatar forum-avatar-img">
+            </a>
+            <span class="forum-user-card-no">No.{{ .Thread.Author.ID }}</span>
+          </div>
+          <a href="/u/{{ .Thread.Author.Username }}" class="forum-author-spotlight-name">{{ .Thread.Author.Username }}</a>
+          <div class="mt-1 d-flex align-items-center gap-1 flex-wrap">
+            
+            {{ template "level_badge.html" .Thread.Author }}
+            {{ with .Thread.Author.EquippedAchievementDef }}
+            {{ template "medal_badge.html" . }}
+            {{ end }}
+          </div>
+          {{ if .Thread.Author.Bio }}
+          <p class="forum-author-spotlight-bio">{{ .Thread.Author.Bio }}</p>
+          {{ else }}
+          <p class="forum-author-spotlight-bio is-empty">这位楼主很专注，暂未留下个人简介。</p>
+          {{ end }}
+
+          <div class="forum-author-spotlight-stats">
+            <div>
+              <div class="forum-author-stat-val">{{ .AuthorThreadsCount }}</div>
+              <div class="forum-author-stat-lbl">主题</div>
+            </div>
+            <div>
+              <div class="forum-author-stat-val" data-card-followers="{{ .Thread.Author.Username }}">{{ .AuthorFollowersCount }}</div>
+              <div class="forum-author-stat-lbl">粉丝</div>
+            </div>
+            <div>
+              <div class="forum-author-stat-val">{{ .Thread.Author.Reputation }}</div>
+              <div class="forum-author-stat-lbl">威望</div>
+            </div>
+          </div>
+
+          <div class="d-flex gap-2 mt-3">
+            {{ if and .CurrentUser (not .IsAuthor) }}
+            <button type="button" class="btn btn-sm {{ if .IsFollowingAuthor }}forum-btn-primary{{ else }}forum-btn-ghost{{ end }} flex-grow-1 js-follow-user" data-username="{{ .Thread.Author.Username }}">
+              {{ if .IsFollowingAuthor }}<i class="bi bi-check2 me-1"></i>已关注{{ else }}<i class="bi bi-plus me-1"></i>关注{{ end }}
+            </button>
+            <a href="/notifications?tab=messages&to={{ .Thread.Author.Username }}" class="btn btn-sm forum-btn-ghost flex-grow-1">发私信</a>
+            {{ else if .IsAuthor }}
+            <a href="/u/{{ .Thread.Author.Username }}" class="btn btn-sm forum-btn-ghost flex-grow-1">我的主页</a>
+            <a href="/t/{{ .Thread.ID }}/edit" class="btn btn-sm forum-btn-primary flex-grow-1">编辑本帖</a>
+            {{ else }}
+            <a href="/u/{{ .Thread.Author.Username }}" class="btn btn-sm forum-btn-ghost flex-grow-1">查看主页</a>
+            <a href="/auth?redirect=/t/{{ .Thread.ID }}" class="btn btn-sm forum-btn-primary flex-grow-1">关注作者</a>
+            {{ end }}
+          </div>
+        </div>
+      </div>
+
+      <!-- 所属版块速览卡 -->
+      <div class="forum-card forum-board-mini-card p-3">
+        <div class="d-flex align-items-center gap-2 mb-2">
+          <span class="forum-node-icon {{ if .Thread.Board.Tone }}{{ .Thread.Board.Tone }}{{ else }}node-teal{{ end }}" style="width:32px;height:32px;font-size:15px;">
+            <i class="bi {{ if .Thread.Board.Icon }}{{ .Thread.Board.Icon }}{{ else }}bi-chat-square-text{{ end }}" aria-hidden="true"></i>
+          </span>
+          <div class="min-w-0 flex-grow-1">
+            <a href="/b/{{ .Thread.Board.Slug }}" class="fw-semibold small d-block text-truncate">{{ .Thread.Board.Name }}</a>
+            <div class="text-muted" style="font-size:11.5px;">共 <span class="forum-num">{{ .Thread.Board.TopicsCount }}</span> 篇讨论主题</div>
+          </div>
+          <a href="/b/{{ .Thread.Board.Slug }}" class="btn btn-sm forum-btn-ghost py-0 px-2" style="height:26px;line-height:24px;font-size:12px;">进入</a>
+        </div>
+        {{ if .Thread.Board.Description }}
+        <div class="text-muted" style="font-size:12px;line-height:1.55;">{{ .Thread.Board.Description }}</div>
+        {{ end }}
+      </div>
+
+      <!-- 同版块其他主题 -->
+      <div class="forum-card">
+        <div class="forum-card-header d-flex justify-content-between align-items-center">
+          <span class="fw-semibold">同版块其他主题</span>
+          <a href="/b/{{ .Thread.Board.Slug }}" class="text-muted text-decoration-none" style="font-size:12px;">更多 <i class="bi bi-chevron-right" aria-hidden="true"></i></a>
+        </div>
+        <ul class="forum-related-list list-unstyled mb-0">
+          {{ $shown := 0 }}
+          {{ range $t := .RelatedThreads }}
+            {{ if ne $t.ID $.Thread.ID }}
+            {{ $shown = add $shown 1 }}
+            <li>
+              <a href="/t/{{ $t.ID }}" class="forum-related-item">
+                <span class="forum-related-title">{{ $t.Title }}</span>
+                <span class="forum-related-meta forum-num"><i class="bi bi-chat-dots me-1" aria-hidden="true"></i>{{ $t.RepliesCount }}</span>
+              </a>
+            </li>
+            {{ end }}
+          {{ end }}
+          {{ if eq $shown 0 }}
+          <li class="p-3 text-center text-muted small">暂无同版块其他主题</li>
+          {{ end }}
+        </ul>
+      </div>
+
+      {{ with index .Ads "sidebar-card" }}{{ template "ad_card" . }}{{ end }}
+    </aside>
+  </div>
+</div>
+
+<!-- 举报内容 Bootstrap Modal -->
+<div class="modal fade" id="forumReportModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content forum-modal">
+      <div class="modal-header py-2">
+        <h6 class="modal-title fw-bold"><i class="bi bi-flag-fill text-danger me-1"></i>举报违规内容</h6>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+      </div>
+      <form id="forumReportForm">
+        <input type="hidden" id="reportTargetType">
+        <input type="hidden" id="reportTargetId">
+        <div class="modal-body">
+          <div class="small text-muted mb-3">举报对象：<strong id="reportTargetLabel" class="text-body"></strong></div>
+          <div class="mb-3">
+            <label for="reportReasonSelect" class="form-label small fw-medium mb-1">举报原因</label>
+            <select id="reportReasonSelect" class="form-select form-select-sm" required>
+              <option value="垃圾广告 / 刷屏灌水">垃圾广告 / 刷屏灌水</option>
+              <option value="人身攻击 / 不友善言论">人身攻击 / 不友善言论</option>
+              <option value="涉嫌违规 / 违法不良信息">涉嫌违规 / 违法不良信息</option>
+              <option value="虚假交易 / 欺诈风险">虚假交易 / 欺诈风险</option>
+              <option value="其他原因">其他原因</option>
+            </select>
+          </div>
+          <div class="mb-1">
+            <label for="reportDetailInput" class="form-label small fw-medium mb-1">补充说明（选填，最多 300 字）</label>
+            <textarea id="reportDetailInput" class="form-control form-control-sm" rows="3" maxlength="300" placeholder="可说明具体违规点，方便版主快速核实..."></textarea>
+          </div>
+        </div>
+        <div class="modal-footer py-2">
+          <button type="button" class="btn btn-sm forum-btn-ghost" data-bs-dismiss="modal">取消</button>
+          <button type="submit" class="btn btn-sm btn-danger">提交举报</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- 编辑回复 Bootstrap Modal -->
+<div class="modal fade" id="editReplyModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-lg">
+    <div class="modal-content forum-modal">
+      <div class="modal-header py-2">
+        <h6 class="modal-title fw-bold"><i class="bi bi-pencil-square text-primary me-1"></i>编辑我的回复</h6>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+      </div>
+      <form id="editReplyForm" novalidate>
+        <input type="hidden" id="editReplyId">
+        <div class="modal-body">
+          {{ template "md_toolbar.html" (dict
+            "ID" "editReplyContent"
+            "PreviewID" "editReplyPreviewBox"
+            "Scope" "reply"
+            "Rows" 5
+            "Placeholder" "编辑回复内容..."
+            "ThreadID" .Thread.ID
+            "ReplyPreviewClass" true
+          ) }}
+        </div>
+        <div class="modal-footer py-2 justify-content-between">
+          <span class="text-muted d-none d-sm-inline" style="font-size:12px;">Ctrl + Enter 保存</span>
+          <div class="d-flex gap-2 ms-auto">
+            <button type="button" class="btn btn-sm forum-btn-ghost" data-bs-dismiss="modal">取消</button>
+            <button type="submit" class="btn btn-sm forum-btn-primary">保存修改</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- 图片灯箱大图预览 Modal -->
+<div class="modal fade" id="forumLightboxModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-xl">
+    <div class="modal-content bg-transparent border-0 shadow-none">
+      <div class="d-flex justify-content-between align-items-center gap-2 mb-2">
+        <span id="lightboxCounter" class="badge text-bg-dark bg-opacity-75 font-monospace d-none"></span>
+        <div class="d-flex justify-content-end gap-2 ms-auto">
+          <a id="lightboxOrigLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-dark bg-opacity-75"><i class="bi bi-box-arrow-up-right me-1"></i>查看原图</a>
+          <button type="button" class="btn btn-sm btn-dark bg-opacity-75" data-bs-dismiss="modal" aria-label="关闭预览"><i class="bi bi-x-lg"></i></button>
+        </div>
+      </div>
+      <div class="position-relative text-center">
+        <button type="button" id="lightboxPrevBtn" class="forum-lb-nav forum-lb-prev d-none" aria-label="上一张"><i class="bi bi-chevron-left"></i></button>
+        <img id="lightboxImg" src="" alt="图片预览" class="img-fluid rounded shadow-lg" style="max-height:82vh;object-fit:contain;">
+        <button type="button" id="lightboxNextBtn" class="forum-lb-nav forum-lb-next d-none" aria-label="下一张"><i class="bi bi-chevron-right"></i></button>
+      </div>
+    </div>
+  </div>
+</div>
+{{ end }}

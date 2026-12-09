@@ -1,0 +1,116 @@
+{{ define "content" }}
+<div class="container forum-container forum-admin-shell py-3 py-md-4">
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div>
+      <h1 class="h6 fw-bold mb-0">{{ .SiteName }} · 后台管理</h1>
+      <div class="text-muted" style="font-size:11.5px;">当前账号：<strong>{{ .CurrentUser.Username }}</strong>{{ if .CurrentUser.IsAdmin }}（管理员）{{ end }}</div>
+    </div>
+    <div class="d-flex align-items-center gap-2">
+      {{ if gt .PendingReports 0 }}
+      <a href="/admin/reports?status=pending" class="btn btn-sm btn-outline-danger">
+        <i class="bi bi-flag-fill me-1"></i>待审举报 <span class="forum-num fw-bold">{{ .PendingReports }}</span>
+      </a>
+      {{ end }}
+      <button type="button" class="btn btn-sm forum-btn-ghost d-lg-none" data-bs-toggle="collapse" data-bs-target="#adminSideCollapse" aria-expanded="false">
+        <i class="bi bi-list me-1"></i>菜单
+      </button>
+      <a href="/" class="btn btn-sm forum-btn-ghost"><i class="bi bi-box-arrow-up-right me-1"></i>返回前台</a>
+    </div>
+  </div>
+
+  <div class="row g-3 align-items-start">
+    <!-- 左侧分组权限自适应导航（桌面端吸顶，移动端可折叠） -->
+    <aside class="col-lg-3 collapse d-lg-block" id="adminSideCollapse">
+      <div class="forum-card p-2 d-flex flex-column gap-1 admin-sidebar-sticky">
+        {{ if index .Perms "admin.dashboard" }}
+        <div class="forum-admin-nav-group">总览</div>
+        <a href="/admin" class="admin-nav-item {{ if eq .AdminSection "dashboard" }}active{{ end }}">
+          <span><i class="bi bi-speedometer2"></i>数据概览</span>
+        </a>
+        {{ end }}
+
+        {{ if or (index .Perms "admin.boards.manage") (index .Perms "admin.threads.manage") }}
+        <div class="forum-admin-nav-group">内容与版务</div>
+        {{ if index .Perms "admin.boards.manage" }}
+        <a href="/admin/boards" class="admin-nav-item {{ if eq .AdminSection "boards" }}active{{ end }}">
+          <span><i class="bi bi-grid"></i>版块与分类</span>
+        </a>
+        {{ end }}
+        {{ if index .Perms "admin.threads.manage" }}
+        <a href="/admin/threads" class="admin-nav-item {{ if eq .AdminSection "threads" }}active{{ end }}">
+          <span><i class="bi bi-chat-left-text"></i>主题审核</span>
+        </a>
+        <a href="/admin/reports" class="admin-nav-item {{ if eq .AdminSection "reports" }}active{{ end }}">
+          <span><i class="bi bi-flag"></i>举报队列</span>
+          {{ if gt .PendingReports 0 }}<span class="badge rounded-pill text-bg-danger forum-num">{{ .PendingReports }}</span>{{ end }}
+        </a>
+        <a href="/admin/recycle" class="admin-nav-item {{ if eq .AdminSection "recycle" }}active{{ end }}">
+          <span><i class="bi bi-trash3"></i>内容回收站</span>
+        </a>
+        <a href="/admin/templates" class="admin-nav-item {{ if eq .AdminSection "templates" }}active{{ end }}">
+          <span><i class="bi bi-file-earmark-text"></i>发帖模板</span>
+        </a>
+        {{ end }}
+        {{ end }}
+
+        {{ if or (index .Perms "admin.users.view") (index .Perms "admin.ads.manage") }}
+        <div class="forum-admin-nav-group">成员与成长</div>
+        {{ if index .Perms "admin.users.view" }}
+        <a href="/admin/users" class="admin-nav-item {{ if eq .AdminSection "users" }}active{{ end }}">
+          <span><i class="bi bi-people"></i>用户与角色</span>
+        </a>
+        {{ end }}
+        {{ if index .Perms "admin.ads.manage" }}
+        <a href="/admin/levels" class="admin-nav-item {{ if eq .AdminSection "levels" }}active{{ end }}">
+          <span><i class="bi bi-award"></i>等级与权益</span>
+        </a>
+        <a href="/admin/achievements" class="admin-nav-item {{ if eq .AdminSection "achievements" }}active{{ end }}">
+          <span><i class="bi bi-trophy"></i>社区成就</span>
+        </a>
+        {{ end }}
+        {{ end }}
+
+        {{ if index .Perms "admin.ads.manage" }}
+        <div class="forum-admin-nav-group">社区运营</div>
+        <a href="/admin/announcements" class="admin-nav-item {{ if eq .AdminSection "announcements" }}active{{ end }}">
+          <span><i class="bi bi-bell"></i>系统消息</span>
+        </a>
+        <a href="/admin/ads" class="admin-nav-item {{ if eq .AdminSection "ads" }}active{{ end }}">
+          <span><i class="bi bi-megaphone"></i>广告位投放</span>
+        </a>
+        <a href="/admin/links" class="admin-nav-item {{ if eq .AdminSection "links" }}active{{ end }}">
+          <span><i class="bi bi-link-45deg"></i>友情链接</span>
+        </a>
+        {{ end }}
+
+        {{ if or (index .Perms "admin.ads.manage") (index .Perms "admin.rbac.manage") (index .Perms "admin.logs.view") }}
+        <div class="forum-admin-nav-group">系统与安全</div>
+        {{ if index .Perms "admin.ads.manage" }}
+        <a href="/admin/settings" class="admin-nav-item {{ if eq .AdminSection "settings" }}active{{ end }}">
+          <span><i class="bi bi-sliders"></i>站点设置</span>
+        </a>
+        <a href="/admin/security" class="admin-nav-item {{ if eq .AdminSection "security" }}active{{ end }}">
+          <span><i class="bi bi-shield-check"></i>安全风控</span>
+        </a>
+        {{ end }}
+        {{ if index .Perms "admin.rbac.manage" }}
+        <a href="/admin/rbac" class="admin-nav-item {{ if eq .AdminSection "rbac" }}active{{ end }}">
+          <span><i class="bi bi-key"></i>角色权限</span>
+        </a>
+        {{ end }}
+        {{ if index .Perms "admin.logs.view" }}
+        <a href="/admin/logs" class="admin-nav-item {{ if eq .AdminSection "logs" }}active{{ end }}">
+          <span><i class="bi bi-journal-text"></i>审计日志</span>
+        </a>
+        {{ end }}
+        {{ end }}
+      </div>
+    </aside>
+
+    <!-- 右侧功能主区 -->
+    <main class="col-lg-9 min-w-0">
+      {{ template "admin_content" . }}
+    </main>
+  </div>
+</div>
+{{ end }}

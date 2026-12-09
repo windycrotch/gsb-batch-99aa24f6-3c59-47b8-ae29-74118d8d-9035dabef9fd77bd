@@ -1,0 +1,44 @@
+{{ define "base.html" }}
+<!DOCTYPE html>
+<html lang="zh-CN" data-bs-theme="{{ .Theme }}" data-palette="{{ if .SiteConfig.ThemePalette }}{{ .SiteConfig.ThemePalette }}{{ else }}warm-teal{{ end }}">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ .CSRFToken }}">
+  {{ if .SiteConfig.SiteDescription }}<meta name="description" content="{{ .SiteConfig.SiteDescription }}">{{ end }}
+  {{ if .SiteConfig.SiteKeywords }}<meta name="keywords" content="{{ .SiteConfig.SiteKeywords }}">{{ end }}
+  <title>{{ .Title }}</title>
+  <link rel="icon" href="{{ .SiteConfig.EffectiveFavicon }}">
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.9/dist/css/bootstrap.min.css" rel="stylesheet" crossorigin="anonymous">
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet" crossorigin="anonymous">
+  <link href="/static/css/forum.css?v={{ .AssetVersion }}" rel="stylesheet">
+  {{ if .AdminSection }}<link href="/static/css/admin.css?v={{ .AssetVersion }}" rel="stylesheet">{{ end }}
+  {{ if .SiteConfig.CustomHeadHTML }}{{ safeHTML .SiteConfig.CustomHeadHTML }}{{ end }}
+</head>
+<body data-max-post-mb="{{ if .UploadConfig.MaxPostImageMB }}{{ .UploadConfig.MaxPostImageMB }}{{ else }}5{{ end }}"
+      data-max-avatar-mb="{{ if .UploadConfig.MaxAvatarMB }}{{ .UploadConfig.MaxAvatarMB }}{{ else }}2{{ end }}"
+      data-max-cover-mb="{{ if .UploadConfig.MaxCoverMB }}{{ .UploadConfig.MaxCoverMB }}{{ else }}5{{ end }}"
+      data-max-brand-kb="{{ if .UploadConfig.MaxBrandKB }}{{ .UploadConfig.MaxBrandKB }}{{ else }}1024{{ end }}">
+  <a href="#main-content" class="visually-hidden-focusable position-fixed top-0 start-0 m-2 px-3 py-2 rounded bg-body border shadow-sm small fw-semibold" style="z-index:1100;">跳至正文</a>
+  {{ template "header.html" . }}
+
+  <main id="main-content" class="forum-page-wrap">
+    {{ template "content" . }}
+  </main>
+
+  {{ template "footer.html" . }}
+
+  <button id="forumBackTop" type="button" class="forum-back-top" title="回到顶部" aria-label="回到顶部">
+    <i class="bi bi-arrow-up"></i>
+  </button>
+
+  {{ template "tip_toast.html" . }}
+  {{ template "confirm_modal.html" . }}
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.9/dist/js/bootstrap.bundle.min.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/highlight.min.js" crossorigin="anonymous"></script>
+  <script src="/static/js/app.js?v={{ .AssetVersion }}"></script>
+  {{ if .AdminSection }}<script src="/static/js/admin.js?v={{ .AssetVersion }}"></script>{{ end }}
+</body>
+</html>
+{{ end }}

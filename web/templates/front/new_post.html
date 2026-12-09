@@ -1,0 +1,188 @@
+{{ define "content" }}
+<div class="container forum-container py-3 py-md-4">
+  <nav class="forum-breadcrumb mb-3">
+    <a href="/">首页</a> <span class="mx-1">/</span>
+    <span>{{ if .IsEdit }}编辑主题{{ else }}发表新主题{{ end }}</span>
+  </nav>
+
+  <div class="row g-3 g-lg-4 align-items-start">
+    <main class="col-lg-9">
+      <section class="forum-card p-3 p-md-4">
+        {{ if .BlockedPresetNotice }}
+        <div class="alert alert-warning py-2 px-3 small mb-3">
+          <i class="bi bi-info-circle me-1"></i>{{ .BlockedPresetNotice }}
+        </div>
+        {{ end }}
+        {{ if .NoPostableBoard }}
+        <div class="alert alert-secondary py-3 px-3 small mb-0">
+          <i class="bi bi-shield-lock me-1"></i>当前账号等级或注册时长暂未达到开放版块的发帖要求，可先参与签到或回帖互动积累威望。
+        </div>
+        {{ else }}
+        <form id="postEditorForm" {{ if .IsEdit }}data-edit-id="{{ .Thread.ID }}"{{ end }} novalidate>
+          <!-- 顶栏：选择版块 + 可选套用模板 -->
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <div class="d-flex align-items-center gap-2 flex-grow-1" style="max-width:340px;">
+              <select id="editorBoard" class="form-select form-select-sm" aria-label="发布版块" required>
+                {{ range .Boards }}
+                <option value="{{ .Slug }}" {{ if not .CanViewerPost }}disabled{{ end }} {{ if $.IsEdit }}{{ if eq .ID $.Thread.BoardID }}selected{{ end }}{{ else if eq .Slug $.PresetBoard }}selected{{ end }}>
+                  {{ .Name }} · {{ .GroupName }}{{ if not .CanViewerPost }}（{{ .PostBlockReason }}）{{ end }}
+                </option>
+                {{ end }}
+              </select>
+            </div>
+
+            {{ if and (not .IsEdit) .PostTemplates }}
+            <div class="dropdown">
+              <button type="button" class="btn btn-sm forum-btn-ghost py-1 px-2 dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false" style="font-size:12px;">
+                <i class="bi bi-file-earmark-text me-1"></i>套用模板
+              </button>
+              <ul class="dropdown-menu dropdown-menu-end shadow-sm small">
+                {{ range .PostTemplates }}
+                <li>
+                  <button type="button" class="dropdown-item js-post-template"
+                    data-label="{{ .Name }}"
+                    data-title-hint="{{ .TitleHint }}"
+                    data-content="{{ .ContentMD }}">
+                    <i class="bi {{ .Icon }} text-muted me-2"></i>{{ .Name }}
+                  </button>
+                </li>
+                {{ end }}
+              </ul>
+            </div>
+            {{ end }}
+          </div>
+
+          <!-- 标题 -->
+          <div class="mb-3">
+            <input type="text" id="editorTitle" class="form-control" value="{{ if .IsEdit }}{{ .Thread.Title }}{{ end }}" placeholder="输入主题标题（4~60 字）" maxlength="60" required>
+          </div>
+
+          <!-- 一体化 Markdown 编辑器（默认简洁模式，一键切换全功能 / 分栏 / 全屏） -->
+          <div class="mb-3">
+            {{ if .IsEdit }}
+            {{ template "md_toolbar.html" (dict
+              "ID" "editorContent"
+              "PreviewID" "editorPreviewBox"
+              "Scope" "post"
+              "Rows" 10
+              "Placeholder" "输入正文内容（支持粘贴截图、拖拽传图与 @用户名）..."
+              "Value" .Thread.ContentMD
+              "ThreadID" .Thread.ID
+              "AllowHidden" true
+            ) }}
+            {{ else }}
+            {{ template "md_toolbar.html" (dict
+              "ID" "editorContent"
+              "PreviewID" "editorPreviewBox"
+              "Scope" "post"
+              "Rows" 10
+              "Placeholder" "输入正文内容（支持粘贴截图、拖拽传图与 @用户名）..."
+              "AllowHidden" true
+              "StatusID" "postDraftStatus"
+              "ShowClearDraft" true
+            ) }}
+            {{ end }}
+          </div>
+
+          <!-- 按需展开的低频附加项（标签 / 悬赏 / 投票） -->
+          <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+            <button type="button" class="forum-post-extra-pill {{ if .TagsStr }}active{{ end }} js-toggle-post-extra" data-extra="tags">
+              <i class="bi bi-hash"></i><span id="postExtraTagsLabel">{{ if .TagsStr }}标签已设置{{ else }}添加标签{{ end }}</span>
+            </button>
+            {{ if not .IsEdit }}
+            <button type="button" class="forum-post-extra-pill js-toggle-post-extra" data-extra="bounty">
+              <i class="bi bi-coin"></i><span id="postExtraBountyLabel">酷币悬赏</span>
+            </button>
+            <button type="button" class="forum-post-extra-pill js-toggle-post-extra" data-extra="poll">
+              <i class="bi bi-bar-chart"></i><span id="postExtraPollLabel">附加投票</span>
+            </button>
+            {{ end }}
+          </div>
+
+          <!-- 附加面板 1：标签 -->
+          <div id="postExtraPanel-tags" class="forum-post-extra-box mb-3 {{ if not .TagsStr }}d-none{{ end }}">
+            <div class="d-flex align-items-center gap-2">
+              <label for="editorTags" class="small text-muted text-nowrap mb-0">主题标签</label>
+              <input type="text" id="editorTags" class="form-control form-control-sm" value="{{ .TagsStr }}" placeholder="多个标签以逗号分隔，例如：经验分享, 教程, 问答">
+            </div>
+          </div>
+
+          {{ if not .IsEdit }}
+          <!-- 附加面板 2：酷币悬赏 -->
+          <div id="postExtraPanel-bounty" class="forum-post-extra-box mb-3 d-none">
+            <div class="row g-2 align-items-center">
+              <div class="col-sm-5">
+                <select id="editorBounty" class="form-select form-select-sm" aria-label="酷币悬赏额度">
+                  <option value="0" selected>不设悬赏（普通主题）</option>
+                  <option value="20">悬赏 20 酷币</option>
+                  <option value="50">悬赏 50 酷币</option>
+                  <option value="100">悬赏 100 酷币</option>
+                </select>
+              </div>
+              <div class="col-sm-7 small text-muted">
+                可用余额 <strong class="text-warning forum-num">{{ .CurrentUser.Coins }}</strong> 酷币 · 采纳最佳答案后自动发放，删帖未采纳自动退还。
+              </div>
+            </div>
+          </div>
+
+          <!-- 附加面板 3：社区投票 -->
+          <div id="postExtraPanel-poll" class="forum-post-extra-box mb-3 d-none">
+            <input type="checkbox" class="d-none" id="togglePollBuilder">
+            <div id="pollBuilderBox">
+              <div class="d-flex justify-content-between align-items-center mb-2">
+                <span class="small fw-medium">投票设置</span>
+                <button type="button" class="btn btn-link btn-sm p-0 text-muted text-decoration-none js-close-post-poll" style="font-size:12px;">取消投票</button>
+              </div>
+              <div class="row g-2 mb-2">
+                <div class="col-md-6">
+                  <input type="text" id="pollTitleInput" class="form-control form-control-sm" placeholder="投票问题，例如：你平时主力用哪个发行版？" maxlength="100">
+                </div>
+                <div class="col-6 col-md-3">
+                  <select id="pollMultipleSelect" class="form-select form-select-sm">
+                    <option value="0" selected>单选</option>
+                    <option value="1">多选</option>
+                  </select>
+                </div>
+                <div class="col-6 col-md-3">
+                  <select id="pollExpireSelect" class="form-select form-select-sm">
+                    <option value="7" selected>7 天截止</option>
+                    <option value="3">3 天截止</option>
+                    <option value="30">30 天截止</option>
+                    <option value="0">长期有效</option>
+                  </select>
+                </div>
+              </div>
+              <div id="pollOptionsList" class="d-flex flex-column gap-2 mb-2">
+                <input type="text" class="form-control form-control-sm js-poll-opt" placeholder="选项 1" maxlength="80">
+                <input type="text" class="form-control form-control-sm js-poll-opt" placeholder="选项 2" maxlength="80">
+              </div>
+              <button type="button" id="btnAddPollOption" class="btn btn-sm forum-btn-ghost">+ 添加选项（最多 6 项）</button>
+            </div>
+          </div>
+          {{ end }}
+
+          <div class="d-flex justify-content-between align-items-center pt-1">
+            <a href="{{ if .IsEdit }}/t/{{ .Thread.ID }}{{ else }}/{{ end }}" class="btn btn-sm forum-btn-ghost">取消</a>
+            <div class="d-flex align-items-center gap-2">
+              <span class="text-muted d-none d-sm-inline" style="font-size:12px;">Ctrl + Enter 发布</span>
+              <button type="submit" class="btn btn-sm forum-btn-primary px-4">{{ if .IsEdit }}保存修改{{ else }}发布主题{{ if gt .SiteConfig.PostCoins 0 }} (+{{ .SiteConfig.PostCoins }} 币){{ end }}{{ end }}</button>
+            </div>
+          </div>
+        </form>
+        {{ end }}
+      </section>
+    </main>
+
+    <aside class="col-lg-3">
+      <div class="forum-card p-3">
+        <div class="forum-side-title mb-2">排版快捷键</div>
+        <ul class="small text-muted ps-3 mb-0 d-flex flex-column gap-2">
+          <li>支持粘贴剪贴板截图或拖拽图片直接上传。</li>
+          <li><kbd>Ctrl/⌘ + B</kbd> 加粗，<kbd>Ctrl/⌘ + I</kbd> 斜体，<kbd>Ctrl/⌘ + K</kbd> 插入链接。</li>
+          <li>点击编辑器右上角「全功能」可开启分栏实时预览、表格、清单与全屏写作。</li>
+        </ul>
+      </div>
+    </aside>
+  </div>
+</div>
+{{ end }}
