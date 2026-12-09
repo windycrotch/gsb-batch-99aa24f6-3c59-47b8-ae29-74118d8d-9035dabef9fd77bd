@@ -50,7 +50,7 @@ func (r *Repository) CreateIdentity(email string, passwordHash []byte, name stri
 
 func (r *Repository) GetIdentityById(id int32) (*models.Identity, error) {
 	var identity models.Identity
-	row := r.db.QueryRowx("SELECT i.id, i.email, u.id, u.name FROM identities i, users u WHERE i.id = u.identity_id AND i.id = $1", id)
+	row := r.q().QueryRowx("SELECT i.id, i.email, u.id, u.name FROM identities i, users u WHERE i.id = u.identity_id AND i.id = $1", id)
 	err := row.Scan(&identity.Id, &identity.Email, &identity.User.Id, &identity.User.Name)
 	if err != nil {
 		return nil, err
@@ -60,7 +60,7 @@ func (r *Repository) GetIdentityById(id int32) (*models.Identity, error) {
 
 func (r *Repository) GetIdentityByEmail(email string) (*models.Identity, error) {
 	var identity models.Identity
-	row := r.db.QueryRowx("SELECT i.id, i.email, u.id, u.name FROM identities i, users u WHERE i.id = u.identity_id AND i.email = $1", email)
+	row := r.q().QueryRowx("SELECT i.id, i.email, u.id, u.name FROM identities i, users u WHERE i.id = u.identity_id AND i.email = $1", email)
 	err := row.Scan(&identity.Id, &identity.Email, &identity.User.Id, &identity.User.Name)
 	if err != nil {
 		return nil, err
@@ -69,7 +69,7 @@ func (r *Repository) GetIdentityByEmail(email string) (*models.Identity, error) 
 }
 
 func (r *Repository) GetPwHashForEmail(email string) ([]byte, error) {
-	row := r.db.QueryRowx("SELECT password_hash FROM identities WHERE email = $1", email)
+	row := r.q().QueryRowx("SELECT password_hash FROM identities WHERE email = $1", email)
 
 	var hash string
 	err := row.Scan(&hash)
@@ -88,7 +88,7 @@ func (r *Repository) GetUserById(id string) (*models.User, error) {
 
 	var rvId int
 	var user models.User
-	row := r.db.QueryRowx("SELECT id, name FROM users WHERE id = $1", idInt)
+	row := r.q().QueryRowx("SELECT id, name FROM users WHERE id = $1", idInt)
 	err = row.Scan(&rvId, &user.Name)
 	user.Id = strconv.Itoa(rvId)
 	if err != nil {

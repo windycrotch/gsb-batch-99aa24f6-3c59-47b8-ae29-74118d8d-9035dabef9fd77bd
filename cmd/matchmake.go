@@ -1,6 +1,10 @@
 package cmd
 
 import (
+	"os"
+	"os/signal"
+	"syscall"
+
 	"github.com/spf13/cobra"
 	"github.com/tengen-io/server/matchmake"
 )
@@ -18,5 +22,13 @@ var matchmakeCmd = &cobra.Command{
 }
 
 func runMatchmake() {
-	matchmake.Start()
+	stop := make(chan struct{})
+	go func() {
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+		<-signals
+		close(stop)
+	}()
+
+	matchmake.Start(stop)
 }

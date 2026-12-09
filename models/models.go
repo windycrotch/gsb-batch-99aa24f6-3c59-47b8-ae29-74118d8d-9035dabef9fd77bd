@@ -67,7 +67,7 @@ func (g *GameType) UnmarshalGQL(v interface{}) error {
 }
 
 func (g GameType) MarshalGQL(w io.Writer) {
-	fmt.Fprintf(w, strconv.Quote(g.String()))
+	io.WriteString(w, strconv.Quote(g.String()))
 }
 
 func (g *GameType) Scan(value interface{}) error {

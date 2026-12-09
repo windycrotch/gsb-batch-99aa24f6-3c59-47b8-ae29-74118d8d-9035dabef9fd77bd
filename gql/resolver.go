@@ -3,14 +3,16 @@ package gql
 import (
 	"context"
 	"errors"
+	"log"
+	"time"
+
 	"github.com/tengen-io/server/models"
 	"github.com/tengen-io/server/pubsub"
 	"github.com/tengen-io/server/repository"
-	"log"
 )
 
 type Resolver struct {
-	repo   *repository.Repository
+	repo *repository.Repository
 	auth auth
 }
 
@@ -136,36 +138,87 @@ func (r *queryResolver) MatchmakingRequests(ctx context.Context) ([]models.Match
 
 type subscriptionResolver struct{ *Resolver }
 
+// gameLookupMaxAttempts bounds retries when a "matched" event arrives before
+// the game read is visible (e.g. replica lag or a transient DB error).
+const gameLookupMaxAttempts = 5
+
 func (r *subscriptionResolver) MatchmakingRequestCompletions(ctx context.Context) (<-chan *models.MatchmakingRequestCompletionPayload, error) {
 	id, err := r.auth.authForContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 
+	sub := r.repo.SubscribeCtx(ctx, pubsub.MkTopic(pubsub.TopicCategoryMatchmakeRequests, id.User.Id))
+	events := sub.Events()
 	rv := make(chan *models.MatchmakingRequestCompletionPayload, 5)
-	c := r.repo.Subscribe(pubsub.MkTopic(pubsub.TopicCategoryMatchmakeRequests, id.User.Id))
 
 	go func() {
-		for event := range c {
-			gameId, ok := event.Payload["game"].(string)
-			if !ok {
-				// TODO: log
+		// On any exit path detach the underlying subscription so its broker
+		// listener and forwarding goroutine are released — a closed websocket
+		// or a failing game lookup must never leak a goroutine.
+		defer sub.Unsubscribe()
+		defer close(rv)
+
+		for {
+			select {
+			case <-ctx.Done():
 				return
-			}
-			game, err := r.repo.GetGameById(gameId)
+			case event, ok := <-events:
+				if !ok {
+					return
+				}
 
-			if err != nil {
-				// TODO: log
-				return
-			}
+				gameID, ok := event.Payload["game"].(string)
+				if !ok {
+					log.Printf("subscription: matched event missing game id: %+v", event)
+					continue
+				}
 
-			payload := &models.MatchmakingRequestCompletionPayload{
-				Game: *game,
-			}
+				game, gerr := r.lookupGameWithRetry(ctx, gameID)
+				if gerr != nil {
+					// After exhausting retries (or context cancellation),
+					// tear this subscription down cleanly rather than block
+					// forever or spin. The client may resubscribe.
+					log.Printf("subscription: giving up fetching game %s: %s", gameID, gerr)
+					return
+				}
 
-			rv <- payload
+				payload := &models.MatchmakingRequestCompletionPayload{Game: *game}
+				select {
+				case rv <- payload:
+				case <-ctx.Done():
+					// Downstream channel closed / client gone: stop without
+					// blocking.
+					return
+				}
+			}
 		}
 	}()
 
 	return rv, nil
+}
+
+// lookupGameWithRetry fetches the game for a matched event, retrying
+// transient failures with capped backoff. A not-found or hard error after the
+// retries is returned to the caller.
+func (r *subscriptionResolver) lookupGameWithRetry(ctx context.Context, gameID string) (*models.Game, error) {
+	delay := 20 * time.Millisecond
+
+	for attempt := 1; attempt <= gameLookupMaxAttempts; attempt++ {
+		game, err := r.repo.GetGameById(gameID)
+		if err == nil {
+			return game, nil
+		}
+
+		log.Printf("subscription: game lookup attempt %d for %s failed: %s", attempt, gameID, err)
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+		delay *= 2
+	}
+
+	return nil, errors.New("game lookup failed after retries")
 }

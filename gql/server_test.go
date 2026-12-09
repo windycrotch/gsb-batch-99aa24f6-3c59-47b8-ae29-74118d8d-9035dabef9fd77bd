@@ -3,6 +3,11 @@ package gql
 import (
 	"encoding/json"
 	"fmt"
+	"log"
+	"os"
+	"testing"
+	"time"
+
 	"github.com/dgrijalva/jwt-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/tengen-io/server/repository"
@@ -11,10 +16,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"testing"
 )
 
 func TestServer_LoginHandler(t *testing.T) {
+	if test.DB() == nil {
+		t.Skip("skipping Postgres-backed test: TENGEN_DB_HOST not configured")
+	}
 	server := makeTestServer()
 	reqBody := "{\"email\": \"test1@tengen.io\", \"password\": \"hunter2\"}"
 
@@ -40,6 +47,9 @@ func TestServer_LoginHandler(t *testing.T) {
 }
 
 func TestServer_RegistrationHandler(t *testing.T) {
+	if test.DB() == nil {
+		t.Skip("skipping Postgres-backed test: TENGEN_DB_HOST not configured")
+	}
 	server := makeTestServer()
 
 	testCases := []struct {
@@ -68,12 +78,24 @@ func TestServer_RegistrationHandler(t *testing.T) {
 
 func makeTestServer() *server {
 	config := serverConfig{
-		"", 0, false,
+		Host: "", Port: 0, GraphiQLEnabled: false,
 	}
 	repo := repository.NewRepository(test.DB(), test.PubSub())
-	return newServer(&config, nil, repo)
+	auth := auth{
+		signingKey:  []byte("supersecret"),
+		jwtLifetime: 24 * time.Hour,
+		repo:        *repo,
+		bcryptCost:  4,
+	}
+	return newServer(&config, nil, auth, repo)
 }
 
 func TestMain(m *testing.M) {
+	// The historical suite needs a live Postgres. Skip that harness when no
+	// DB is configured so the non-DB tests still compile and run.
+	if os.Getenv("TENGEN_DB_HOST") == "" {
+		log.Println("TENGEN_DB_HOST not set; skipping Postgres test harness")
+		os.Exit(m.Run())
+	}
 	test.TestMain(m, "gql")
 }

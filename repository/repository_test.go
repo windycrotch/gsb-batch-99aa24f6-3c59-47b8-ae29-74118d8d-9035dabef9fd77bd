@@ -1,14 +1,26 @@
 package repository
 
 import (
+	"log"
+	"os"
+	"testing"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/tengen-io/server/models"
 	"github.com/tengen-io/server/test"
 	"golang.org/x/crypto/bcrypt"
-	"testing"
 )
 
+// requireDB skips the calling test when no Postgres harness was initialized.
+func requireDB(t *testing.T) {
+	t.Helper()
+	if test.DB() == nil {
+		t.Skip("skipping Postgres-backed test: TENGEN_DB_HOST not configured")
+	}
+}
+
 func TestRepository_GetGamesByIds(t *testing.T) {
+	requireDB(t)
 	r := NewRepository(test.DB(), test.PubSub())
 
 	res, err := r.GetGamesByIds([]string{"1", "2"})
@@ -20,6 +32,7 @@ func TestRepository_GetGamesByIds(t *testing.T) {
 }
 
 func TestRepository_GetGamesByState(t *testing.T) {
+	requireDB(t)
 	r := NewRepository(test.DB(), test.PubSub())
 
 	res, err := r.GetGamesByState([]models.GameState{models.GameStateNegotiation})
@@ -33,6 +46,7 @@ func TestRepository_GetGamesByState(t *testing.T) {
 }
 
 func TestRepository_CreateGameUser(t *testing.T) {
+	requireDB(t)
 	r := NewRepository(test.DB(), test.PubSub())
 
 	res, err := r.CreateGameUser("1", "1", models.GameUserEdgeTypePlayer)
@@ -41,6 +55,7 @@ func TestRepository_CreateGameUser(t *testing.T) {
 }
 
 func TestRepository_CreateGameUserStateChange(t *testing.T) {
+	requireDB(t)
 	r := NewRepository(test.DB(), test.PubSub())
 
 	hash, err := bcrypt.GenerateFromPassword([]byte("hunter2"), 4)
@@ -61,6 +76,7 @@ func TestRepository_CreateGameUserStateChange(t *testing.T) {
 }
 
 func TestRepository_CreateInvitation(t *testing.T) {
+	requireDB(t)
 	r := NewRepository(test.DB(), test.PubSub())
 
 	identity := models.Identity{
@@ -80,6 +96,7 @@ func TestRepository_CreateInvitation(t *testing.T) {
 }
 
 func TestRepository_GetIdentityById(t *testing.T) {
+	requireDB(t)
 	r := NewRepository(test.DB(), test.PubSub())
 
 	res, err := r.GetIdentityById(1)
@@ -90,6 +107,7 @@ func TestRepository_GetIdentityById(t *testing.T) {
 }
 
 func TestRepository_CreateIdentity(t *testing.T) {
+	requireDB(t)
 	r := NewRepository(test.DB(), test.PubSub())
 
 	hash, err := bcrypt.GenerateFromPassword([]byte("hunter2"), 4)
@@ -102,6 +120,7 @@ func TestRepository_CreateIdentity(t *testing.T) {
 }
 
 func TestRepository_GetUserById(t *testing.T) {
+	requireDB(t)
 	r := NewRepository(test.DB(), test.PubSub())
 
 	res, err := r.GetUserById("1")
@@ -112,5 +131,13 @@ func TestRepository_GetUserById(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
+	// The historical suite needs a live Postgres. When no DB is configured
+	// (e.g. local/offline runs), skip that harness so the sqlmock-based
+	// transaction tests in this package can still execute; integration tests
+	// that touch test.DB() are gated on it being non-nil.
+	if os.Getenv("TENGEN_DB_HOST") == "" {
+		log.Println("TENGEN_DB_HOST not set; skipping Postgres test harness")
+		os.Exit(m.Run())
+	}
 	test.TestMain(m, "repository")
 }

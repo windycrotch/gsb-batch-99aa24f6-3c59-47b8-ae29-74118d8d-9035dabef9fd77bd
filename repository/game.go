@@ -135,7 +135,7 @@ func (r *Repository) GetGameById(id string) (*models.Game, error) {
 	}
 
 	var game models.Game
-	row := r.db.QueryRowx("SELECT * FROM games WHERE id = $1", idInt)
+	row := r.q().QueryRowx("SELECT * FROM games WHERE id = $1", idInt)
 	err = row.StructScan(&game)
 	if err != nil {
 		return nil, err
@@ -150,7 +150,7 @@ func (r *Repository) GetUsersForGame(id string) ([]models.GameUserEdge, error) {
 		return nil, err
 	}
 
-	rows, err := r.db.Query("SELECT type, user_id, name FROM game_user gu, users u WHERE game_id = $1 AND gu.user_id = u.id", idInt)
+	rows, err := r.q().Query("SELECT type, user_id, name FROM game_user gu, users u WHERE game_id = $1 AND gu.user_id = u.id", idInt)
 	if err != nil {
 		return nil, err
 	}
@@ -188,8 +188,8 @@ func (r *Repository) GetGamesByIds(ids []string) ([]*models.Game, error) {
 	args := make([]interface{}, 0)
 	args = append(args, fragArgs...)
 
-	query = r.db.Rebind(query)
-	rows, err := r.db.Queryx(query, args...)
+	query = r.rebind(query)
+	rows, err := r.q().Queryx(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -217,8 +217,8 @@ func (r *Repository) GetGamesByState(states []models.GameState) ([]*models.Game,
 	args := make([]interface{}, 0)
 	args = append(args, fragArgs...)
 
-	query = r.db.Rebind(query)
-	rows, err := r.db.Queryx(query, args...)
+	query = r.rebind(query)
+	rows, err := r.q().Queryx(query, args...)
 	if err != nil {
 		return nil, err
 	}
