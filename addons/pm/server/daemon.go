@@ -16,12 +16,28 @@ import (
 	"fastcat.org/go/gdev/lib/sys"
 )
 
+// shutdownBudget bounds the whole daemon shutdown: every child is stopped in
+// parallel and each stop is additionally bounded by the child kill delay.
+// The acceptance contract requires shutdown to complete within 10s.
+const shutdownBudget = 9 * time.Second
+
 type daemon struct {
 	mu          sync.Mutex
 	children    map[string]*child
 	onTerminate context.CancelFunc
 	tasks       []Task
 	isolator    sys.Isolator
+
+	// closing is set atomically (under mu) as soon as Terminate starts. New
+	// start/add requests are rejected while it is true so no new child can be
+	// created during shutdown.
+	closing bool
+
+	// termOnce/termDone make Terminate idempotent and let concurrent callers
+	// (the /terminate handler and HTTP.Run's own shutdown path) wait for the
+	// same drain. termDone is closed only after the drain has completed.
+	termOnce sync.Once
+	termDone chan struct{}
 }
 
 func NewDaemon(tasks ...Task) (*daemon, error) {
@@ -33,6 +49,7 @@ func NewDaemon(tasks ...Task) (*daemon, error) {
 		children: make(map[string]*child),
 		tasks:    slices.Clone(tasks),
 		isolator: isolator,
+		termDone: make(chan struct{}),
 	}, nil
 }
 
@@ -44,6 +61,13 @@ func (d *daemon) child(name string) *child {
 	c := d.children[name]
 	d.mu.Unlock()
 	return c
+}
+
+// isClosing reports whether daemon shutdown has begun.
+func (d *daemon) isClosing() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.closing
 }
 
 // Ping implements api.API.
@@ -65,24 +89,48 @@ func (d *daemon) Child(ctx context.Context, name string) (*api.ChildWithStatus, 
 }
 
 // DeleteChild implements api.API.
+//
+// Deletion is idempotent and safe to race with StopChild: it ensures the
+// child is stopped, asks its manager to exit, and removes the map entry. A
+// second delete for an already-removed name succeeds with a synthetic stopped
+// status instead of returning 404, so concurrent stop/delete batches never
+// surface an error.
 func (d *daemon) DeleteChild(ctx context.Context, name string) (*api.ChildWithStatus, error) {
-	c := d.child(name)
+	d.mu.Lock()
+	c := d.children[name]
+	d.mu.Unlock()
 	if c == nil {
-		return nil, internal.WithStatus(http.StatusNotFound, fmt.Errorf("child %s not found", name))
+		return &api.ChildWithStatus{
+			Child:  api.Child{Name: name},
+			Status: api.ChildStatus{State: api.ChildStopped},
+		}, nil
 	}
-	s := c.Status()
-	switch s.State {
-	case api.ChildError, api.ChildInitError, api.ChildStopped, api.ChildDone:
-		// ok
-	default:
+
+	// Make sure the process (and any pending restart) is settled before the
+	// manager exits. Concurrent Stop calls converge on the same state.
+	if _, err := c.stopAndWait(ctx); err != nil && ctx.Err() == nil {
+		// If the caller gave up, still attempt the delete with a bounded
+		// background context so the manager can be reaped.
+		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = c.stopAndWait(stopCtx)
+	}
+
+	delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.deleteAndWait(delCtx); err != nil {
 		return nil, internal.WithStatus(
-			http.StatusPreconditionFailed,
-			fmt.Errorf("cannot delete child %s in active state %s", name, s.State),
+			http.StatusInternalServerError,
+			fmt.Errorf("failed to delete child %s: %w", name, err),
 		)
 	}
-	c.cmds <- childDelete
-	// wish we could wait under context
-	c.Wait()
+
+	d.mu.Lock()
+	if d.children[name] == c {
+		delete(d.children, name)
+	}
+	d.mu.Unlock()
+
 	return &api.ChildWithStatus{Child: c.def, Status: c.Status()}, nil
 }
 
@@ -90,6 +138,12 @@ func (d *daemon) DeleteChild(ctx context.Context, name string) (*api.ChildWithSt
 func (d *daemon) PutChild(ctx context.Context, child api.Child) (*api.ChildWithStatus, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closing {
+		return nil, internal.WithStatus(
+			http.StatusServiceUnavailable,
+			fmt.Errorf("pm daemon is shutting down; cannot add child %s", child.Name),
+		)
+	}
 	if _, ok := d.children[child.Name]; ok {
 		return nil, internal.WithStatus(http.StatusConflict, fmt.Errorf("child %s already exists", child.Name))
 	}
@@ -99,12 +153,12 @@ func (d *daemon) PutChild(ctx context.Context, child api.Child) (*api.ChildWithS
 		go func() {
 			c.run()
 			d.mu.Lock()
-			delete(d.children, child.Name)
+			if d.children[child.Name] == c {
+				delete(d.children, child.Name)
+			}
 			d.mu.Unlock()
 		}()
 	})
-	// ensure the manager goroutine has started
-	c.cmds <- childPing
 	return &api.ChildWithStatus{
 		Child:  child,
 		Status: c.Status(),
@@ -113,14 +167,24 @@ func (d *daemon) PutChild(ctx context.Context, child api.Child) (*api.ChildWithS
 
 // StartChild implements api.API.
 func (d *daemon) StartChild(ctx context.Context, name string) (*api.ChildWithStatus, error) {
-	c := d.child(name)
+	d.mu.Lock()
+	if d.closing {
+		d.mu.Unlock()
+		return nil, internal.WithStatus(
+			http.StatusServiceUnavailable,
+			fmt.Errorf("pm daemon is shutting down; cannot start child %s", name),
+		)
+	}
+	c := d.children[name]
+	d.mu.Unlock()
 	if c == nil {
 		return nil, internal.WithStatus(http.StatusNotFound, fmt.Errorf("child %s not found", name))
 	}
 	s := c.Status()
 	switch s.State {
-	case api.ChildError, api.ChildInitError, api.ChildStopped:
-		// ok
+	case api.ChildError, api.ChildInitError, api.ChildStopped, api.ChildDone:
+		// ok; these are the states from which an explicit start resets the
+		// restart budget
 	case api.ChildInitRunning, api.ChildRunning:
 		return nil, internal.WithStatus(
 			http.StatusPreconditionFailed,
@@ -132,69 +196,63 @@ func (d *daemon) StartChild(ctx context.Context, name string) (*api.ChildWithSta
 			fmt.Errorf("cannot start child %s from state %s", name, s.State),
 		)
 	}
-	c.cmds <- childStart
-	c.cmds <- childPing // sync so we get the started status
+	if !c.sendCmd(ctx, childStart) {
+		return nil, internal.WithStatus(
+			http.StatusServiceUnavailable,
+			fmt.Errorf("child %s manager is not available", name),
+		)
+	}
+	// sync so we get the started status: a ping is only processed after the
+	// start command's iteration (including the status publish) completes.
+	if !c.sendCmd(ctx, childPing) {
+		// best effort; the status is still readable below
+	}
 	return &api.ChildWithStatus{Child: c.def, Status: c.Status()}, nil
 }
 
 // StopChild implements api.API.
+//
+// Stop is idempotent: repeated stops and stops racing with delete all return
+// the settled stopped status. A stop issued while a restart is waiting
+// cancels the pending restart inside the child manager, so the child can
+// never be resurrected after this call observes "stopped".
 func (d *daemon) StopChild(ctx context.Context, name string) (*api.ChildWithStatus, error) {
-	c := d.child(name)
+	d.mu.Lock()
+	c := d.children[name]
+	d.mu.Unlock()
 	if c == nil {
-		return nil, internal.WithStatus(http.StatusNotFound, fmt.Errorf("child %s not found", name))
+		// Idempotent stop for a name that was already removed (e.g. a concurrent
+		// delete won the race).
+		return &api.ChildWithStatus{
+			Child:  api.Child{Name: name},
+			Status: api.ChildStatus{State: api.ChildStopped},
+		}, nil
 	}
-	s := c.Status()
-	sendStop := true
-	switch s.State {
-	case api.ChildInitRunning, api.ChildRunning:
-		// ok
-	case api.ChildError, api.ChildInitError:
-		// also ok
-	case api.ChildStopping, api.ChildStopped:
-		// already stopping or stopped, just sync / wait for it to finish stopping
-		sendStop = false
-	default:
-		return nil, internal.WithStatus(
-			http.StatusPreconditionFailed,
-			fmt.Errorf("cannot stop child %s from state %s", name, s.State),
-		)
+
+	s, err := c.stopAndWait(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if sendStop {
-		c.cmds <- childStop
-	}
-	// wait for it to stop
-	t := time.NewTicker(10 * time.Millisecond)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case c.cmds <- childPing:
-		}
-		if c.Status().State == api.ChildStopped {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-t.C:
-		}
-	}
-	return &api.ChildWithStatus{Child: c.def, Status: c.Status()}, nil
+	return &api.ChildWithStatus{Child: c.def, Status: s}, nil
 }
 
 // Summary implements api.API.
 func (d *daemon) Summary(ctx context.Context) ([]api.ChildSummary, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	ret := make([]api.ChildSummary, 0, len(d.children))
-	for _, child := range d.children {
+	children := make([]*child, 0, len(d.children))
+	for _, c := range d.children {
+		children = append(children, c)
+	}
+	d.mu.Unlock()
+
+	ret := make([]api.ChildSummary, 0, len(children))
+	for _, child := range children {
 		status := child.Status()
 		pid := status.Main.Pid
 		if status.State == api.ChildInitRunning || status.State == api.ChildInitError {
-			for _, i := range status.Init {
-				if i.State == api.ExecRunning {
-					pid = i.Pid
+			for i := range status.Init {
+				if status.Init[i].State == api.ExecRunning {
+					pid = status.Init[i].Pid
 					break
 				}
 			}
@@ -214,45 +272,69 @@ func (d *daemon) Summary(ctx context.Context) ([]api.ChildSummary, error) {
 	return ret, nil
 }
 
+// Terminate drains the daemon: it marks the daemon closing (rejecting new
+// starts), stops every child in parallel with a bounded budget, and removes
+// them. It is safe to call concurrently and repeatedly; sync.Once makes every
+// caller wait for the same drain.
 func (d *daemon) Terminate(ctx context.Context) error {
-	if d.onTerminate != nil {
-		d.onTerminate()
-	}
-	d.mu.Lock()
-	if len(d.children) == 0 {
+	d.termOnce.Do(func() {
+		if d.onTerminate != nil {
+			// cancel the HTTP server's run context so it begins graceful
+			// shutdown and stops accepting new connections
+			d.onTerminate()
+		}
+
+		d.mu.Lock()
+		d.closing = true
+		children := make([]*child, 0, len(d.children))
+		for _, v := range d.children {
+			children = append(children, v)
+		}
+		clear(d.children)
 		d.mu.Unlock()
-		return nil
-	}
-	log.Print("terminating pm children")
-	children := make([]*child, 0, len(d.children))
-	for _, v := range d.children {
-		children = append(children, v)
-	}
-	clear(d.children)
-	d.mu.Unlock()
-	var wg sync.WaitGroup
-	for _, child := range children {
-		pprof.Do(ctx, pprof.Labels("child", child.def.Name), func(context.Context) {
-			wg.Go(func() {
-				child.cmds <- childStop
-				// wait for it to stop
-				// TODO: avoid polling
-				// TODO: add a final timeout?
-				check := time.NewTicker(10 * time.Millisecond)
-				defer check.Stop()
-				for range check.C {
-					if s := child.Status().State; s == api.ChildError ||
-						s == api.ChildStopped ||
-						s == api.ChildDone {
-						break
+
+		if len(children) == 0 {
+			log.Print("terminating pm children: none")
+			close(d.termDone)
+			return
+		}
+		log.Printf("terminating pm children (%d)", len(children))
+
+		// The drain must be bounded independently of the caller's context
+		// (the /terminate request context may be canceled by an impatient
+		// client, and HTTP.Run passes its own context which may be canceled).
+		drainCtx, cancel := context.WithTimeout(context.Background(), shutdownBudget)
+		defer cancel()
+
+		var wg sync.WaitGroup
+		for _, c := range children {
+			pprof.Do(ctx, pprof.Labels("child", c.def.Name), func(context.Context) {
+				wg.Add(1)
+				go func(c *child) {
+					defer wg.Done()
+					// stop cancels any pending restart and signals running trees
+					if _, err := c.stopAndWait(drainCtx); err != nil {
+						log.Printf("WARN: stop of child %s did not settle within budget: %v",
+							c.def.Name, err)
 					}
-				}
-				child.cmds <- childDelete
-				child.Wait()
+					// ensure the manager goroutine exits and reaps everything
+					delCtx, delCancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer delCancel()
+					if err := c.deleteAndWait(delCtx); err != nil {
+						log.Printf("WARN: delete of child %s did not complete: %v", c.def.Name, err)
+					}
+				}(c)
 			})
-		})
-	}
-	wg.Wait()
-	log.Print("daemon done")
+		}
+		wg.Wait()
+		log.Print("daemon done")
+		close(d.termDone)
+	})
 	return nil
+}
+
+// Terminated returns a channel closed once the Terminate drain has fully
+// completed.
+func (d *daemon) Terminated() <-chan struct{} {
+	return d.termDone
 }

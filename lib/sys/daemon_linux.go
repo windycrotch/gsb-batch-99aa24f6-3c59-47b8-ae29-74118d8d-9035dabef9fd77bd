@@ -14,13 +14,8 @@ import (
 	"fastcat.org/go/gdev/instance"
 )
 
-// FallbackLogFileEnv is an environment variable that can be set to provide
-// a fallback log file path for daemons started without systemd support.
-//
-// This will not be passed to the actual daemon.
-//
-// TODO: this is ugly
-const FallbackLogFileEnv = "__FALLBACK_LOG_FILE"
+// FallbackLogFileEnv is defined in daemon_env.go so the pm client package
+// (which references it unconditionally) builds on all platforms.
 
 var expectSystemdAbsent = false
 

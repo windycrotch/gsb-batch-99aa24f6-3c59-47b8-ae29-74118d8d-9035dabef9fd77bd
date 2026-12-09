@@ -36,14 +36,20 @@ func NewHTTP(tasks ...Task) (*HTTP, error) {
 	if err != nil {
 		return nil, err
 	}
+	return NewHTTPWithListener(l, tasks...)
+}
 
+// NewHTTPWithListener wires a daemon and HTTP server around an existing
+// listener. It is primarily useful for tests and for platforms where the
+// default listen address is a TCP loopback socket; production uses NewHTTP.
+func NewHTTPWithListener(l net.Listener, tasks ...Task) (*HTTP, error) {
 	daemon, err := NewDaemon(tasks...)
 	if err != nil {
 		return nil, err
 	}
 
 	s := &http.Server{
-		Addr:    a.String(),
+		Addr:    l.Addr().String(),
 		Handler: NewHTTPMux(daemon),
 	}
 	return &HTTP{
@@ -53,6 +59,18 @@ func NewHTTP(tasks ...Task) (*HTTP, error) {
 	}, nil
 }
 
+// Daemon exposes the underlying supervisor for tests and callers that need
+// to drive lifecycle directly.
+func (h *HTTP) Daemon() *daemon {
+	return h.daemon
+}
+
+// shutdownGrace is the time the HTTP server is given to finish in-flight
+// requests (notably /terminate, whose handler performs the bounded child
+// drain) before connections are forcibly closed. It must exceed the daemon
+// shutdown budget.
+const shutdownGrace = 15 * time.Second
+
 func (h *HTTP) Run(ctx context.Context) error {
 	ctx, shutdown := context.WithCancel(ctx)
 	h.daemon.onTerminate = shutdown
@@ -61,7 +79,7 @@ func (h *HTTP) Run(ctx context.Context) error {
 	wg.Go(func() {
 		<-ctx.Done()
 		log.Print("stopping pm server")
-		sdCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		sdCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 		defer cancel()
 		if sdErr := h.Server.Shutdown(sdCtx); sdErr != nil {
 			// force it to close harder

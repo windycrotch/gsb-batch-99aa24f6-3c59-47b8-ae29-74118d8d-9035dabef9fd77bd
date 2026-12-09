@@ -23,7 +23,23 @@ type Child struct {
 	// should be started and then waited upon, or where special interventions are
 	// required to restart the child.
 	NoRestart bool `json:"noRestart,omitempty"`
+	// RestartLimit is the maximum number of consecutive failed automatic
+	// restart attempts allowed before the child enters a terminal error state
+	// (state "error" with RestartExhausted set) and is no longer restarted
+	// automatically. An explicit Start resets the failure streak and the counter.
+	//
+	// A value of zero selects [DefaultRestartLimit]. A negative value disables
+	// the limit and restarts indefinitely (the legacy behavior).
+	RestartLimit int `json:"restartLimit,omitempty"`
+	// RestartDelayMs is the delay between a failed exit and the next automatic
+	// restart, in milliseconds. Zero selects the daemon default (one second).
+	// Tests and fast acceptance scenarios use small values.
+	RestartDelayMs int `json:"restartDelayMs,omitempty"`
 }
+
+// DefaultRestartLimit is the restart cap used when a Child does not specify
+// one (RestartLimit == 0).
+const DefaultRestartLimit = 5
 
 const (
 	// AnnotationGroup is a key to use in [Child.Annotations] to mark children in
@@ -93,6 +109,24 @@ type ChildStatus struct {
 	Init   []ExecStatus `json:"init"`
 	Main   ExecStatus   `json:"main"`
 	Health HealthStatus `json:"health"`
+	// RestartCount is the number of consecutive failed restart attempts in the
+	// current failure streak. It is reset by an explicit Start and after the
+	// process has run stably for the configured stability window.
+	RestartCount int `json:"restartCount,omitempty"`
+	// RestartLimit is the cap applied to RestartCount for this child
+	// (-1 means unlimited).
+	RestartLimit int `json:"restartLimit,omitempty"`
+	// Restarting is true while an automatic restart is scheduled but has not
+	// happened yet (the restart wait window). A Stop arriving in this window
+	// cancels the pending restart.
+	Restarting bool `json:"restarting,omitempty"`
+	// RestartExhausted is true once RestartCount reached RestartLimit: the child
+	// is in the terminal error state and will not be restarted until an explicit
+	// Start.
+	RestartExhausted bool `json:"restartExhausted,omitempty"`
+	// Reason carries a human-readable explanation of the current terminal or
+	// unusual state, e.g. why restarting stopped.
+	Reason string `json:"reason,omitempty"`
 }
 
 type ChildState string
