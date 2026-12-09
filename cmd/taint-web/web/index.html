@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>wp-taint-scan</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img class="logo" src="/logo.svg" alt="wp-taint-scan logo" width="34" height="34">
+      <div>
+        <h1>wp-taint-scan</h1>
+        <p class="tagline">WordPress plugin vulnerability scanner</p>
+      </div>
+    </div>
+    <nav class="tabs" id="tabs">
+      <button class="tab active" data-view="discover">Discover</button>
+      <button class="tab" data-view="jobs">Jobs <span class="badge" id="jobsBadge" hidden>0</span></button>
+      <button class="tab" data-view="diff">Version&nbsp;Diff</button>
+    </nav>
+    <div class="stats" id="stats" title="Aggregate scan statistics"></div>
+  </header>
+
+  <main>
+    <!-- DISCOVER -->
+    <section class="view active" id="view-discover">
+      <div class="searchbar">
+        <input type="search" id="search" placeholder="Search WordPress plugins by name…   (press / to focus)" autocomplete="off" autofocus>
+        <span class="hint">Powered by the WordPress.org plugin directory</span>
+      </div>
+      <div class="quickchips" id="quickChips">
+        <span class="qlabel">Try:</span>
+        <button class="chip" data-q="contact form">contact form</button>
+        <button class="chip" data-q="booking">booking</button>
+        <button class="chip" data-q="woocommerce">woocommerce</button>
+        <button class="chip" data-q="donation">donation</button>
+        <button class="chip preset" data-preset="fresh">★ Fresh low-install targets</button>
+      </div>
+      <div class="filterbar">
+        <label>Sort
+          <select id="fSort">
+            <option value="relevance">Relevance</option>
+            <option value="installs">Most installed</option>
+            <option value="rating">Highest rated</option>
+            <option value="updated">Recently updated</option>
+            <option value="new">Newest</option>
+            <option value="name">Name A–Z</option>
+          </select>
+        </label>
+        <label>Active installs
+          <select id="fInstalls">
+            <option value="0:0">Any</option>
+            <option value="0:500">Under 500</option>
+            <option value="0:1000">Under 1K</option>
+            <option value="1000:10000">1K – 10K</option>
+            <option value="10000:50000">10K – 50K</option>
+            <option value="50000:200000">50K – 200K</option>
+            <option value="200000:1000000">200K – 1M</option>
+            <option value="1000000:0">1M+</option>
+          </select>
+        </label>
+        <label>Min rating
+          <select id="fRating">
+            <option value="0">Any</option>
+            <option value="60">★ 3+</option>
+            <option value="80">★ 4+</option>
+          </select>
+        </label>
+        <button class="btn ghost sm" id="fReset" title="Reset filters">Reset</button>
+      </div>
+      <div id="searchStatus" class="status"></div>
+      <div class="grid" id="results"></div>
+      <div class="pager" id="pager" hidden></div>
+    </section>
+
+    <!-- JOBS -->
+    <section class="view" id="view-jobs">
+      <div class="toolbar">
+        <div class="filters" id="jobFilters">
+          <button class="chip active" data-filter="all">All</button>
+          <button class="chip" data-filter="active">Active</button>
+          <button class="chip" data-filter="done">Done</button>
+          <button class="chip" data-filter="failed">Failed</button>
+        </div>
+        <button class="btn ghost" id="clearJobs">Clear finished</button>
+      </div>
+      <div id="jobsList" class="jobs"></div>
+      <div class="empty" id="jobsEmpty">No scans yet. Find a plugin in <b>Discover</b> and scan a version.</div>
+    </section>
+
+    <!-- DIFF -->
+    <section class="view" id="view-diff">
+      <div class="diff-setup">
+        <h2>Compare findings across two scanned versions</h2>
+        <p class="muted">Scan at least two versions of the same plugin first, then pick them here to see which findings were <b>introduced</b> or <b>fixed</b>.</p>
+        <div class="diff-controls">
+          <select id="diffSlug"><option value="">choose a plugin…</option></select>
+          <select id="diffA"><option value="">version A…</option></select>
+          <span>→</span>
+          <select id="diffB"><option value="">version B…</option></select>
+          <button class="btn" id="diffRun">Compare</button>
+        </div>
+      </div>
+      <div id="diffResult"></div>
+    </section>
+  </main>
+
+  <!-- Plugin detail drawer -->
+  <div class="drawer-overlay" id="overlay" hidden></div>
+  <aside class="drawer" id="drawer" hidden></aside>
+
+  <div class="toasts" id="toasts"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
