@@ -1,0 +1,925 @@
+package tools
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"image"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// 可选系统视频编码器探针（基于本机或缓存目录中的 ffmpeg，零 cgo 与零硬依赖）：
+// - 支持 H.265 (HEVC) 与 H.264 (AVC) 双模探测与协商。
+// - 采用 fragmented MP4 (frag_every_frame+empty_moov+default_base_moof) 管道输出，
+//   按 4 字节 box 长度精确自定界单帧，0ms 等待且绝不依赖下一帧，再将 AVCC/HVCC 转为 Annex-B。
+// - 若系统未安装 ffmpeg 或设置 REMOTE_DESKTOP_VIDEO_ENCODER=off，立即返回 errNoVideoEncoder，
+//   由 desktop_stream 无感保持纯 Go JPEG/Delta 基线。
+
+type ffmpegVideoEncoder struct {
+	mu         sync.Mutex
+	family     string // "h265" | "h264"
+	name       string
+	w, h       int
+	bitrateBps int
+	fps        int
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	frameCh    chan []byte
+	errCh      chan error
+	psMu       sync.Mutex
+	cachedVPS  []byte
+	cachedSPS  []byte
+	cachedPPS  []byte
+	primed     bool
+	pipeDepth  int // 首帧预热后测得的管线缓冲帧数，用于静止时冲刷尾帧
+	closed     bool
+}
+
+var (
+	ffmpegProbeMu  sync.Mutex
+	ffmpegProbed   bool
+	ffmpegPath     string
+	ffmpegEncoders map[string]bool
+)
+
+func resetFFmpegProbeCache() {
+	ffmpegProbeMu.Lock()
+	ffmpegProbed = false
+	ffmpegPath = ""
+	ffmpegEncoders = nil
+	ffmpegProbeMu.Unlock()
+}
+
+func probeFFmpegEncoders() (string, map[string]bool) {
+	ffmpegProbeMu.Lock()
+	defer ffmpegProbeMu.Unlock()
+	if ffmpegProbed {
+		return ffmpegPath, ffmpegEncoders
+	}
+	ffmpegProbed = true
+	p := findFFmpegBinary()
+	if p == "" {
+		maybeAutoDownloadFFmpegAsync()
+		return "", nil
+	}
+	out, err := exec.Command(p, "-hide_banner", "-encoders").CombinedOutput()
+	if err != nil {
+		return "", nil
+	}
+	ffmpegPath = p
+	ffmpegEncoders = map[string]bool{}
+	cands := []string{
+		"hevc_mf", "hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_videotoolbox", "hevc_vaapi", "hevc_v4l2m2m", "libx265",
+		"h264_mf", "h264_nvenc", "h264_qsv", "h264_amf", "h264_videotoolbox", "h264_vaapi", "h264_v4l2m2m", "libx264",
+	}
+	for _, cand := range cands {
+		if bytes.Contains(out, []byte(cand)) {
+			ffmpegEncoders[cand] = true
+		}
+	}
+	return ffmpegPath, ffmpegEncoders
+}
+
+// ---------- 硬件编码器运行时校验 ----------
+// 仅凭 `ffmpeg -encoders` 的列表会误判：Windows 上 hevc_mf 可能列出了编码器、实际提交首帧
+// 却返回 0x80004005；虚拟机/远程桌面里 NVENC/QSV 也可能没有可用设备。这里对候选编码器做一次
+// 极小的真实编码（64x64、3 帧、输出到 null），成功才认为可用；结果按进程缓存。
+
+var (
+	encoderUsableMu sync.Mutex
+	encoderUsableOK = map[string]bool{}
+)
+
+func resetEncoderUsabilityCacheForTest() {
+	encoderUsableMu.Lock()
+	encoderUsableOK = map[string]bool{}
+	encoderUsableMu.Unlock()
+}
+
+func vaapiDevice() string {
+	if d := strings.TrimSpace(os.Getenv("REMOTE_DESKTOP_VAAPI_DEVICE")); d != "" {
+		return d
+	}
+	return "/dev/dri/renderD128"
+}
+
+func isVAAPIEncoder(name string) bool { return strings.Contains(strings.ToLower(name), "vaapi") }
+
+// videoEncoderTuning 各编码器的低延迟参数；试编与正式流共用同一组参数，保证探针结论有效。
+func videoEncoderTuning(name string) []string {
+	low := strings.ToLower(name)
+	switch {
+	case strings.Contains(low, "nvenc"):
+		return []string{"-preset", "p1", "-tune", "ull", "-rc", "vbr", "-zerolatency", "1", "-delay", "0"}
+	case strings.Contains(low, "qsv"):
+		// async_depth 默认 4 会把首帧压住好几帧，实时流必须降到 1
+		return []string{"-preset", "veryfast", "-look_ahead", "0", "-async_depth", "1"}
+	case strings.Contains(low, "amf"):
+		return []string{"-quality", "speed", "-usage", "ultralowlatency"}
+	case strings.Contains(low, "videotoolbox"):
+		return []string{"-realtime", "1"}
+	}
+	return nil
+}
+
+func encoderSmokeArgs(name string) []string {
+	args := []string{"-hide_banner", "-loglevel", "error"}
+	if isVAAPIEncoder(name) {
+		args = append(args, "-vaapi_device", vaapiDevice())
+	}
+	// 256x144：部分 QSV 驱动在 64x64 这种极小分辨率下会卡死，真实流最小也有几百像素
+	args = append(args, "-f", "lavfi", "-i", "color=c=black:s=256x144:r=10", "-frames:v", "3", "-an", "-c:v", name)
+	if isVAAPIEncoder(name) {
+		args = append(args, "-vf", "format=nv12,hwupload")
+	}
+	args = append(args, videoEncoderTuning(name)...)
+	args = append(args, "-f", "null", "-")
+	return args
+}
+
+func encoderUsable(bin, name string) bool {
+	encoderUsableMu.Lock()
+	if v, ok := encoderUsableOK[name]; ok {
+		encoderUsableMu.Unlock()
+		return v
+	}
+	encoderUsableMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	ok := exec.CommandContext(ctx, bin, encoderSmokeArgs(name)...).Run() == nil
+	encoderUsableMu.Lock()
+	encoderUsableOK[name] = ok
+	encoderUsableMu.Unlock()
+	return ok
+}
+
+// autoEncoderOrder 平台默认的硬件优先顺序。H.264 保持 libx264 优先（画质/延迟更稳），
+// 仅在没有 libx264 时才用系统 MFT；H.265 只在硬件编码器真实可用时自动启用。
+func autoEncoderOrder(family, goos string) []string {
+	if family == "h265" || family == "hevc" {
+		switch goos {
+		case "windows":
+			return []string{"hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_mf"}
+		case "linux":
+			return []string{"hevc_nvenc", "hevc_qsv", "hevc_vaapi", "hevc_v4l2m2m"}
+		case "darwin":
+			return []string{"hevc_videotoolbox"}
+		}
+		return nil
+	}
+	switch goos {
+	case "windows":
+		return []string{"libx264", "h264_mf"}
+	case "darwin":
+		return []string{"h264_videotoolbox", "libx264"}
+	default:
+		return []string{"libx264"}
+	}
+}
+
+func selectVideoCodecName(family, override string, avail map[string]bool, usable func(string) bool) string {
+	return selectVideoCodecNameFor(family, override, avail, usable, runtime.GOOS)
+}
+
+// selectVideoCodecNameFor 同 selectVideoCodecName，但可指定平台，便于单测覆盖各 OS 的顺序。
+func selectVideoCodecNameFor(family, override string, avail map[string]bool, usable func(string) bool, goos string) string {
+	ov := strings.ToLower(strings.TrimSpace(override))
+	switch ov {
+	case "off", "0", "false", "none":
+		return ""
+	}
+	if usable == nil {
+		usable = func(string) bool { return true }
+	}
+	pick := func(name string) bool { return avail[name] && usable(name) }
+
+	if family == "h265" || family == "hevc" {
+		switch ov {
+		case "x265", "libx265":
+			if pick("libx265") {
+				return "libx265"
+			}
+			return ""
+		case "nvenc", "hevc_nvenc":
+			if pick("hevc_nvenc") {
+				return "hevc_nvenc"
+			}
+			return ""
+		case "qsv", "hevc_qsv":
+			if pick("hevc_qsv") {
+				return "hevc_qsv"
+			}
+			return ""
+		case "amf", "hevc_amf":
+			if pick("hevc_amf") {
+				return "hevc_amf"
+			}
+			return ""
+		case "mf", "hevc_mf":
+			if pick("hevc_mf") {
+				return "hevc_mf"
+			}
+			return ""
+		case "vt", "videotoolbox", "hevc_videotoolbox":
+			if pick("hevc_videotoolbox") {
+				return "hevc_videotoolbox"
+			}
+			return ""
+		case "vaapi", "hevc_vaapi":
+			if pick("hevc_vaapi") {
+				return "hevc_vaapi"
+			}
+			return ""
+		case "v4l2m2m", "hevc_v4l2m2m":
+			if pick("hevc_v4l2m2m") {
+				return "hevc_v4l2m2m"
+			}
+			return ""
+		}
+		if strings.HasPrefix(ov, "h264") || ov == "x264" || ov == "libx264" {
+			return ""
+		}
+		// 自动：libx265 软编耗时是 libx264 的 5~7 倍，仍只在显式指定时使用。
+		for _, c := range autoEncoderOrder("h265", goos) {
+			if pick(c) {
+				return c
+			}
+		}
+		return ""
+	}
+
+	switch ov {
+	case "x264", "libx264":
+		if pick("libx264") {
+			return "libx264"
+		}
+		return ""
+	case "mf", "h264_mf":
+		if pick("h264_mf") {
+			return "h264_mf"
+		}
+		return ""
+	case "nvenc", "h264_nvenc":
+		if pick("h264_nvenc") {
+			return "h264_nvenc"
+		}
+		return ""
+	case "qsv", "h264_qsv":
+		if pick("h264_qsv") {
+			return "h264_qsv"
+		}
+		return ""
+	case "amf", "h264_amf":
+		if pick("h264_amf") {
+			return "h264_amf"
+		}
+		return ""
+	case "vt", "videotoolbox", "h264_videotoolbox":
+		if pick("h264_videotoolbox") {
+			return "h264_videotoolbox"
+		}
+		return ""
+	case "vaapi", "h264_vaapi":
+		if pick("h264_vaapi") {
+			return "h264_vaapi"
+		}
+		return ""
+	case "v4l2m2m", "h264_v4l2m2m":
+		if pick("h264_v4l2m2m") {
+			return "h264_v4l2m2m"
+		}
+		return ""
+	}
+	for _, c := range autoEncoderOrder("h264", goos) {
+		if pick(c) {
+			return c
+		}
+	}
+	return ""
+}
+
+// newSystemH264Encoder 保持向后兼容。
+func newSystemH264Encoder(w, h, bitrateBps, fps int) (VideoEncoder, error) {
+	return newSystemVideoEncoder("h264", w, h, bitrateBps, fps)
+}
+
+// newSystemVideoEncoder 探测并启动指定编码家族（"h265" 或 "h264"）的系统编码器。
+func newSystemVideoEncoder(family string, w, h, bitrateBps, fps int) (VideoEncoder, error) {
+	w &^= 1
+	h &^= 1
+	if w < 16 || h < 16 {
+		return nil, fmt.Errorf("invalid video dimensions %dx%d", w, h)
+	}
+	fam := strings.ToLower(strings.TrimSpace(family))
+	if fam == "hevc" {
+		fam = "h265"
+	}
+	if fam != "h264" && fam != "h265" {
+		return nil, errNoVideoEncoder
+	}
+	override := os.Getenv("REMOTE_DESKTOP_VIDEO_ENCODER")
+	if strings.EqualFold(strings.TrimSpace(override), "off") {
+		return nil, errNoVideoEncoder
+	}
+	bin, avail := probeFFmpegEncoders()
+	if bin == "" || len(avail) == 0 {
+		return nil, errNoVideoEncoder
+	}
+	codec := selectVideoCodecName(fam, override, avail, func(c string) bool { return encoderUsable(bin, c) })
+	if codec == "" {
+		return nil, errNoVideoEncoder
+	}
+	enc := &ffmpegVideoEncoder{
+		family:     fam,
+		name:       codec,
+		w:          w,
+		h:          h,
+		bitrateBps: clampBitrate(bitrateBps),
+		fps:        fps,
+	}
+	if err := enc.start(bin); err != nil {
+		return nil, err
+	}
+	return enc, nil
+}
+
+func (e *ffmpegVideoEncoder) start(bin string) error {
+	vaapi := isVAAPIEncoder(e.name)
+	args := []string{
+		"-hide_banner", "-loglevel", "error",
+		"-fflags", "nobuffer",
+		"-flags", "low_delay",
+		"-probesize", "32",
+		"-analyzeduration", "0",
+	}
+	if vaapi {
+		args = append(args, "-vaapi_device", vaapiDevice())
+	}
+	args = append(args,
+		"-f", "rawvideo",
+		"-pix_fmt", "rgba",
+		"-s", fmt.Sprintf("%dx%d", e.w, e.h),
+		"-r", strconv.Itoa(e.fps),
+		"-i", "pipe:0",
+		"-an",
+		"-vsync", "0",
+		"-c:v", e.name,
+	)
+	if vaapi {
+		// VAAPI 编码器只吃硬件帧：RGBA 先转 NV12 再上传 GPU
+		args = append(args, "-vf", "format=nv12,hwupload")
+	} else {
+		args = append(args, "-pix_fmt", "yuv420p")
+	}
+	args = append(args, "-b:v", strconv.Itoa(e.bitrateBps))
+	hw := e.name != "libx264" && e.name != "libx265"
+	if hw {
+		// 硬件编码器用 VBR + 半码率 VBV，压低首帧/突发延迟
+		args = append(args, "-maxrate", strconv.Itoa(e.bitrateBps), "-bufsize", strconv.Itoa(e.bitrateBps/2))
+	}
+	args = append(args, "-g", strconv.Itoa(e.fps*2), "-bf", "0")
+	args = append(args, videoEncoderTuning(e.name)...)
+	if e.family == "h265" {
+		if e.name == "libx265" {
+			args = append(args, "-preset", "ultrafast", "-tune", "zerolatency",
+				"-x265-params", "frame-threads=1:bframes=0:log-level=error")
+		}
+		args = append(args, "-tag:v", "hvc1")
+	} else if e.name == "libx264" {
+		args = append(args,
+			"-preset", "ultrafast",
+			"-tune", "zerolatency",
+			"-threads", "0",
+			"-maxrate", strconv.Itoa(e.bitrateBps),
+			"-bufsize", strconv.Itoa(e.bitrateBps/2),
+			"-profile:v", "baseline",
+		)
+	}
+	args = append(args,
+		"-flush_packets", "1",
+		"-f", "mp4",
+		"-movflags", "frag_every_frame+empty_moov+default_base_moof",
+		"pipe:1",
+	)
+
+	cmd := exec.Command(bin, args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	e.cmd = cmd
+	e.stdin = stdin
+	e.frameCh = make(chan []byte, 4)
+	e.errCh = make(chan error, 1)
+	go e.readMP4Boxes(stdout)
+	return nil
+}
+
+// readMP4Boxes 按 ISO-BMFF 4 字节大端长度精确逐 box 读取，将 moov 中的参数集与每个 mdat 帧转为 Annex-B。
+func (e *ffmpegVideoEncoder) readMP4Boxes(r io.Reader) {
+	br := bufio.NewReaderSize(r, 128*1024)
+	var hdr [8]byte
+	for {
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			e.errCh <- err
+			close(e.frameCh)
+			return
+		}
+		size := uint64(binary.BigEndian.Uint32(hdr[0:4]))
+		boxType := string(hdr[4:8])
+		headerLen := uint64(8)
+		if size == 1 {
+			var ext [8]byte
+			if _, err := io.ReadFull(br, ext[:]); err != nil {
+				e.errCh <- err
+				close(e.frameCh)
+				return
+			}
+			size = binary.BigEndian.Uint64(ext[:])
+			headerLen = 16
+		}
+		if size < headerLen || size > 64<<20 {
+			e.errCh <- fmt.Errorf("invalid mp4 box %q size=%d", boxType, size)
+			close(e.frameCh)
+			return
+		}
+		body := make([]byte, size-headerLen)
+		if _, err := io.ReadFull(br, body); err != nil {
+			e.errCh <- err
+			close(e.frameCh)
+			return
+		}
+		switch boxType {
+		case "moov":
+			e.parseMoovParamSets(body)
+		case "mdat":
+			annexB := mdatToAnnexB(body)
+			if len(annexB) == 0 {
+				// 两种格式都解析不出 NAL：绝不能静默丢帧继续，否则会出现「编码器看似正常、
+				// 实际每帧都被吞掉」的黑屏。令 Encode 收到错误，交给熔断器切下一个候选/回落 JPEG。
+				e.errCh <- fmt.Errorf("unrecognized mdat format (%d bytes)", len(body))
+				close(e.frameCh)
+				return
+			}
+			select {
+			case e.frameCh <- annexB:
+			default:
+				select {
+				case <-e.frameCh:
+				default:
+				}
+				select {
+				case e.frameCh <- annexB:
+				default:
+				}
+			}
+		}
+	}
+}
+
+func (e *ffmpegVideoEncoder) parseMoovParamSets(moovBody []byte) {
+	if e.family == "h265" {
+		if hvcc := findMP4SubBox(moovBody, "hvcC"); len(hvcc) > 23 {
+			vps, sps, pps := parseHVCC(hvcc)
+			e.psMu.Lock()
+			if len(vps) > 0 {
+				e.cachedVPS = vps
+			}
+			if len(sps) > 0 {
+				e.cachedSPS = sps
+			}
+			if len(pps) > 0 {
+				e.cachedPPS = pps
+			}
+			e.psMu.Unlock()
+		}
+		return
+	}
+	if avcc := findMP4SubBox(moovBody, "avcC"); len(avcc) > 7 {
+		sps, pps := parseAVCC(avcc)
+		e.psMu.Lock()
+		if len(sps) > 0 {
+			e.cachedSPS = sps
+		}
+		if len(pps) > 0 {
+			e.cachedPPS = pps
+		}
+		e.psMu.Unlock()
+	}
+}
+
+func findMP4SubBox(b []byte, tag string) []byte {
+	t := []byte(tag)
+	for off := 0; off+8 <= len(b); {
+		idx := bytes.Index(b[off:], t)
+		if idx < 0 {
+			return nil
+		}
+		pos := off + idx
+		if pos >= 4 {
+			sz := int(binary.BigEndian.Uint32(b[pos-4 : pos]))
+			if sz >= 8 && pos-4+sz <= len(b) {
+				return b[pos+4 : pos-4+sz]
+			}
+		}
+		off = pos + 4
+	}
+	return nil
+}
+
+func parseAVCC(b []byte) (sps, pps []byte) {
+	if len(b) < 7 {
+		return nil, nil
+	}
+	pos := 5
+	numSPS := int(b[pos] & 0x1F)
+	pos++
+	for i := 0; i < numSPS && pos+2 <= len(b); i++ {
+		n := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+		pos += 2
+		if pos+n > len(b) {
+			return sps, pps
+		}
+		if sps == nil && n > 0 {
+			sps = append([]byte(nil), b[pos:pos+n]...)
+		}
+		pos += n
+	}
+	if pos >= len(b) {
+		return sps, pps
+	}
+	numPPS := int(b[pos])
+	pos++
+	for i := 0; i < numPPS && pos+2 <= len(b); i++ {
+		n := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+		pos += 2
+		if pos+n > len(b) {
+			return sps, pps
+		}
+		if pps == nil && n > 0 {
+			pps = append([]byte(nil), b[pos:pos+n]...)
+		}
+		pos += n
+	}
+	return sps, pps
+}
+
+func parseHVCC(b []byte) (vps, sps, pps []byte) {
+	if len(b) < 23 {
+		return nil, nil, nil
+	}
+	numArr := int(b[22])
+	pos := 23
+	for i := 0; i < numArr && pos+3 <= len(b); i++ {
+		nalType := b[pos] & 0x3F
+		numNalus := int(binary.BigEndian.Uint16(b[pos+1 : pos+3]))
+		pos += 3
+		for j := 0; j < numNalus && pos+2 <= len(b); j++ {
+			n := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+			pos += 2
+			if pos+n > len(b) {
+				return vps, sps, pps
+			}
+			nal := append([]byte(nil), b[pos:pos+n]...)
+			switch nalType {
+			case 32:
+				if vps == nil {
+					vps = nal
+				}
+			case 33:
+				if sps == nil {
+					sps = nal
+				}
+			case 34:
+				if pps == nil {
+					pps = nal
+				}
+			}
+			pos += n
+		}
+	}
+	return vps, sps, pps
+}
+
+// mdatToAnnexB 把 mdat 内容统一转成 Annex-B。
+// fMP4 的 mdat 通常是 AVCC/HVCC 长度前缀，但部分硬件编码器（远端实测 ffmpeg 4.1.9 +
+// hevc_vaapi/h264_vaapi，movflags=frag_every_frame）直接写 Annex-B 起始码。此时按长度
+// 前缀解析会把 00 00 00 01 当成「长度 1」，只留一个 AUD 字节，参数集与 IDR 全丢，
+// 表现为每帧 5 字节、永不关键帧、前端黑屏。
+//
+// 判定顺序：
+//  1. 以 4 字节起始码 (00 00 00 01) 开头 → 按 Annex-B 原样返回。这一条在字节层面
+//     与「首 NAL 长度恰为 1 的 AVCC」不可区分，故存在残余误判可能，见文件末尾那条
+//     用例的说明；生产编码器几乎不产出 1 字节首 NAL，风险可忽略。
+//  2. 以 3 字节起始码开头且形状像 Annex-B → 原样返回。这一条必须在 AVCC 解析**之前**：
+//     否则「00 00 01 41 + 321 字节 + 00 00 00 01 + 1 字节」这样的真 Annex-B 会被
+//     读成「首长度 0x141 恰好消费完中段、尾段长度 1」，整段按 AVCC 展开，首个 NAL 头
+//     被当成长度吃掉。长度门槛放宽到 ≥1 之后这种误判才成立，顺序必须相应对调。
+//  3. 否则按 AVCC 严格解析：必须**恰好消费完整个 mdat**。
+//  4. 都判不出返回 nil，由上层熔断回落 JPEG——宁可显式失败，也不能把一段畸形 AVCC
+//     原样透传成「合法」码流。
+func mdatToAnnexB(mdat []byte) []byte {
+	if mdatStartsAnnexB(mdat) {
+		return mdat
+	}
+	if looksLikeAnnexB(mdat) {
+		return mdat
+	}
+	if out, ok := avccToAnnexBStrict(mdat); ok {
+		return out
+	}
+	return nil
+}
+
+// mdatStartsAnnexB 判断 mdat 是否以 4 字节 Annex-B 起始码开头。
+func mdatStartsAnnexB(mdat []byte) bool {
+	return len(mdat) >= 4 && mdat[0] == 0 && mdat[1] == 0 && mdat[2] == 0 && mdat[3] == 1
+}
+
+// avccToAnnexBStrict 按 AVCC 长度前缀解析，只有整段恰好消费完、每个长度都 ≥1 字节
+// 且确实落在 mdat 内才算成功。
+//
+// 门槛不能定在「≥2 字节」：H.264 允许 1 字节 NAL（EOS/filler），若据此判失败，
+// 输入会落到下面的 Annex-B 兜底；而合法 AVCC 很容易同时满足「严格解析失败 + 形似
+// Annex-B」，被原样透传后下游按长度头切坏。
+//
+// 放宽到 ≥1 的代价：把「00 00 00 01 起头的真 Annex-B」读成长度 1 也会成功。但那种
+// 帧早已被 mdatToAnnexB 的第 1 条在进入本函数之前拦下并原样返回，不会走到这里。
+func avccToAnnexBStrict(mdat []byte) ([]byte, bool) {
+	out := make([]byte, 0, len(mdat)+16)
+	pos := 0
+	for pos+4 <= len(mdat) {
+		n := int(binary.BigEndian.Uint32(mdat[pos : pos+4]))
+		pos += 4
+		if n < 1 || pos+n > len(mdat) {
+			return nil, false
+		}
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, mdat[pos:pos+n]...)
+		pos += n
+	}
+	if pos != len(mdat) {
+		return nil, false
+	}
+	return out, true
+}
+
+// looksLikeAnnexB 判断一段 mdat 是否真是 Annex-B（用于 3 字节起始码开头的帧）。
+//
+// 两条同时成立才采纳：
+//   - 整段以起始码开头（3 或 4 字节）。Annex-B 帧按定义由起始码切分，首字节就是
+//     起始码；只在中间某处偶然出现 00 00 01 的输入（合法 AVCC 的长度前缀内部极
+//     常见）不足以说明它是 Annex-B。
+//   - 切出的每个 NAL 首字节都像合法的 H.264/H.265 头。
+//
+// 这条判据取代了旧版「mdat 里任意位置含 00 00 01 就原样返回」的兜底：后者会把合法
+// AVCC 误判成 Annex-B 原样透传，下游按长度头切分导致参数集/IDR 丢失——恰好是它
+// 想修的黑屏问题的镜像。
+//
+// 曾试图再加「NAL 覆盖到末尾」「起始码总长 ≥3」两条，但它们恒为真：splitAnnexBNALs
+// 返回的末段切片必然延伸到 len(mdat)，而 len(mdat) 减去各 NAL 长度之和恰好就是起始码
+// 总长，至少含入口那一个 3 字节码。写成判据只会让后来的维护者误以为多了一层防护。
+//
+// 残余盲区：整段以 00 00 00 01 开头时，前面的「4 字节起始码」判据已先命中，本函数
+// 不会被调用；那种输入若其实是「首 NAL 长度恰为 1」的 AVCC，会被原样按 Annex-B 处理。
+// 两者在字节上完全同形，无解。
+func looksLikeAnnexB(mdat []byte) bool {
+	if !mdatStartsAnnexBAt(mdat) {
+		return false
+	}
+	nals := splitAnnexBNALs(mdat)
+	if len(nals) == 0 {
+		return false
+	}
+	for _, n := range nals {
+		if len(n) == 0 || !plausibleNALHeader(n) {
+			return false
+		}
+	}
+	return true
+}
+
+// mdatStartsAnnexBAt 判断是否以 3 字节或 4 字节 Annex-B 起始码开头。
+func mdatStartsAnnexBAt(b []byte) bool {
+	if len(b) >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1 {
+		return true
+	}
+	return len(b) >= 3 && b[0] == 0 && b[1] == 0 && b[2] == 1
+}
+
+// plausibleNALHeader 粗判 NAL 首字节是否是合法的 H.264/H.265 头（两者编码不同，
+// 任一成立即可）。只用来区分「这段像不像 Annex-B」，不承担严格校验。
+//
+// H.264：首字节低 5 位是 nal_unit_type，1..12 是当前标准在用的类型（13..18 保留）。
+// H.265：首字节 bit1..6 是 nal_unit_type，合法值 0..40 且 41..47 为保留。
+func plausibleNALHeader(nal []byte) bool {
+	if len(nal) == 0 {
+		return false
+	}
+	b := nal[0]
+	if t := b & 0x1f; t >= 1 && t <= 12 {
+		return true
+	}
+	if t := (b >> 1) & 0x3f; t <= 40 {
+		return true
+	}
+	return false
+}
+
+func (e *ffmpegVideoEncoder) Name() string { return e.name }
+
+// PipelineDepth 返回 FFmpeg 编码管线内部缓冲的帧数（至少 2），供推流循环在画面刚静止时
+// 补喂同帧把最新画面（如刚打的字、刚停下的窗口）立即冲出管线。
+func (e *ffmpegVideoEncoder) PipelineDepth() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pipeDepth > 0 {
+		return e.pipeDepth
+	}
+	return 2
+}
+
+func (e *ffmpegVideoEncoder) writeRGBA(rgba *image.RGBA) error {
+	if rgba.Stride == e.w*4 {
+		_, err := e.stdin.Write(rgba.Pix[:e.w*e.h*4])
+		return err
+	}
+	rowBytes := e.w * 4
+	for y := 0; y < e.h; y++ {
+		off := y * rgba.Stride
+		if _, err := e.stdin.Write(rgba.Pix[off : off+rowBytes]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *ffmpegVideoEncoder) Encode(rgba *image.RGBA, _ bool) ([]byte, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.stdin == nil {
+		return nil, false, errors.New("encoder closed")
+	}
+	b := rgba.Bounds()
+	if b.Dx() != e.w || b.Dy() != e.h {
+		return nil, false, fmt.Errorf("frame size %dx%d != encoder %dx%d", b.Dx(), b.Dy(), e.w, e.h)
+	}
+	if err := e.writeRGBA(rgba); err != nil {
+		return nil, false, err
+	}
+	// FFmpeg rawvideo(1) + fMP4 muxer(1) 管线至少有 2 帧启动缓冲，部分硬件编码器
+	// 还会额外缓冲 1~3 帧。首帧先多喂 2 次同帧；若短暂等待后仍未吐出首帧 mdat，
+	// 再按需补喂最多 4 次，既不让深管线硬编死等超时，也不给浅管线编码器增加额外延迟。
+	firstFrame := false
+	if !e.primed {
+		e.primed = true
+		firstFrame = true
+		for i := 0; i < 2; i++ {
+			if err := e.writeRGBA(rgba); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	timeout := 1500 * time.Millisecond
+	if firstFrame {
+		timeout = 3500 * time.Millisecond
+		// 硬件编码器首次初始化（驱动/设备上下文）明显更慢，实测 QSV 约 2.8s，给足余量
+		if e.name != "libx264" && e.name != "libx265" {
+			timeout = 6000 * time.Millisecond
+		}
+	}
+	var (
+		frame []byte
+		ok    bool
+	)
+	if firstFrame {
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		const maxExtraPrime = 4
+		extraFed := 0
+		step := time.NewTimer(250 * time.Millisecond)
+		defer step.Stop()
+	primeWait:
+		for {
+			select {
+			case frame, ok = <-e.frameCh:
+				if !ok {
+					return nil, false, io.EOF
+				}
+				e.pipeDepth = 2 + extraFed
+				break primeWait
+			case err := <-e.errCh:
+				return nil, false, err
+			case <-deadline.C:
+				return nil, false, fmt.Errorf("%s encode timeout", e.family)
+			case <-step.C:
+				if extraFed < maxExtraPrime {
+					extraFed++
+					if err := e.writeRGBA(rgba); err != nil {
+						return nil, false, err
+					}
+					step.Reset(250 * time.Millisecond)
+				}
+			}
+		}
+	} else {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case frame, ok = <-e.frameCh:
+			if !ok {
+				return nil, false, io.EOF
+			}
+		case err := <-e.errCh:
+			return nil, false, err
+		case <-timer.C:
+			return nil, false, fmt.Errorf("%s encode timeout", e.family)
+		}
+	}
+	{
+		e.psMu.Lock()
+		vps, sps, pps := e.cachedVPS, e.cachedSPS, e.cachedPPS
+		e.psMu.Unlock()
+		if e.family == "h265" {
+			if nv, ns, np := extractHEVCParamSets(frame); len(nv) > 0 && len(ns) > 0 && len(np) > 0 {
+				vps, sps, pps = nv, ns, np
+				e.psMu.Lock()
+				e.cachedVPS, e.cachedSPS, e.cachedPPS = nv, ns, np
+				e.psMu.Unlock()
+			}
+			isKey := hevcHasIDR(frame)
+			if isKey {
+				frame = ensureHEVCParamSetsBeforeIDR(frame, vps, sps, pps)
+			}
+			return frame, isKey, nil
+		}
+		if ns, np := extractSPSPPS(frame); len(ns) > 0 && len(np) > 0 {
+			sps, pps = ns, np
+			e.psMu.Lock()
+			e.cachedSPS, e.cachedPPS = ns, np
+			e.psMu.Unlock()
+		}
+		isKey := annexBHasIDR(frame)
+		if isKey {
+			frame = ensureSPSPPSBeforeIDR(frame, sps, pps)
+		}
+		return frame, isKey, nil
+	}
+}
+
+func (e *ffmpegVideoEncoder) Reconfigure(w, h, bitrateBps, fps int) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	w &^= 1
+	h &^= 1
+	if w < 16 || h < 16 {
+		return fmt.Errorf("invalid video dimensions %dx%d", w, h)
+	}
+	e.closeLocked()
+	e.w, e.h, e.bitrateBps, e.fps = w, h, clampBitrate(bitrateBps), fps
+	e.primed = false
+	e.closed = false
+	bin, _ := probeFFmpegEncoders()
+	if bin == "" {
+		return errNoVideoEncoder
+	}
+	return e.start(bin)
+}
+
+func (e *ffmpegVideoEncoder) Close() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.closeLocked()
+}
+
+func (e *ffmpegVideoEncoder) closeLocked() {
+	e.closed = true
+	if e.stdin != nil {
+		_ = e.stdin.Close()
+		e.stdin = nil
+	}
+	if e.cmd != nil && e.cmd.Process != nil {
+		_ = e.cmd.Process.Kill()
+		_ = e.cmd.Wait()
+		e.cmd = nil
+	}
+}

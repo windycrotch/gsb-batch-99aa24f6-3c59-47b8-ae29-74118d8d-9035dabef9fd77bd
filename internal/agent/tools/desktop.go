@@ -1,0 +1,612 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"strings"
+	"time"
+
+	"github.com/remote-assist/tool/internal/agent"
+)
+
+// 远程桌面：screen_capture（取屏幕 JPEG）与 input（注入鼠标键盘）。
+// 平台相关的捕获/注入由 DesktopOps 抽象，Windows 见 desktop_windows.go，其他平台暂不支持。
+
+const (
+	desktopDefaultMaxWidth = 1280
+	desktopMinMaxWidth     = 160
+	desktopDefaultQuality  = 60
+	// desktopMaxJPEGBytes 单帧 JPEG 上限。relay 单条消息上限 4 MiB，base64 后膨胀约 1/3，
+	// 这里留足余量；超限时自动降质量重编。
+	desktopMaxJPEGBytes = 1 << 20
+	desktopMaxEvents    = 200
+	desktopMaxTextLen   = 4096
+)
+
+// ErrDesktopDisabled 对端未用 --enable-desktop 启动时返回。
+var ErrDesktopDisabled = errors.New("desktop_disabled: share 端未启用远程桌面，需被控端带 --enable-desktop 重新启动 share")
+
+// ErrDesktopUnsupported 当前平台没有捕获/注入实现。
+var ErrDesktopUnsupported = errors.New("desktop_unsupported: 当前平台暂不支持远程桌面")
+
+// ErrSASUnsupported 对端平台无法发送 Ctrl+Alt+Del（只有 Windows 支持）。
+var ErrSASUnsupported = errors.New("sas_unsupported: 对端不是 Windows，无法发送 Ctrl+Alt+Del")
+
+// ErrLockUnsupported 对端平台没有投递锁屏的实现（Linux 需在远端用 loginctl 等方式）。
+var ErrLockUnsupported = errors.New("lock_unsupported: 对端系统无法通过远程会话投递锁屏")
+
+// DesktopOps 平台后端。所有坐标均为物理像素（虚拟桌面坐标系）。
+type DesktopOps struct {
+	// Displays 返回显示器个数（主显示器为 0）。
+	Displays func() (int, error)
+	// Capture 抓取指定显示器整屏，返回图像及其在虚拟桌面中的矩形。
+	Capture func(display int) (*image.RGBA, image.Rectangle, error)
+	// CaptureHint 可选：同 Capture，另返回本幅所基于的上一幅图像 prev 及相对 prev 的变化区域 dirty（图像坐标），
+	// 让调用方只重算变化部分的哈希；prev 为 nil 表示没有提示。返回的图像不得被调用方或后端再修改。
+	CaptureHint func(display int) (img *image.RGBA, r image.Rectangle, prev *image.RGBA, dirty image.Rectangle, err error)
+	// CaptureScaledHint 可选：在 CaptureHint 基础上接收目标 maxWidth，允许后端（如 Linux XRender）
+	// 在服务端直接缩放后再读回像素；r 仍为显示器真实物理矩形。
+	CaptureScaledHint func(display, maxWidth int) (img *image.RGBA, r image.Rectangle, prev *image.RGBA, dirty image.Rectangle, err error)
+	// Bounds 返回指定显示器在虚拟桌面中的矩形。
+	Bounds func(display int) (image.Rectangle, error)
+	// Mouse kind: move | down | up | wheel；button: left|right|middle；wheel 用 delta（>0 向下滚）。
+	Mouse func(kind string, x, y int, button string, delta int) error
+	// Key 按浏览器 KeyboardEvent.key 命名（Enter、ArrowLeft、F5、a ...）。
+	Key func(key string, up bool) error
+	// Text 直接输入一段 Unicode 文本。
+	Text func(s string) error
+	// SAS 发送 Ctrl+Alt+Del（安全注意序列）。普通按键注入伪造不出来，
+	// 各平台按自己的系统接口实现；不支持的平台在构造时留空。
+	SAS func() error
+	// Lock 锁屏。用系统调用投递（Windows LockWorkStation / macOS Ctrl+Cmd+Q），
+	// 不像 SAS 那样受策略与 LocalSystem 令牌限制；不支持的平台留空。
+	Lock func() error
+}
+
+// 长轮询参数：单次最长等待、等待期间的最小重查间隔。
+const (
+	desktopMaxWaitMS = 2000
+	desktopWaitPoll  = 6 * time.Millisecond
+	// desktopWaitPollNoHint 给没有 CaptureHint 的平台（Windows/macOS）用：这类平台每轮
+	// 都是整幅抓屏 + 整幅块哈希，间隔太小会在画面静止时把被控端 CPU 拉高；静止后还会
+	// 继续按轮次退避到 desktopWaitPollIdleMax。
+	desktopWaitPollNoHint  = 50 * time.Millisecond
+	desktopWaitPollIdleMax = 200 * time.Millisecond
+)
+
+// ---------- screen_capture ----------
+
+type ScreenCaptureArgs struct {
+	Display  int `json:"display,omitempty"`
+	MaxWidth int `json:"max_width,omitempty"`
+	Quality  int `json:"quality,omitempty"`
+	// Since 上一帧返回的 seq（可选）。画面与编码参数都没变时只回 {unchanged:true,seq}，不编码不传 JPEG。
+	// 旧版调用方不传，行为不变。
+	Since uint64 `json:"since,omitempty"`
+	// Delta 允许只返回相对 since 变化的区域（增量帧）。旧版调用方不传，永远收到整帧。
+	Delta bool `json:"delta,omitempty"`
+	// Wait 长轮询：带 since 且画面没变时，服务端最多等 Wait 毫秒（上限 2000），一有变化立即返回，
+	// 省掉“反复空轮询”的往返与间隔，降低延迟。旧版服务端忽略此字段（立即返回 unchanged）。
+	Wait int `json:"wait,omitempty"`
+}
+
+type ScreenCaptureResult struct {
+	Format       string `json:"format"`
+	Width        int    `json:"width"`         // 返回图像宽
+	Height       int    `json:"height"`        // 返回图像高
+	ScreenWidth  int    `json:"screen_width"`  // 真实屏幕宽（物理像素）
+	ScreenHeight int    `json:"screen_height"` // 真实屏幕高
+	Displays     int    `json:"displays"`
+	Data         []byte `json:"data,omitempty"` // JPEG，JSON 中为 base64；unchanged 时省略
+	// 以下为可选新增字段，旧前端忽略即可：
+	Seq       uint64 `json:"seq,omitempty"`       // 画面内容版本号，下次请求可作为 since 带回
+	Unchanged bool   `json:"unchanged,omitempty"` // true 表示与 since 对应的帧完全一致，无 data
+	// 增量帧：Delta=true 时 Data 只是整幅画面里 (X,Y) 起、Width x Height 的一块，整幅尺寸为 CanvasW x CanvasH。
+	Waited  bool `json:"waited,omitempty"`  // 服务端支持长轮询（请求带了 wait 时回传）
+	WaitMS  int  `json:"wait_ms,omitempty"` // 本次实际等待毫秒数，前端据此把等待时间从网络时延里剔除
+	Delta   bool `json:"delta,omitempty"`
+	X       int  `json:"x,omitempty"`
+	Y       int  `json:"y,omitempty"`
+	CanvasW int  `json:"canvas_w,omitempty"`
+	CanvasH int  `json:"canvas_h,omitempty"`
+	ProcMS  int  `json:"proc_ms"` // 被控端处理耗时（抓屏+缩放+编码），前端据此把它从网络时延里剔除
+}
+
+type ScreenCaptureTool struct {
+	enabled bool
+	ops     *DesktopOps
+	frames  *frameCache
+}
+
+func NewScreenCapture(enabled bool) *ScreenCaptureTool {
+	// 不在构造时创建后端：未启用时零开销，启用后也等到首次调用再初始化。
+	return &ScreenCaptureTool{enabled: enabled, frames: newFrameCache()}
+}
+
+func (t *ScreenCaptureTool) Name() string { return "screen_capture" }
+
+func (t *ScreenCaptureTool) Run(ctx context.Context, raw json.RawMessage, _ agent.StreamSink) (json.RawMessage, error) {
+	if !t.enabled {
+		return nil, ErrDesktopDisabled
+	}
+	ops := t.ops
+	if ops == nil {
+		ops = lazyDesktopOps()
+	}
+	if ops == nil {
+		return nil, ErrDesktopUnsupported
+	}
+	defer touchDesktopIdle()
+	var a ScreenCaptureArgs
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, fmt.Errorf("invalid args: %w", err)
+		}
+	}
+	if a.Display < 0 {
+		return nil, errors.New("invalid args: display must be >= 0")
+	}
+	if a.MaxWidth == 0 {
+		a.MaxWidth = desktopDefaultMaxWidth
+	}
+	if a.MaxWidth < desktopMinMaxWidth {
+		a.MaxWidth = desktopMinMaxWidth
+	}
+	if a.Quality == 0 {
+		a.Quality = desktopDefaultQuality
+	}
+	if a.Quality < 1 || a.Quality > 100 {
+		return nil, errors.New("invalid args: quality must be 1..100")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if t.frames == nil { // 兼容直接构造 ScreenCaptureTool{} 的用法（测试）
+		t.frames = newFrameCache()
+	}
+	fk := frameKey{a.Display, a.MaxWidth, a.Quality}
+	// 负数表示「不等待」，按 0 处理；不能钳到上限，否则传 wait:-1 的调用方会被挂起 2 秒。
+	if a.Wait < 0 {
+		a.Wait = 0
+	} else if a.Wait > desktopMaxWaitMS {
+		a.Wait = desktopMaxWaitMS
+	}
+	var (
+		img, prevImg   *image.RGBA
+		rect, dirty    image.Rectangle
+		tm             *desktopTrace
+		began          time.Time
+		n              int
+		seq            uint64
+		same, canDelta bool
+		reg            image.Rectangle
+		waited         bool // 是否真的进入过长轮询等待（since==0 时从不等待）
+		idleRounds     int  // 无 CaptureHint 平台上连续未变化的轮数，用于退避
+	)
+	t0 := time.Now()
+	deadline := t0.Add(time.Duration(a.Wait) * time.Millisecond)
+	for {
+		wakeCh := desktopInputSignal()
+		tm = newDesktopTrace()
+		began = time.Now()
+		var err error
+		if ops.CaptureScaledHint != nil {
+			img, rect, prevImg, dirty, err = ops.CaptureScaledHint(a.Display, a.MaxWidth)
+		} else if ops.CaptureHint != nil {
+			img, rect, prevImg, dirty, err = ops.CaptureHint(a.Display)
+		} else {
+			img, rect, err = ops.Capture(a.Display)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("capture failed: %w", err)
+		}
+		tm.mark("capture")
+		n = 1
+		if ops.Displays != nil {
+			if c, e := ops.Displays(); e == nil && c > 0 {
+				n = c
+			}
+		}
+		tm.mark("displays")
+		// 画面无变化检测：哈希捕获图（含鼠标指针，指针移动会改变画面），未变化时跳过缩放与编码。
+		grid := t.frames.gridFor(fk, img, prevImg, dirty)
+		seq, same, reg, canDelta = t.frames.checkDelta(fk, grid, img, a.Since)
+		tm.mark("hash")
+		// 长轮询：画面没变且还没到期就等一会儿再看，轮询间隔随单次耗时自适应，避免在抓屏昂贵的平台上空转。
+		if !same || a.Wait <= 0 || a.Since == 0 || !time.Now().Before(deadline) {
+			break
+		}
+		poll := 2 * time.Since(began)
+		pollMin := desktopWaitPoll
+		if ops.CaptureHint == nil && ops.CaptureScaledHint == nil {
+			// 无 CaptureHint：每轮整幅抓屏 + 整幅哈希，静止时按轮次退避，降低空转 CPU。
+			pollMin = desktopWaitPollNoHint
+			if idleRounds > 0 {
+				backoff := pollMin * time.Duration(idleRounds+1)
+				if backoff > desktopWaitPollIdleMax {
+					backoff = desktopWaitPollIdleMax
+				}
+				if backoff > poll {
+					poll = backoff
+				}
+			}
+		}
+		if poll < pollMin {
+			poll = pollMin
+		}
+		idleRounds++
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-wakeCh:
+			timer.Stop()
+			idleRounds = 0
+			waited = true
+		case <-timer.C:
+			waited = true
+		}
+	}
+	waitMS := int(began.Sub(t0).Milliseconds())
+	if same {
+		res, err := json.Marshal(ScreenCaptureResult{
+			Format: "jpeg", ScreenWidth: rect.Dx(), ScreenHeight: rect.Dy(), Displays: n,
+			Seq: seq, Unchanged: true, ProcMS: int(time.Since(began).Milliseconds()),
+			Waited: waited, WaitMS: waitMS,
+		})
+		tm.flush(len(res))
+		return res, err
+	}
+	if a.Delta && canDelta {
+		sw, sh := img.Bounds().Dx(), img.Bounds().Dy()
+		dw, dh := scaledSize(sw, sh, a.MaxWidth)
+		if dr := srcRectToDst(reg, sw, sh, dw, dh); !dr.Empty() && deltaWorth(dr, dw, dh) {
+			part := scaleRect(img, dw, dh, dr)
+			tm.mark("scale")
+			data, err := encodeJPEGCapped(part, a.Quality, desktopMaxJPEGBytes)
+			if err != nil {
+				return nil, err
+			}
+			tm.mark("jpeg")
+			res, err := json.Marshal(ScreenCaptureResult{
+				Format: "jpeg", Width: dr.Dx(), Height: dr.Dy(), ScreenWidth: rect.Dx(), ScreenHeight: rect.Dy(),
+				Displays: n, Data: data, Seq: seq, ProcMS: int(time.Since(began).Milliseconds()),
+				Waited: waited, WaitMS: waitMS, Delta: true, X: dr.Min.X, Y: dr.Min.Y, CanvasW: dw, CanvasH: dh,
+			})
+			tm.mark("json")
+			tm.flush(len(res))
+			return res, err
+		}
+	}
+	out := scaleToWidth(img, a.MaxWidth)
+	tm.mark("scale")
+	data, err := encodeJPEGCapped(out, a.Quality, desktopMaxJPEGBytes)
+	if err != nil {
+		return nil, err
+	}
+	tm.mark("jpeg")
+	res, err := json.Marshal(ScreenCaptureResult{
+		Format: "jpeg", Width: out.Bounds().Dx(), Height: out.Bounds().Dy(),
+		ScreenWidth: rect.Dx(), ScreenHeight: rect.Dy(), Displays: n, Data: data,
+		Seq: seq, ProcMS: int(time.Since(began).Milliseconds()),
+		Waited: waited, WaitMS: waitMS,
+	})
+	tm.mark("json")
+	tm.flush(len(res))
+	return res, err
+}
+
+func encodeJPEGAny(img image.Image, q int) ([]byte, error) {
+	if rgba, ok := img.(*image.RGBA); ok {
+		return encodeJPEG(rgba, q)
+	}
+	return encodeJPEGSingle(img, q)
+}
+
+// encodeJPEGCapped 编码为 JPEG；超过 limit 时逐步降质量，直到不超限或到最低质量。
+func encodeJPEGCapped(img image.Image, quality, limit int) ([]byte, error) {
+	for q := quality; ; q -= 15 {
+		if q < 10 {
+			q = 10
+		}
+		data, err := encodeJPEGAny(img, q)
+		if err != nil {
+			return nil, err
+		}
+		if len(data) <= limit || q == 10 {
+			if len(data) > limit {
+				return nil, fmt.Errorf("frame too large: %d bytes even at quality %d", len(data), q)
+			}
+			return data, nil
+		}
+	}
+}
+
+// ---------- input ----------
+
+type InputEvent struct {
+	Type   string  `json:"type"`
+	X      float64 `json:"x,omitempty"` // 0..1，相对该显示器左上角
+	Y      float64 `json:"y,omitempty"`
+	Button string  `json:"button,omitempty"`
+	DY     int     `json:"dy,omitempty"` // wheel：>0 向下
+	Key    string  `json:"key,omitempty"`
+	Text   string  `json:"text,omitempty"`
+}
+
+type InputArgs struct {
+	Display int          `json:"display,omitempty"`
+	Events  []InputEvent `json:"events"`
+}
+
+type InputResult struct {
+	Applied int `json:"applied"`
+}
+
+// inputSem 是进程内唯一的输入注入互斥（容量 1 的信号量，以便等待时响应 ctx 取消）。
+var inputSem = make(chan struct{}, 1)
+
+func lockInput(ctx context.Context) error {
+	select {
+	case inputSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func unlockInput() { <-inputSem }
+
+type InputTool struct {
+	enabled bool
+	ops     *DesktopOps
+}
+
+func NewInput(enabled bool) *InputTool {
+	return &InputTool{enabled: enabled}
+}
+
+func (t *InputTool) Name() string { return "input" }
+
+func (t *InputTool) Run(ctx context.Context, raw json.RawMessage, _ agent.StreamSink) (json.RawMessage, error) {
+	if !t.enabled {
+		return nil, ErrDesktopDisabled
+	}
+	ops := t.ops
+	if ops == nil {
+		ops = lazyDesktopOps()
+	}
+	if ops == nil {
+		return nil, ErrDesktopUnsupported
+	}
+	defer touchDesktopIdle()
+	var a InputArgs
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return nil, fmt.Errorf("invalid args: %w", err)
+	}
+	if len(a.Events) == 0 {
+		return nil, errors.New("invalid args: events is empty")
+	}
+	if len(a.Events) > desktopMaxEvents {
+		return nil, fmt.Errorf("invalid args: too many events (max %d)", desktopMaxEvents)
+	}
+	if a.Display < 0 {
+		return nil, errors.New("invalid args: display must be >= 0")
+	}
+	// 先整体校验再执行，避免执行到一半才发现后面的事件非法。
+	needBounds := false
+	for i, ev := range a.Events {
+		if err := validateEvent(ev); err != nil {
+			return nil, fmt.Errorf("invalid args: events[%d]: %w", i, err)
+		}
+		switch ev.Type {
+		case "move", "down", "up", "click", "dblclick", "wheel":
+			needBounds = true
+		}
+	}
+	// 整批注入互斥：多个标签/请求并发 input 时，按键、鼠标事件序列不得交错（物理上只有一套键鼠）。
+	// 锁只覆盖校验之后的注入阶段，不会跨越 screen_capture；等锁期间可被 ctx 取消。
+	if err := lockInput(ctx); err != nil {
+		return nil, err
+	}
+	defer unlockInput()
+	var rect image.Rectangle
+	if needBounds {
+		var err error
+		if rect, err = ops.Bounds(a.Display); err != nil {
+			return nil, fmt.Errorf("display bounds: %w", err)
+		}
+	}
+	applied := 0
+	defer func() {
+		if applied > 0 {
+			notifyDesktopInput()
+		}
+	}()
+	var held heldInputs
+	for i, ev := range a.Events {
+		if err := ctx.Err(); err != nil {
+			held.release(ops)
+			return nil, err
+		}
+		if err := t.apply(ops, rect, ev); err != nil {
+			held.release(ops)
+			return nil, fmt.Errorf("events[%d] (%s) failed after %d applied: %w", i, ev.Type, applied, err)
+		}
+		held.note(rect, ev)
+		applied++
+	}
+	return json.Marshal(InputResult{Applied: applied})
+}
+
+// heldInputs 记录本批里按下、尚未抬起的键和鼠标键。批次中途失败或被取消时逐个抬起，
+// 否则像 Alt+Tab 这样的组合键发到一半就停下，被协助方机器上的 Alt / Ctrl / Win 会一直按着。
+// 批次成功时不动：协助端按住某键跨多个批次（先 key_down、稍后另一批 key_up）是正常用法。
+type heldInputs struct {
+	keys    []string
+	buttons []heldButton
+}
+
+type heldButton struct {
+	button string
+	x, y   int
+}
+
+func (h *heldInputs) note(rect image.Rectangle, ev InputEvent) {
+	switch ev.Type {
+	case "key_down":
+		for _, k := range h.keys {
+			if k == ev.Key {
+				return
+			}
+		}
+		h.keys = append(h.keys, ev.Key)
+	case "key_up":
+		for i, k := range h.keys {
+			if k == ev.Key {
+				h.keys = append(h.keys[:i], h.keys[i+1:]...)
+				return
+			}
+		}
+	case "down":
+		b, _ := normButton(ev.Button)
+		x, y := toPixel(rect, ev.X, ev.Y)
+		h.buttons = append(h.buttons, heldButton{b, x, y})
+	case "up":
+		b, _ := normButton(ev.Button)
+		for i, hb := range h.buttons {
+			if hb.button == b {
+				h.buttons = append(h.buttons[:i], h.buttons[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+// release 尽力抬起（忽略错误）：后按下的先抬起。
+func (h *heldInputs) release(o *DesktopOps) {
+	for i := len(h.buttons) - 1; i >= 0; i-- {
+		b := h.buttons[i]
+		o.Mouse("up", b.x, b.y, b.button, 0)
+	}
+	for i := len(h.keys) - 1; i >= 0; i-- {
+		o.Key(h.keys[i], true)
+	}
+	h.keys, h.buttons = nil, nil
+}
+
+func validateEvent(ev InputEvent) error {
+	switch ev.Type {
+	case "move", "down", "up", "click", "dblclick", "wheel":
+		if ev.X < 0 || ev.X > 1 || ev.Y < 0 || ev.Y > 1 {
+			return errors.New("x/y must be within 0..1")
+		}
+		if ev.Type != "move" && ev.Type != "wheel" {
+			if _, err := normButton(ev.Button); err != nil {
+				return err
+			}
+		}
+	case "key_down", "key_up":
+		if ev.Key == "" {
+			return errors.New("key is required")
+		}
+	case "text":
+		if ev.Text == "" {
+			return errors.New("text is required")
+		}
+		if len(ev.Text) > desktopMaxTextLen {
+			return fmt.Errorf("text too long (max %d bytes)", desktopMaxTextLen)
+		}
+	case "sas":
+		// Ctrl+Alt+Del 不能靠组合键伪造（系统安全边界），由平台后端单独实现。
+	case "lock":
+		// 锁屏由平台后端用系统调用投递（Windows LockWorkStation、macOS Ctrl+Cmd+Q）。
+	default:
+		return fmt.Errorf("unknown event type %q", ev.Type)
+	}
+	return nil
+}
+
+func normButton(b string) (string, error) {
+	switch strings.ToLower(b) {
+	case "", "left":
+		return "left", nil
+	case "right", "middle":
+		return strings.ToLower(b), nil
+	}
+	return "", fmt.Errorf("unknown button %q", b)
+}
+
+// toPixel 把 0..1 的归一化坐标映射到虚拟桌面物理像素，落在矩形内（含边界夹取）。
+func toPixel(r image.Rectangle, nx, ny float64) (int, int) {
+	x := r.Min.X + int(nx*float64(r.Dx()))
+	y := r.Min.Y + int(ny*float64(r.Dy()))
+	if x >= r.Max.X {
+		x = r.Max.X - 1
+	}
+	if y >= r.Max.Y {
+		y = r.Max.Y - 1
+	}
+	return x, y
+}
+
+func (t *InputTool) apply(o *DesktopOps, rect image.Rectangle, ev InputEvent) error {
+	switch ev.Type {
+	case "move":
+		x, y := toPixel(rect, ev.X, ev.Y)
+		return o.Mouse("move", x, y, "", 0)
+	case "down", "up":
+		x, y := toPixel(rect, ev.X, ev.Y)
+		b, _ := normButton(ev.Button)
+		if err := o.Mouse("move", x, y, "", 0); err != nil {
+			return err
+		}
+		return o.Mouse(ev.Type, x, y, b, 0)
+	case "click", "dblclick":
+		x, y := toPixel(rect, ev.X, ev.Y)
+		b, _ := normButton(ev.Button)
+		if err := o.Mouse("move", x, y, "", 0); err != nil {
+			return err
+		}
+		times := 1
+		if ev.Type == "dblclick" {
+			times = 2
+		}
+		for i := 0; i < times; i++ {
+			if err := o.Mouse("down", x, y, b, 0); err != nil {
+				return err
+			}
+			if err := o.Mouse("up", x, y, b, 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "wheel":
+		x, y := toPixel(rect, ev.X, ev.Y)
+		if err := o.Mouse("move", x, y, "", 0); err != nil {
+			return err
+		}
+		return o.Mouse("wheel", x, y, "", ev.DY)
+	case "key_down":
+		return o.Key(ev.Key, false)
+	case "key_up":
+		return o.Key(ev.Key, true)
+	case "text":
+		return o.Text(ev.Text)
+	case "sas":
+		if o.SAS == nil {
+			return ErrSASUnsupported
+		}
+		return o.SAS()
+	case "lock":
+		if o.Lock == nil {
+			return ErrLockUnsupported
+		}
+		return o.Lock()
+	}
+	return fmt.Errorf("unknown event type %q", ev.Type)
+}

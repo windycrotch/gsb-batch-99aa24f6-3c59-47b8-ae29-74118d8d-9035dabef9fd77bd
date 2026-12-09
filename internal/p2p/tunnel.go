@@ -1,0 +1,587 @@
+package p2p
+
+import (
+	"bytes"
+	"compress/flate"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/remote-assist/tool/internal/proto"
+)
+
+const (
+	// Packet types
+	pktTypeData      = 0x01
+	pktTypeAck       = 0x02
+	pktTypeKeepalive = 0x03
+	// pktTypeClose 主动关闭通知：一端 Close 时发给对端，对端据此立刻关隧道，
+	// 不必干等 peerTimeout（60s，按 30s 读超时轮询，实际 60–90s）才发现。
+	//
+	// 向后兼容：旧版 recvLoop 对不认识的类型只在 switch 里落空——包够 5 字节就照常刷新
+	// lastRecvTime，等同一个保活包，不会出错；新版收到旧版的关闭则仍靠 peerTimeout。
+	//
+	// 没有认证，与数据/ACK 包同级：能伪造它的人（须冒用对端的 IP:端口，或在 UDP 中继
+	// 模式下是会话成员地址）同样能注入数据包搅乱序号，后果也一样——P2P 断开、工具流量
+	// 回落中转，会话本身不受影响。
+	pktTypeClose = 0x04
+	// closeNotifyCopies 关闭通知连发的份数。UDP 不保证送达、关闭后也不再重传，
+	// 多发两份把「对端还得等 60s」的概率压到很低。
+	closeNotifyCopies = 3
+
+	maxPacketSize     = 1400
+	keepaliveInterval = 10 * time.Second
+
+	// Reliable transport constants
+	retransmitBase     = 200 * time.Millisecond // Initial retransmit timeout
+	maxRetries         = 5                      // (保留)旧的单包最大重试数；重传不再因此拆隧道
+	maxRTO             = 2 * time.Second        // 重传退避封顶，避免 rto 无限增长
+	recvChanSize       = 1024                   // In-order delivery channel buffer（增大，缓解投递背压导致的停发 ACK）
+	maxRecvBuf         = 1024                   // Max out-of-order buffered packets（≥ maxInflight，避免乱序溢出被丢弃）
+	maxInflight        = 256                    // 发送窗口上限：在途未 ACK 包数。Write 窗口满时阻塞等 ACK，
+	// 取代原先一次性 burst 整个 buffer（512KB→~370 包）压垮链路 + 撑爆对端乱序缓冲的行为
+	retransmitInterval = 50 * time.Millisecond // How often to check for retransmits
+	peerTimeout        = 60 * time.Second        // Close tunnel if no packet from peer for this long
+	readDeadline       = 30 * time.Second        // UDP read deadline (shorter than peerTimeout for responsive detection)
+
+	// 压缩相关
+	compressThreshold = 128  // 小于此大小不压缩
+	compressFlag      = 0x01 // payload 首字节标记：已压缩
+	rawFlag           = 0x00 // payload 首字节标记：未压缩
+)
+
+var (
+	flateWriterPool = sync.Pool{
+		New: func() interface{} {
+			w, _ := flate.NewWriter(nil, flate.DefaultCompression)
+			return w
+		},
+	}
+	bufPool = sync.Pool{
+		New: func() interface{} {
+			return new(bytes.Buffer)
+		},
+	}
+)
+
+// compressData 压缩数据，小包或压缩膨胀时返回带 rawFlag 前缀的原始数据
+func compressData(data []byte) []byte {
+	if len(data) < compressThreshold {
+		out := make([]byte, 1+len(data))
+		out[0] = rawFlag
+		copy(out[1:], data)
+		return out
+	}
+
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	buf.WriteByte(compressFlag)
+
+	w := flateWriterPool.Get().(*flate.Writer)
+	w.Reset(buf)
+	w.Write(data)
+	w.Close()
+	flateWriterPool.Put(w)
+
+	// 如果压缩后反而更大，返回原始数据
+	if buf.Len() >= 1+len(data) {
+		bufPool.Put(buf)
+		out := make([]byte, 1+len(data))
+		out[0] = rawFlag
+		copy(out[1:], data)
+		return out
+	}
+
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	bufPool.Put(buf)
+	return out
+}
+
+// decompressData 根据首字节标记决定是否解压
+func decompressData(data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("empty payload")
+	}
+	if data[0] == rawFlag {
+		out := make([]byte, len(data)-1)
+		copy(out, data[1:])
+		return out, nil
+	}
+	if data[0] == compressFlag {
+		r := flate.NewReader(bytes.NewReader(data[1:]))
+		defer r.Close()
+		var buf bytes.Buffer
+		if _, err := io.Copy(&buf, r); err != nil {
+			return nil, fmt.Errorf("decompress: %w", err)
+		}
+		return buf.Bytes(), nil
+	}
+	// 兼容：未知标记视为原始数据（不应发生）
+	return data, nil
+}
+
+// pendingPacket tracks an unacknowledged sent packet
+type pendingPacket struct {
+	data    []byte    // full packet bytes (header + payload)
+	sentAt  time.Time // when last sent (for retransmit timing)
+	retries int       // number of retransmit attempts
+}
+
+// UDPTunnel represents a reliable UDP tunnel with ordered delivery
+type UDPTunnel struct {
+	conn       *net.UDPConn
+	remoteAddr *net.UDPAddr
+
+	// Relay mode: if non-nil, prepend this header to all outbound packets
+	relayHeader []byte
+
+	// Send state
+	sendMutex   sync.Mutex                // protects Write (chunking + seq assignment)
+	nextSendSeq uint32                    // next sequence number to assign
+	sendWin     map[uint32]*pendingPacket // unacked packets awaiting ACK
+	sendWinMu   sync.Mutex                // protects sendWin / sendClosed
+	sendCond    *sync.Cond                // 基于 sendWinMu：ACK 腾出窗口空间时唤醒被流控阻塞的 Write
+	sendClosed  bool                      // Close 时置位 + Broadcast，令流控中的 Write 返回 EOF
+
+	// Receive state
+	nextRecvSeq uint32            // next expected sequence number
+	recvBuf     map[uint32][]byte // out-of-order packet buffer
+	recvMu      sync.Mutex        // protects nextRecvSeq and recvBuf
+	recvCh      chan []byte        // in-order delivery channel
+
+	// Peer liveness detection
+	lastRecvTime time.Time // last time any packet was received from peer
+	// lastRecvMu 保护 lastRecvTime 的并发读写（recvLoop 写，IsAlive 读）。
+	lastRecvMu sync.Mutex
+
+	// Partial read buffer (when payload > caller's Read buffer)
+	partialData []byte
+	partialOff  int
+
+	closed     bool
+	closeMutex sync.Mutex
+	stopCh     chan struct{}
+}
+
+// NewUDPTunnel creates a new reliable UDP tunnel
+func NewUDPTunnel(conn *net.UDPConn, remoteAddr *net.UDPAddr) *UDPTunnel {
+	t := &UDPTunnel{
+		conn:         conn,
+		remoteAddr:   remoteAddr,
+		lastRecvTime: time.Now(),
+		sendWin:      make(map[uint32]*pendingPacket),
+		recvBuf:      make(map[uint32][]byte),
+		recvCh:       make(chan []byte, recvChanSize),
+		stopCh:     make(chan struct{}),
+	}
+	t.sendCond = sync.NewCond(&t.sendWinMu)
+	go t.recvLoop()
+	go t.retransmitLoop()
+	go t.keepaliveLoop()
+	return t
+}
+
+// NewUDPRelayTunnel creates a tunnel that routes through a UDP relay server
+func NewUDPRelayTunnel(conn *net.UDPConn, relayAddr *net.UDPAddr, sessionID string) *UDPTunnel {
+	t := &UDPTunnel{
+		conn:         conn,
+		remoteAddr:   relayAddr,
+		relayHeader:  makeRelayHeader(sessionID),
+		lastRecvTime: time.Now(),
+		sendWin:      make(map[uint32]*pendingPacket),
+		recvBuf:      make(map[uint32][]byte),
+		recvCh:       make(chan []byte, recvChanSize),
+		stopCh:       make(chan struct{}),
+	}
+	t.sendCond = sync.NewCond(&t.sendWinMu)
+	go t.recvLoop()
+	go t.retransmitLoop()
+	go t.keepaliveLoop()
+	return t
+}
+
+// Path 隧道实际走的路：proto.P2PPathDirect 或 proto.P2PPathUDPRelay。
+func (t *UDPTunnel) Path() string {
+	if t.relayHeader != nil {
+		return proto.P2PPathUDPRelay
+	}
+	return proto.P2PPathDirect
+}
+
+// Describe 给用户看的连接方式：「P2P 直连」或「UDP 中继（经 relay 地址）」。UDP 中继的流量
+// 仍经服务器，不能说成直连——否则看到中转流量时会误以为 P2P 又回落了。
+func (t *UDPTunnel) Describe() string {
+	if t.relayHeader != nil {
+		return "UDP 中继（经 " + t.remoteAddr.String() + "）"
+	}
+	return "P2P 直连"
+}
+
+// sendPacket sends a packet, adding relay header if in relay mode
+func (t *UDPTunnel) sendPacket(pkt []byte) error {
+	if t.relayHeader != nil {
+		wrapped := make([]byte, len(t.relayHeader)+len(pkt))
+		copy(wrapped, t.relayHeader)
+		copy(wrapped[len(t.relayHeader):], pkt)
+		_, err := t.conn.WriteToUDP(wrapped, t.remoteAddr)
+		return err
+	}
+	_, err := t.conn.WriteToUDP(pkt, t.remoteAddr)
+	return err
+}
+
+// Read reads in-order data from the tunnel
+func (t *UDPTunnel) Read(b []byte) (int, error) {
+	// Return partial data from previous oversized read
+	if t.partialOff > 0 {
+		n := copy(b, t.partialData[:t.partialOff])
+		if n < t.partialOff {
+			copy(t.partialData, t.partialData[n:t.partialOff])
+		}
+		t.partialOff -= n
+		return n, nil
+	}
+
+	// Wait for next in-order payload from recvLoop
+	select {
+	case <-t.stopCh:
+		return 0, io.EOF
+	case data, ok := <-t.recvCh:
+		if !ok {
+			return 0, io.EOF
+		}
+		n := copy(b, data)
+		if n < len(data) {
+			// Buffer remainder for next Read call
+			if t.partialData == nil {
+				t.partialData = make([]byte, 64*1024)
+			}
+			t.partialOff = copy(t.partialData, data[n:])
+		}
+		return n, nil
+	}
+}
+
+// Write writes data to the tunnel with reliable delivery
+func (t *UDPTunnel) Write(b []byte) (int, error) {
+	t.closeMutex.Lock()
+	if t.closed {
+		t.closeMutex.Unlock()
+		return 0, io.EOF
+	}
+	t.closeMutex.Unlock()
+
+	t.sendMutex.Lock()
+	defer t.sendMutex.Unlock()
+
+	totalWritten := 0
+	for totalWritten < len(b) {
+		// 预留 1 字节给压缩标记
+		chunkSize := len(b) - totalWritten
+		if chunkSize > maxPacketSize-6 {
+			chunkSize = maxPacketSize - 6
+		}
+
+		chunk := compressData(b[totalWritten : totalWritten+chunkSize])
+
+		seq := t.nextSendSeq
+		t.nextSendSeq++
+
+		pkt := make([]byte, 5+len(chunk))
+		pkt[0] = pktTypeData
+		binary.BigEndian.PutUint32(pkt[1:5], seq)
+		copy(pkt[5:], chunk)
+
+		// 发送窗口流控：在途未 ACK 包达上限时阻塞，等 ACK（recvLoop）腾出空间，
+		// 避免一次性 burst 整个 buffer 压垮链路 + 撑爆对端乱序缓冲（maxRecvBuf）。
+		t.sendWinMu.Lock()
+		for len(t.sendWin) >= maxInflight && !t.sendClosed {
+			t.sendCond.Wait()
+		}
+		if t.sendClosed {
+			t.sendWinMu.Unlock()
+			return totalWritten, io.EOF
+		}
+		// Track for retransmission
+		t.sendWin[seq] = &pendingPacket{
+			data:   pkt,
+			sentAt: time.Now(),
+		}
+		t.sendWinMu.Unlock()
+
+		// Send packet
+		if err := t.sendPacket(pkt); err != nil {
+			return totalWritten, err
+		}
+
+		totalWritten += chunkSize
+	}
+
+	return totalWritten, nil
+}
+
+// Close 关闭隧道，并通知对端（见 pktTypeClose）。
+func (t *UDPTunnel) Close() error {
+	return t.close(true)
+}
+
+// Closed 报告隧道是否已关闭（本端关闭、对端通知关闭或判定对端超时）。
+func (t *UDPTunnel) Closed() bool {
+	t.closeMutex.Lock()
+	defer t.closeMutex.Unlock()
+	return t.closed
+}
+
+// close notify=false 用于「对端已经通知过我们关闭」：再回一份通知没有意义。
+// peerTimeout 判死时仍要通知——那往往是单向不通，对端也许还收得到。
+func (t *UDPTunnel) close(notify bool) error {
+	t.closeMutex.Lock()
+	defer t.closeMutex.Unlock()
+
+	if t.closed {
+		return nil
+	}
+	t.closed = true
+	if notify {
+		var pkt [5]byte
+		pkt[0] = pktTypeClose
+		for i := 0; i < closeNotifyCopies; i++ {
+			if err := t.sendPacket(pkt[:]); err != nil {
+				break // socket 已坏，再发也是白发
+			}
+		}
+	}
+	close(t.stopCh)
+	// 唤醒可能阻塞在发送窗口流控里的 Write，令其返回 EOF
+	t.sendWinMu.Lock()
+	t.sendClosed = true
+	t.sendCond.Broadcast()
+	t.sendWinMu.Unlock()
+	return t.conn.Close()
+}
+
+// RemoteAddr returns the remote address
+func (t *UDPTunnel) RemoteAddr() string {
+	return t.remoteAddr.String()
+}
+
+// recvLoop reads UDP packets and handles ACKs, reordering, and in-order delivery
+func (t *UDPTunnel) recvLoop() {
+	buf := make([]byte, maxPacketSize)
+	for {
+		select {
+		case <-t.stopCh:
+			return
+		default:
+		}
+
+		t.conn.SetReadDeadline(time.Now().Add(readDeadline))
+		n, addr, err := t.conn.ReadFromUDP(buf)
+		if err != nil {
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				// Check if peer is still alive (keepalive arrives every 10s)
+				t.lastRecvMu.Lock()
+				if time.Since(t.lastRecvTime) > peerTimeout {
+					t.lastRecvMu.Unlock()
+					log.Printf("P2P: no packet from peer for %v, closing tunnel", peerTimeout)
+					t.Close()
+					return
+				}
+				t.lastRecvMu.Unlock()
+				continue
+			}
+			// Fatal error - close tunnel
+			t.Close()
+			return
+		}
+
+		// Ignore packets from wrong peer
+		if addr.String() != t.remoteAddr.String() {
+			continue
+		}
+
+		if n < 5 {
+			continue
+		}
+
+		// Peer is alive - update liveness tracker
+		t.lastRecvMu.Lock()
+		t.lastRecvTime = time.Now()
+		t.lastRecvMu.Unlock()
+
+		pktType := buf[0]
+		seq := binary.BigEndian.Uint32(buf[1:5])
+
+		switch pktType {
+		case pktTypeKeepalive:
+			// ignore
+
+		case pktTypeClose:
+			log.Printf("P2P: peer closed the tunnel")
+			t.close(false)
+			return
+
+		case pktTypeAck:
+			// Remove from send window - packet was received by peer
+			t.sendWinMu.Lock()
+			if _, ok := t.sendWin[seq]; ok {
+				delete(t.sendWin, seq)
+				t.sendCond.Signal() // 腾出窗口空间，唤醒被流控阻塞的 Write
+			}
+			t.sendWinMu.Unlock()
+
+		case pktTypeData:
+			// Always ACK immediately to stop retransmissions
+			t.sendAck(seq)
+
+			dataLen := n - 5
+			if dataLen <= 0 {
+				continue
+			}
+
+			// 解压缩 payload
+			payload, err := decompressData(buf[5:n])
+			if err != nil {
+				log.Printf("P2P: decompress error seq=%d: %v", seq, err)
+				continue
+			}
+
+			t.recvMu.Lock()
+			if seq == t.nextRecvSeq {
+				// In-order: deliver immediately
+				t.deliverToChannel(payload)
+				t.nextRecvSeq++
+
+				// Deliver any consecutive buffered packets
+				for {
+					if buffered, ok := t.recvBuf[t.nextRecvSeq]; ok {
+						t.deliverToChannel(buffered)
+						delete(t.recvBuf, t.nextRecvSeq)
+						t.nextRecvSeq++
+					} else {
+						break
+					}
+				}
+			} else if seq > t.nextRecvSeq {
+				// Out of order: buffer for later delivery
+				if _, exists := t.recvBuf[seq]; !exists && len(t.recvBuf) < maxRecvBuf {
+					t.recvBuf[seq] = payload
+				}
+			}
+			// seq < nextRecvSeq is a duplicate, ACK already sent above
+			t.recvMu.Unlock()
+		}
+	}
+}
+
+// deliverToChannel sends payload to the receive channel for Read() to consume.
+// Blocks if channel is full (natural backpressure). Must be called with recvMu held.
+func (t *UDPTunnel) deliverToChannel(data []byte) {
+	select {
+	case t.recvCh <- data:
+	case <-t.stopCh:
+	}
+}
+
+// sendAck sends an ACK packet for the given sequence number
+func (t *UDPTunnel) sendAck(seq uint32) {
+	pkt := make([]byte, 5)
+	pkt[0] = pktTypeAck
+	binary.BigEndian.PutUint32(pkt[1:5], seq)
+	t.sendPacket(pkt)
+}
+
+// retransmitLoop periodically checks for unacked packets and retransmits them
+func (t *UDPTunnel) retransmitLoop() {
+	ticker := time.NewTicker(retransmitInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-t.stopCh:
+			return
+		case <-ticker.C:
+			now := time.Now()
+			t.sendWinMu.Lock()
+			for _, pkt := range t.sendWin {
+				// 指数退避，shift 封顶避免移位溢出，rto 封顶 maxRTO
+				shift := pkt.retries
+				if shift > 4 {
+					shift = 4
+				}
+				rto := retransmitBase << uint(shift)
+				if rto > maxRTO {
+					rto = maxRTO
+				}
+				if now.Sub(pkt.sentAt) < rto {
+					continue
+				}
+				// 持续重传，不因单包重试次数拆掉整条隧道——偶发丢包 / 对端瞬时背压
+				//（接收端写盘慢、recvCh 满而暂停发 ACK）都会让个别包多次重传，
+				// 旧实现 5 次即 Close 整条隧道，导致大文件每几 MB 必断。隧道真正死亡
+				// 由 recvLoop 的 peerTimeout（60s 收不到任何包）判定。
+				pkt.retries++
+				pkt.sentAt = now
+				t.sendPacket(pkt.data)
+			}
+			t.sendWinMu.Unlock()
+		}
+	}
+}
+
+// keepaliveLoop sends keepalive packets to keep NAT mapping alive
+func (t *UDPTunnel) keepaliveLoop() {
+	ticker := time.NewTicker(keepaliveInterval)
+	defer ticker.Stop()
+
+	pkt := make([]byte, 5)
+	pkt[0] = pktTypeKeepalive
+	binary.BigEndian.PutUint32(pkt[1:5], 0)
+
+	for {
+		select {
+		case <-t.stopCh:
+			return
+		case <-ticker.C:
+			if err := t.sendPacket(pkt); err != nil {
+				log.Printf("Keepalive send failed: %v", err)
+				return
+			}
+		}
+	}
+}
+
+// IsAlive 报告隧道是否仍然可用：未关闭，且距上次收到对端数据不超过 peerTimeout。
+// share 端据此经心跳向 relay 上报 P2P 存活状态，只用于让 relay 的会话快照显示连接方式，隧道去留不看它。
+func (t *UDPTunnel) IsAlive() bool {
+	t.closeMutex.Lock()
+	if t.closed {
+		t.closeMutex.Unlock()
+		return false
+	}
+	t.closeMutex.Unlock()
+
+	t.lastRecvMu.Lock()
+	alive := time.Since(t.lastRecvTime) < peerTimeout
+	t.lastRecvMu.Unlock()
+	return alive
+}
+
+// Stats returns tunnel statistics for debugging
+func (t *UDPTunnel) Stats() string {
+	t.sendWinMu.Lock()
+	unacked := len(t.sendWin)
+	t.sendWinMu.Unlock()
+
+	t.recvMu.Lock()
+	buffered := len(t.recvBuf)
+	nextRecv := t.nextRecvSeq
+	t.recvMu.Unlock()
+
+	return fmt.Sprintf("unacked=%d buffered=%d nextRecvSeq=%d", unacked, buffered, nextRecv)
+}

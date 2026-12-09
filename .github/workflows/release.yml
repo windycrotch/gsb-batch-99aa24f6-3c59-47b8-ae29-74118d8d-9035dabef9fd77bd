@@ -1,0 +1,147 @@
+name: Build and Upload Release Assets
+
+on:
+  release:
+    types: [created]
+  # 手动补发：只编 legacy 版 cli（Win7/8/2008R2/2012 用）传到一个已有 release，并重算 SHA256SUMS。
+  # 常规矩阵不跑（产物已在 release 上，重编会覆盖成另一次构建的字节）。
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要补发 legacy 版 cli 的已有 release tag，如 v1.2.1'
+        required: true
+
+permissions:
+  contents: write
+
+# 所有 action 一律钉到 commit SHA 而不是 v4/v5 这类可变标签。可变标签是会移动的
+# 指针：上游仓库（或拿到其写权限的人）把 v4 重新指向另一个 commit，这里下一次发布
+# 就会静默执行不同的代码，而 GITHUB_TOKEN 在本工作流里是 contents: write。SHA 是
+# 内容寻址的，改不动。代价是补丁版本不会自动跟进，由 dependabot.yml 定期提 PR 补上。
+
+jobs:
+  build:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        goos: [windows, linux, darwin]
+        goarch: [amd64, arm64]
+    env:
+      CGO_ENABLED: 0
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.24'
+
+      - name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          # tag 名经 env 传入，不直接内插进 run 脚本。${{ }} 是在脚本落盘之前做的纯文本
+          # 替换，而 tag 名是发布者可以随便写的字符串：一个叫 v1.0"; curl x|sh; " 的 tag
+          # 会被 shell 当成命令跑掉，且此处 GITHUB_TOKEN 有 contents: write。走 env 之后
+          # 它只是变量的值，shell 不会再解析一遍，下面用双引号包住即可。
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          mkdir -p dist
+          ext=""
+          if [ "$GOOS" = "windows" ]; then
+            ext=".exe"
+          fi
+          ldflags="-X github.com/remote-assist/tool/internal/version.Version=$RELEASE_TAG"
+          suf="${GOOS}-${GOARCH}${ext}"
+          go build -ldflags "$ldflags" -o "dist/remote-assist-cli-${suf}" ./cmd/remote
+          go build -ldflags "$ldflags" -o "dist/remote-assist-relay-${suf}" ./cmd/relay
+          go build -ldflags "$ldflags" -o "dist/remote-assist-webui-${suf}" ./cmd/gui
+        shell: bash
+
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          files: dist/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # 老系统专用 cli：Windows 7/8/8.1、Server 2008 R2/2012。官方 Go 1.21 起只支持 Win10+（运行时会调用
+  # Win8+ 才有的系统函数，Win7 上一启动就 0xc0000005），这里改用 thongtech/go-legacy-win7：
+  # 在新版 Go 上恢复了 Win7 支持的工具链，源码和依赖都不用动。它是第三方工具链，所以
+  # 版本和 SHA256 都钉死，只用来编这一个产物，正常产物仍走官方 Go。
+  build-legacy:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 0
+      GOOS: windows
+      GOARCH: amd64
+      GO_W7_VERSION: 1.26.10-1
+      GO_W7_SHA256: 39f0d5efcc3a8bf1ed54532706f3b2f0403db5b63f0693a486673f7f5a8daad4
+      # 理由同上：tag 只经 env 传入，不内插进脚本
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Set up go-legacy-win7
+        run: |
+          set -euo pipefail
+          pkg="go-legacy-win7-${GO_W7_VERSION}.linux_amd64.tar.gz"
+          url="https://github.com/thongtech/go-legacy-win7/releases/download/v${GO_W7_VERSION}/$pkg"
+          curl -fsSL -o "$RUNNER_TEMP/$pkg" "$url"
+          echo "${GO_W7_SHA256}  $RUNNER_TEMP/$pkg" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gow7"
+          tar -xzf "$RUNNER_TEMP/$pkg" -C "$RUNNER_TEMP/gow7"
+          gobin="$(find "$RUNNER_TEMP/gow7" -path '*/bin/go' -type f | head -n1)"
+          test -n "$gobin"
+          dirname "$gobin" >> "$GITHUB_PATH"
+        shell: bash
+
+      - name: Build windows/amd64 legacy cli (Win7+)
+        run: |
+          set -euo pipefail
+          go version
+          mkdir -p dist
+          ldflags="-X github.com/remote-assist/tool/internal/version.Version=$RELEASE_TAG"
+          go build -ldflags "$ldflags" -o dist/remote-assist-cli-windows-amd64-legacy.exe ./cmd/remote
+        shell: bash
+
+      - name: Upload Release Asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$RELEASE_TAG" dist/remote-assist-cli-windows-amd64-legacy.exe --clobber
+        shell: bash
+
+  # SHA256SUMS 必须单独成 job：build 是 6 条并行的矩阵腿，每条只看得见自己那两三个
+  # 产物，各自生成一份 SHA256SUMS 传上去只会互相覆盖，最后留下的那份是随机的一条腿。
+  # 等 6 条腿全跑完再把产物取回来统一算，才是完整的清单。
+  #
+  # 这里用 runner 自带的 gh 而不是再引一个 upload-artifact/download-artifact 组合：
+  # 少两个需要钉 SHA 和跟版本的依赖，产物本来也已经在 release 上了。
+  checksums:
+    needs: [build, build-legacy]
+    # 手动补发时 build 被跳过；!failure() 把跳过当成通过，任一真失败仍会拦住
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 生成并上传 SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          mkdir -p dist
+          # 只取二进制产物；不带上 SHA256SUMS 自己（重跑时它已经在 release 上了）
+          gh release download "$RELEASE_TAG" --dir dist --pattern 'remote-assist-*'
+          cd dist
+          # sha256sum 的输出格式是 "<hash>  <文件名>"，install.sh 按这个格式解析
+          sha256sum remote-assist-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$RELEASE_TAG" SHA256SUMS --clobber
+        shell: bash
