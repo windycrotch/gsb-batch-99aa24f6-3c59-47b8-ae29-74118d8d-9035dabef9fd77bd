@@ -1,0 +1,57 @@
+{{define "executions_table"}}
+<input type="hidden" name="page" value="{{.Pagination.Page}}">
+{{if .Runs}}
+<table>
+  <thead>
+    <tr>
+      <th>Run ID</th>
+      <th>Flow</th>
+      <th>Status</th>
+      <th>By</th>
+      <th>Started</th>
+      <th>Finished</th>
+      <th>Duration</th>
+    </tr>
+  </thead>
+  <tbody>
+    {{range .Runs}}
+    <tr>
+      <td class="mono"><a href="/executions/{{.ID}}">{{.ID}}</a></td>
+      <td>
+        <strong>{{.WorkflowName}}</strong>
+        {{if .ParentRunID}}
+          <a href="/executions/{{.ParentRunID}}" class="badge badge-accent mono" style="margin-left:6px">subflow</a>
+        {{end}}
+      </td>
+      <td><span class="badge badge-{{.StatusSlug}}"><span class="dot"></span>{{.Status}}</span></td>
+      <td class="mono muted">{{if .TriggeredBy}}{{.TriggeredBy}}{{else}}—{{end}}</td>
+      <td class="mono muted">{{.StartedAt}}</td>
+      <td class="mono muted">{{.FinishedAt}}</td>
+      <td class="mono">{{.Duration}}</td>
+    </tr>
+    {{end}}
+  </tbody>
+</table>
+{{else}}
+<div class="empty">No matching executions found.</div>
+{{end}}
+{{if gt .Pagination.Total 0}}
+<div class="card-body toolbar" style="justify-content:space-between;border-top:1px solid var(--border)">
+  <div class="muted mono" style="font-size:12px">
+    Showing {{.Pagination.StartItem}}–{{.Pagination.EndItem}} of {{.Pagination.Total}} · Page {{.Pagination.Page}}/{{.Pagination.TotalPages}}
+  </div>
+  <div class="toolbar">
+    {{if .Pagination.HasPrev}}
+      <a class="btn" href="{{.Pagination.PrevURL}}" hx-get="{{.Pagination.PrevPartialURL}}" hx-target="#executions-body" hx-swap="innerHTML" hx-push-url="{{.Pagination.PrevURL}}">← Prev</a>
+    {{else}}
+      <span class="btn muted" style="opacity:0.45;pointer-events:none">← Prev</span>
+    {{end}}
+    {{if .Pagination.HasNext}}
+      <a class="btn" href="{{.Pagination.NextURL}}" hx-get="{{.Pagination.NextPartialURL}}" hx-target="#executions-body" hx-swap="innerHTML" hx-push-url="{{.Pagination.NextURL}}">Next →</a>
+    {{else}}
+      <span class="btn muted" style="opacity:0.45;pointer-events:none">Next →</span>
+    {{end}}
+  </div>
+</div>
+{{end}}
+{{end}}

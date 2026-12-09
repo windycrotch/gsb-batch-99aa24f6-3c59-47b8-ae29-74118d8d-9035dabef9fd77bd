@@ -1,0 +1,35 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Dashboard</h1>
+    <p class="page-sub">Execution overview, health metrics, and upcoming cron schedules</p>
+  </div>
+  <span class="badge badge-neutral">Auto-refresh 3s</span>
+</div>
+
+<section class="card" style="margin-bottom:18px">
+  <div class="card-body chart-filter-row">
+    <form method="get" action="/" class="toolbar" style="justify-content:space-between;width:100%">
+      <div class="toolbar">
+        <span class="muted" style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em">Chart Range</span>
+        <div class="preset-group">
+          <button type="submit" name="range" value="24h" class="btn {{if eq .Chart.Range "24h"}}btn-primary{{end}}">24h</button>
+          <button type="submit" name="range" value="7d" class="btn {{if eq .Chart.Range "7d"}}btn-primary{{end}}">Week (7d)</button>
+          <button type="submit" name="range" value="30d" class="btn {{if eq .Chart.Range "30d"}}btn-primary{{end}}">Month (30d)</button>
+        </div>
+      </div>
+      <div class="toolbar">
+        <label class="muted" style="font-size:12px">From</label>
+        <input class="input" type="date" name="from" value="{{.Chart.FromInput}}">
+        <label class="muted" style="font-size:12px">To</label>
+        <input class="input" type="date" name="to" value="{{.Chart.ToInput}}">
+        <button type="submit" name="range" value="custom" class="btn {{if eq .Chart.Range "custom"}}btn-primary{{end}}">Apply Dates</button>
+      </div>
+    </form>
+  </div>
+</section>
+
+<div hx-get="/partials/dashboard?range={{.Chart.Range}}&amp;from={{.Chart.FromInput}}&amp;to={{.Chart.ToInput}}" hx-trigger="every 3s" hx-swap="innerHTML">
+  {{template "dashboard_content" .}}
+</div>
+{{end}}

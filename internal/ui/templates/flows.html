@@ -1,0 +1,198 @@
+{{define "content"}}
+<div x-data="{ q: '', paramFlow: '', rows: [{k: '', v: ''}], showNew: {{if .ShowNew}}true{{else}}false{{end}} }">
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Flows</h1>
+    <p class="page-sub">
+      Workflow definitions discovered in <span class="mono">{{.FlowsDir}}/</span>
+      {{if .CanWebEdit}}
+        <span class="badge badge-success" style="margin-left:6px">Editable</span>
+      {{else if .SyncEnabled}}
+        <span class="badge badge-neutral" style="margin-left:6px">Git Sync (Read-Only)</span>
+      {{else}}
+        <span class="badge badge-neutral" style="margin-left:6px">Read-Only</span>
+      {{end}}
+    </p>
+  </div>
+  {{if .CanWebEdit}}
+  <div class="toolbar">
+    <button type="button" class="btn btn-primary" @click="showNew = !showNew">+ New Flow</button>
+  </div>
+  {{end}}
+</div>
+
+{{if .SyncMsg}}
+<div class="alert-success">{{.SyncMsg}}</div>
+{{end}}
+{{if .FlashMsg}}
+<div class="alert-success">{{.FlashMsg}}</div>
+{{end}}
+{{if .SyncErr}}
+<div class="alert-error">{{.SyncErr}}</div>
+{{end}}
+{{if .FlashErr}}
+<div class="alert-error">{{.FlashErr}}</div>
+{{end}}
+
+{{if .CanWebEdit}}
+<section class="card" x-show="showNew" x-cloak style="margin-bottom:18px">
+  <div class="card-head">
+    <h2 class="card-title">Create New Flow</h2>
+    <button type="button" class="btn" @click="showNew = false">Close</button>
+  </div>
+  <form method="POST" action="/flows/create" class="card-body">
+    <div class="toolbar" style="margin-bottom:10px">
+      <label class="muted" style="font-size:12px">Filename</label>
+      <input class="input mono" type="text" name="file" value="{{.NewFile}}" placeholder="my-pipeline.yaml" required style="min-width:260px">
+    </div>
+    <textarea name="yaml" class="code-editor" rows="14" spellcheck="false" @keydown.tab.prevent="const s=$el.selectionStart,e=$el.selectionEnd;$el.value=$el.value.slice(0,s)+'  '+$el.value.slice(e);$el.selectionStart=$el.selectionEnd=s+2">{{.NewYAML}}</textarea>
+    <div class="toolbar" style="justify-content:space-between;margin-top:10px">
+      <span class="muted" style="font-size:12px">Validated via YAML DAG parser before saving. <span class="mono">Tab</span> inserts 2 spaces.</span>
+      <button type="submit" class="btn btn-primary">Create Flow</button>
+    </div>
+  </form>
+</section>
+{{end}}
+
+{{if .Sync.Enabled}}
+<section class="card" style="margin-bottom:18px">
+  <div class="card-head">
+    <h2 class="card-title">Git Sync (<span class="mono">{{.Sync.Branch}}</span>)</h2>
+    <form method="post" action="/flows/sync" style="margin:0">
+      <button type="submit" class="btn btn-primary">Sync Now</button>
+    </form>
+  </div>
+  <div class="card-body toolbar" style="justify-content:space-between;flex-wrap:wrap;gap:12px;font-size:12px">
+    <div>
+      <span class="muted">Repo:</span> <span class="mono"><strong>{{.Sync.Repo}}</strong></span>
+      {{if .Sync.Interval}} · <span class="muted">Interval:</span> <span class="mono">{{.Sync.Interval}}</span>{{end}}
+      {{if .Sync.WebhookEnabled}} · <span class="badge badge-accent">Webhook</span>{{end}}
+      {{if .Sync.Prune}} · <span class="badge badge-neutral">Prune</span>{{end}}
+    </div>
+    <div>
+      {{if .Sync.LastCommit}}
+        <span class="muted">HEAD:</span> <span class="mono">{{printf "%.12s" .Sync.LastCommit}}</span>
+      {{end}}
+      {{if .Sync.LastRunID}}
+        · <a href="/executions/{{.Sync.LastRunID}}" class="mono">Last sync run →</a>
+      {{end}}
+      {{if .Sync.LastError}}
+        · <span class="badge badge-failed">{{.Sync.LastError}}</span>
+      {{end}}
+    </div>
+  </div>
+</section>
+{{end}}
+
+  <section class="card" x-show="paramFlow !== ''" x-cloak style="margin-bottom:18px">
+    <div class="card-head">
+      <h2 class="card-title">Run <span class="mono" x-text="paramFlow"></span> with Parameters</h2>
+      <button type="button" class="btn" @click="paramFlow = ''">Close</button>
+    </div>
+    <form method="POST" :action="'/flows/' + encodeURIComponent(paramFlow) + '/run'" class="card-body">
+      <input type="hidden" name="return_to" value="flows">
+      <template x-for="(row, idx) in rows" :key="idx">
+        <div class="toolbar" style="margin-bottom:8px">
+          <input class="input mono" type="text" name="env_key" x-model="row.k" placeholder="VARIABLE_NAME" style="min-width:200px">
+          <input class="input mono" type="text" name="env_val" x-model="row.v" placeholder="value" style="flex:1;min-width:240px">
+          <button type="button" class="btn" @click="rows.length > 1 ? rows.splice(idx, 1) : (row.k = '', row.v = '')" title="Remove row">×</button>
+        </div>
+      </template>
+      <div class="toolbar" style="justify-content:space-between;margin-top:10px">
+        <button type="button" class="btn" @click="rows.push({k: '', v: ''})">+ Add Variable</button>
+        <button type="submit" class="btn btn-primary">▶ Run with Parameters</button>
+      </div>
+      <div class="muted" style="font-size:12px;margin-top:8px">Per-run overrides apply to this execution only (precedence: <span class="mono">.env</span> &lt; task <span class="mono">env</span> &lt; per-run). Values are never written to audit logs.</div>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2 class="card-title">Registered Flows ({{len .Flows}})</h2>
+      <input class="input" type="search" placeholder="Filter flows..." x-model="q">
+    </div>
+
+    {{if .Flows}}
+    <table>
+      <thead>
+        <tr>
+          <th>Flow Name</th>
+          <th>File</th>
+          <th>Tasks</th>
+          <th>Cron Schedule</th>
+          <th>Next Run</th>
+          <th>Last Execution</th>
+          <th style="text-align:right">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Flows}}
+        <tr x-show="q === '' || '{{.SearchKey}}'.includes(q.toLowerCase())"{{if .Paused}} style="opacity:0.78"{{end}}>
+          <td>
+            {{if .ParseErr}}
+              <span class="badge badge-failed">INVALID</span>
+              <span class="mono muted">{{.FileName}}</span>
+              <div class="muted" style="font-size:12px;margin-top:4px">{{.ParseErr}}</div>
+            {{else}}
+              <a href="/flows/{{.FileName}}"><strong>{{.Name}}</strong></a>
+              {{if .Paused}}
+                <span class="badge badge-killed" style="margin-left:6px" title="Cron schedule paused; manual runs still allowed">PAUSED</span>
+              {{end}}
+            {{end}}
+          </td>
+          <td class="mono muted">{{.FileName}}</td>
+          <td class="mono">{{.TaskCount}}</td>
+          <td>
+            {{if .Cron}}
+              <span class="badge badge-accent mono">{{.Cron}}</span>
+            {{else}}
+              <span class="muted">manual</span>
+            {{end}}
+          </td>
+          <td class="mono muted">
+            {{if .Paused}}
+              <span class="badge badge-killed">paused</span>
+            {{else if .NextRun}}
+              {{.NextRun}} <span style="font-size:11px">({{.StartsIn}})</span>
+            {{else}}
+              —
+            {{end}}
+          </td>
+          <td>
+            {{if .HasLastRun}}
+              <a href="/executions/{{.LastRunID}}" class="badge badge-{{.LastRunSlug}}"><span class="dot"></span>{{.LastRunStatus}}</a>
+              <span class="mono muted" style="font-size:11px;margin-left:6px">{{.LastRunAt}}</span>
+            {{else}}
+              <span class="muted">never run</span>
+            {{end}}
+          </td>
+          <td style="text-align:right;white-space:nowrap">
+            {{if not .ParseErr}}
+            <form method="POST" action="/flows/{{.FileName}}/toggle" style="display:inline">
+              <input type="hidden" name="return_to" value="flows">
+              <input type="hidden" name="paused" value="{{if .Paused}}false{{else}}true{{end}}">
+              {{if .Paused}}
+                <button type="submit" class="btn" style="padding:3px 9px;font-size:11px" title="Resume cron schedule">Resume</button>
+              {{else}}
+                <button type="submit" class="btn" style="padding:3px 9px;font-size:11px" title="Pause cron schedule (manual runs still work)">Pause</button>
+              {{end}}
+            </form>
+            {{if $.CanRun}}
+            <form method="POST" action="/flows/{{.FileName}}/run" style="display:inline">
+              <input type="hidden" name="return_to" value="flows">
+              <button type="submit" class="btn btn-primary" style="padding:3px 9px;font-size:11px">▶ Run</button>
+            </form>
+            <button type="button" class="btn" style="padding:3px 8px;font-size:11px" @click="paramFlow = '{{.FileName}}'; rows = [{k: '', v: ''}]" title="Run with parameters">⚙</button>
+            {{end}}
+            {{end}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    {{else}}
+    <div class="empty">No <span class="mono">.yaml</span> / <span class="mono">.yml</span> files found in <span class="mono">{{.FlowsDir}}/</span>.</div>
+    {{end}}
+  </section>
+</div>
+{{end}}

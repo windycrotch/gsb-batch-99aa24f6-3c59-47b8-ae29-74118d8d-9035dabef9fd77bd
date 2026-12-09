@@ -1,0 +1,133 @@
+{{define "content"}}
+<div x-data="{ q: '', copied: false, editing: {{if .EditMode}}true{{else}}false{{end}}, showNew: {{if .ShowNew}}true{{else}}false{{end}} }">
+<div class="page-head">
+  <div>
+    <h1 class="page-title">Includes</h1>
+    <p class="page-sub">Shared helper files in <span class="mono">{{.IncludesDir}}/</span> mounted read-only at <span class="mono">/includes</span></p>
+  </div>
+  <div class="toolbar">
+    {{if .CanWebEdit}}
+      <span class="badge badge-success">Editable</span>
+      <button type="button" class="btn btn-primary" @click="showNew = !showNew">+ New File</button>
+    {{else if .SyncEnabled}}
+      <span class="badge badge-neutral">Git Sync (Read-Only)</span>
+    {{else}}
+      <span class="badge badge-neutral">Read-Only</span>
+    {{end}}
+  </div>
+</div>
+
+{{if .FlashMsg}}
+<div class="alert-success">{{.FlashMsg}}</div>
+{{end}}
+{{if .FlashErr}}
+<div class="alert-error">{{.FlashErr}}</div>
+{{end}}
+
+{{if .CanWebEdit}}
+<section class="card" x-show="showNew" x-cloak style="margin-bottom:18px">
+  <div class="card-head">
+    <h2 class="card-title">Create Include File</h2>
+    <button type="button" class="btn" @click="showNew = false">Close</button>
+  </div>
+  <form method="POST" action="/includes/create" class="card-body">
+    <div class="toolbar" style="margin-bottom:10px">
+      <label class="muted" style="font-size:12px">Relative Path</label>
+      <input class="input mono" type="text" name="path" value="{{.NewPath}}" placeholder="helpers/utils.py" required style="min-width:280px">
+    </div>
+    <textarea name="content" class="code-editor" rows="12" spellcheck="false" @keydown.tab.prevent="const s=$el.selectionStart,e=$el.selectionEnd;$el.value=$el.value.slice(0,s)+'  '+$el.value.slice(e);$el.selectionStart=$el.selectionEnd=s+2">{{.NewContent}}</textarea>
+    <div class="toolbar" style="justify-content:space-between;margin-top:10px">
+      <span class="muted" style="font-size:12px">Max 512 KiB; path must stay inside <span class="mono">{{.IncludesDir}}/</span>.</span>
+      <button type="submit" class="btn btn-primary">Create File</button>
+    </div>
+  </form>
+</section>
+{{end}}
+
+<div class="split-layout">
+  <section class="card">
+    <div class="card-head">
+      <h2 class="card-title">Files ({{len .Files}})</h2>
+    </div>
+    <div class="card-body" style="padding:10px 12px;border-bottom:1px solid var(--border)">
+      <input class="input" style="width:100%" type="search" placeholder="Filter files..." x-model="q">
+    </div>
+    {{if .Files}}
+      <div>
+        {{range .Files}}
+        <a href="/includes?file={{.RelPath}}"
+           class="file-item {{if eq $.SelectedRel .RelPath}}active{{end}}"
+           x-show="q === '' || '{{.SearchKey}}'.includes(q.toLowerCase())">
+          <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{.RelPath}}</span>
+          <span class="muted mono" style="font-size:11px;flex-shrink:0">{{.SizeFormatted}}</span>
+        </a>
+        {{end}}
+      </div>
+    {{else}}
+      <div class="empty">No files found in <span class="mono">{{.IncludesDir}}/</span>.</div>
+    {{end}}
+  </section>
+
+  <section class="card">
+    {{if .SelectedRel}}
+      <div class="card-head">
+        <div>
+          <h2 class="card-title mono">/includes/{{.SelectedRel}}</h2>
+          <div class="muted" style="font-size:11px">Host path: <span class="mono">{{.IncludesDir}}/{{.SelectedRel}}</span>{{if .SelectedSize}} · {{.SelectedSize}}{{end}}</div>
+        </div>
+        {{if not .ReadErr}}
+        <div class="toolbar">
+          {{if .CanWebEdit}}
+          <button type="button" class="btn" x-show="!editing" @click="editing = true">Edit File</button>
+          <form method="POST" action="/includes/delete" style="margin:0" onsubmit="return confirm('Delete include file {{.SelectedRel}}?')">
+            <input type="hidden" name="path" value="{{.SelectedRel}}">
+            <button type="submit" class="btn btn-danger">Delete</button>
+          </form>
+          {{end}}
+          <button class="btn" x-show="!editing" @click="navigator.clipboard.writeText($refs.incRaw.textContent); copied = true; setTimeout(() => copied = false, 1500)" x-text="copied ? 'Copied!' : 'Copy'"></button>
+        </div>
+        {{end}}
+      </div>
+      <div class="card-body">
+        {{if .ReadErr}}
+          <div class="alert-error">{{.ReadErr}}</div>
+        {{else}}
+          <div x-show="!editing">
+            <div class="code-wrap">
+              <div class="code-lines">
+                {{range .Lines}}
+                <div class="code-line">
+                  <span class="code-ln">{{.Number}}</span>
+                  <span class="code-txt">{{.HTML}}</span>
+                </div>
+                {{end}}
+              </div>
+            </div>
+            <pre x-ref="incRaw" style="display:none">{{.RawContent}}</pre>
+          </div>
+          {{if .CanWebEdit}}
+          <form method="POST" action="/includes/save" x-show="editing" x-cloak>
+            <input type="hidden" name="path" value="{{.SelectedRel}}">
+            <input type="hidden" name="base_sha256" value="{{.BaseSHA256}}">
+            <textarea name="content" class="code-editor" rows="22" spellcheck="false" @keydown.tab.prevent="const s=$el.selectionStart,e=$el.selectionEnd;$el.value=$el.value.slice(0,s)+'  '+$el.value.slice(e);$el.selectionStart=$el.selectionEnd=s+2">{{.EditContent}}</textarea>
+            <div class="toolbar" style="justify-content:space-between;margin-top:12px">
+              <span class="muted" style="font-size:12px">
+                Mounted live into <span class="mono">/includes</span> for tasks (<span class="mono">Tab</span> = 2 spaces).
+                <a href="/includes?file={{.SelectedRel}}" style="margin-left:8px">Reload disk version</a>
+              </span>
+              <div class="toolbar">
+                <a class="btn" href="/includes?file={{.SelectedRel}}">Cancel</a>
+                <button type="submit" class="btn btn-primary">Save File</button>
+              </div>
+            </div>
+          </form>
+          {{end}}
+        {{end}}
+      </div>
+    {{else}}
+      <div class="empty">Select a file from <span class="mono">{{.IncludesDir}}/</span> to inspect its contents.</div>
+    {{end}}
+  </section>
+</div>
+</div>
+{{end}}

@@ -1,0 +1,97 @@
+{{define "layout"}}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}} · Freud</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('freud-theme');
+        document.documentElement.dataset.theme = (t === 'light') ? 'light' : 'dark';
+      } catch (e) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/htmx.min.js"></script>
+  <script defer src="/static/alpine.min.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">F</div>
+        <div>
+          <div class="brand-title">Freud</div>
+          <div class="brand-sub">v1.3 · Task Orchestrator</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <a href="/" class="nav-link {{if eq .Nav "dashboard"}}active{{end}}">
+          <span>Dashboard</span>
+        </a>
+        <a href="/flows" class="nav-link {{if eq .Nav "flows"}}active{{end}}">
+          <span>Flows</span>
+        </a>
+        <a href="/executions" class="nav-link {{if eq .Nav "executions"}}active{{end}}">
+          <span>Executions</span>
+          {{if gt .RunningCount 0}}
+            <span class="badge badge-running">{{.RunningCount}}</span>
+          {{end}}
+        </a>
+        <a href="/includes" class="nav-link {{if eq .Nav "includes"}}active{{end}}">
+          <span>Includes</span>
+        </a>
+        <a href="/api" class="nav-link {{if eq .Nav "api"}}active{{end}}">
+          <span>API</span>
+        </a>
+        <a href="/audit" class="nav-link {{if eq .Nav "audit"}}active{{end}}">
+          <span>Users &amp; Audit</span>
+        </a>
+        <a href="/maintenance" class="nav-link {{if eq .Nav "maintenance"}}active{{end}}">
+          <span>Maintenance</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-foot"
+           x-data="{
+             theme: document.documentElement.dataset.theme || 'dark',
+             toggle() {
+               this.theme = (this.theme === 'dark') ? 'light' : 'dark';
+               document.documentElement.dataset.theme = this.theme;
+               try { localStorage.setItem('freud-theme', this.theme); } catch (e) {}
+             }
+           }">
+        {{if and .AuthEnabled .CurrentUser}}
+        <div class="sidebar-user">
+          <div>
+            <span class="mono"><strong>{{.CurrentUser.Username}}</strong></span>
+            {{if .CurrentUser.IsAdmin}}<span class="badge badge-accent" style="margin-left:4px">admin</span>{{end}}
+          </div>
+          <form method="post" action="/logout" style="margin:0">
+            <button type="submit" class="btn" style="padding:3px 8px;font-size:11px">Logout</button>
+          </form>
+        </div>
+        {{end}}
+        <button type="button" class="theme-btn" @click="toggle()">
+          <span>Theme</span>
+          <span class="mono" x-text="theme === 'dark' ? 'Dark' : 'Light'"></span>
+        </button>
+        <div class="sidebar-meta">
+          <div>Port: <span class="mono">{{.Addr}}</span></div>
+          <div>Scheduler: <span class="mono">{{if .SchedulerOn}}enabled{{else}}standby{{end}}</span></div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      {{template "content" .}}
+    </main>
+  </div>
+</body>
+</html>
+{{end}}

@@ -1,0 +1,169 @@
+{{define "content"}}
+<div x-data="{ showParams: false, rows: [{k: '', v: ''}] }">
+<div class="page-head">
+  <div>
+    <div class="muted" style="font-size:12px;margin-bottom:4px"><a href="/flows">← Back to Flows</a></div>
+    <h1 class="page-title">{{.Flow.Name}} {{if .Paused}}<span class="badge badge-killed" style="vertical-align:middle;margin-left:6px">PAUSED</span>{{end}}</h1>
+    <p class="page-sub">
+      File: <span class="mono">{{.Flow.FilePath}}</span>
+      {{if .Flow.Cron}}
+        · Cron: <span class="badge badge-accent mono">{{.Flow.Cron}}</span>
+        {{if .Paused}}
+          · Schedule: <span class="badge badge-killed">paused (manual runs allowed)</span>
+        {{else if .NextRun}}
+          · Next: <span class="mono">{{.NextRun}} ({{.StartsIn}})</span>
+        {{end}}
+      {{else if .Paused}}
+        · Schedule: <span class="badge badge-killed">paused (manual runs allowed)</span>
+      {{end}}
+    </p>
+  </div>
+  <div class="toolbar">
+    {{if .CanWebEdit}}
+      <span class="badge badge-success">Editable</span>
+    {{else if .SyncEnabled}}
+      <span class="badge badge-neutral">Git Sync (Read-Only)</span>
+    {{else}}
+      <span class="badge badge-neutral">Read-Only</span>
+    {{end}}
+    <form method="POST" action="/flows/{{.Flow.FileName}}/toggle" style="margin:0">
+      <input type="hidden" name="paused" value="{{if .Paused}}false{{else}}true{{end}}">
+      {{if .Paused}}
+        <button type="submit" class="btn" title="Resume cron schedule">Resume Schedule</button>
+      {{else}}
+        <button type="submit" class="btn" title="Pause cron schedule (manual runs still work)">Pause Schedule</button>
+      {{end}}
+    </form>
+    {{if .CanRun}}
+    <form method="POST" action="/flows/{{.Flow.FileName}}/run" style="margin:0">
+      <button type="submit" class="btn btn-primary">▶ Run Now</button>
+    </form>
+    <button type="button" class="btn" @click="showParams = !showParams">⚙ Run with Env</button>
+    {{end}}
+  </div>
+</div>
+
+{{if .FlashMsg}}
+<div class="alert-success">{{.FlashMsg}}</div>
+{{end}}
+{{if .FlashErr}}
+<div class="alert-error">{{.FlashErr}}</div>
+{{end}}
+
+{{if .CanRun}}
+<section class="card" x-show="showParams" x-cloak style="margin-bottom:18px">
+  <div class="card-head">
+    <h2 class="card-title">Manual Run Parameters</h2>
+    <button type="button" class="btn" @click="showParams = false">Close</button>
+  </div>
+  <form method="POST" action="/flows/{{.Flow.FileName}}/run" class="card-body">
+    <template x-for="(row, idx) in rows" :key="idx">
+      <div class="toolbar" style="margin-bottom:8px">
+        <input class="input mono" type="text" name="env_key" x-model="row.k" placeholder="VARIABLE_NAME" style="min-width:200px">
+        <input class="input mono" type="text" name="env_val" x-model="row.v" placeholder="value" style="flex:1;min-width:240px">
+        <button type="button" class="btn" @click="rows.length > 1 ? rows.splice(idx, 1) : (row.k = '', row.v = '')" title="Remove row">×</button>
+      </div>
+    </template>
+    <div class="toolbar" style="justify-content:space-between;margin-top:10px">
+      <button type="button" class="btn" @click="rows.push({k: '', v: ''})">+ Add Variable</button>
+      <button type="submit" class="btn btn-primary">▶ Run with Parameters</button>
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:8px">Per-run overrides apply to this execution only (precedence: <span class="mono">.env</span> &lt; task <span class="mono">env</span> &lt; per-run). Values are never written to audit logs.</div>
+  </form>
+</section>
+{{end}}
+</div>
+
+<div x-data="{ tab: 'yaml', copied: false, editing: {{if .EditMode}}true{{else}}false{{end}} }">
+  <div class="tabs">
+    <button class="tab-btn" :class="{ active: tab === 'yaml' }" @click="tab = 'yaml'">YAML Source{{if not .CanWebEdit}} (Read-Only){{end}}</button>
+    <button class="tab-btn" :class="{ active: tab === 'topology' }" @click="tab = 'topology'">Topology ({{.Flow.TaskCount}} tasks)</button>
+    <button class="tab-btn" :class="{ active: tab === 'executions' }" @click="tab = 'executions'">Recent Executions ({{len .RecentRuns}})</button>
+  </div>
+
+  <section class="card" x-show="tab === 'yaml'">
+    <div class="card-head">
+      <h2 class="card-title mono">{{.Flow.FileName}}</h2>
+      <div class="toolbar">
+        {{if .CanWebEdit}}
+        <button type="button" class="btn" x-show="!editing" @click="editing = true">Edit YAML</button>
+        <form method="POST" action="/flows/{{.Flow.FileName}}/delete" style="margin:0" onsubmit="return confirm('Delete workflow {{.Flow.FileName}}?')">
+          <button type="submit" class="btn btn-danger">Delete</button>
+        </form>
+        {{end}}
+        <button class="btn" x-show="!editing" @click="navigator.clipboard.writeText($refs.rawYaml.textContent); copied = true; setTimeout(() => copied = false, 1500)" x-text="copied ? 'Copied!' : 'Copy YAML'"></button>
+      </div>
+    </div>
+    <div class="card-body">
+      <div x-show="!editing">
+        <div class="code-wrap">
+          <div class="code-lines">
+            {{range .YAMLLines}}
+            <div class="code-line">
+              <span class="code-ln">{{.Number}}</span>
+              <span class="code-txt">{{.HTML}}</span>
+            </div>
+            {{end}}
+          </div>
+        </div>
+        <pre x-ref="rawYaml" style="display:none">{{.Flow.RawYAML}}</pre>
+      </div>
+      {{if .CanWebEdit}}
+      <form method="POST" action="/flows/{{.Flow.FileName}}/save" x-show="editing" x-cloak>
+        <input type="hidden" name="base_sha256" value="{{.BaseSHA256}}">
+        <textarea name="yaml" class="code-editor" rows="22" spellcheck="false" @keydown.tab.prevent="const s=$el.selectionStart,e=$el.selectionEnd;$el.value=$el.value.slice(0,s)+'  '+$el.value.slice(e);$el.selectionStart=$el.selectionEnd=s+2">{{.EditYAML}}</textarea>
+        <div class="toolbar" style="justify-content:space-between;margin-top:12px">
+          <span class="muted" style="font-size:12px">
+            Validated before atomic save (<span class="mono">Tab</span> = 2 spaces). Running executions are unaffected.
+            <a href="/flows/{{.Flow.FileName}}" style="margin-left:8px">Reload disk version</a>
+          </span>
+          <div class="toolbar">
+            <a class="btn" href="/flows/{{.Flow.FileName}}">Cancel</a>
+            <button type="submit" class="btn btn-primary">Save YAML</button>
+          </div>
+        </div>
+      </form>
+      {{end}}
+    </div>
+  </section>
+
+  <section class="card" x-show="tab === 'topology'" x-cloak>
+    <div class="card-head">
+      <h2 class="card-title">Task Dependency Graph</h2>
+    </div>
+    <div class="card-body">
+      {{template "dag_svg" .DAG}}
+    </div>
+  </section>
+
+  <section class="card" x-show="tab === 'executions'" x-cloak>
+    <div class="card-head">
+      <h2 class="card-title">Recent Executions for {{.Flow.Name}}</h2>
+    </div>
+    {{if .RecentRuns}}
+    <table>
+      <thead>
+        <tr>
+          <th>Run ID</th>
+          <th>Status</th>
+          <th>Started</th>
+          <th>Duration</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .RecentRuns}}
+        <tr>
+          <td class="mono"><a href="/executions/{{.ID}}">{{.ID}}</a></td>
+          <td><span class="badge badge-{{.StatusSlug}}"><span class="dot"></span>{{.Status}}</span></td>
+          <td class="mono muted">{{.StartedAt}}</td>
+          <td class="mono muted">{{.Duration}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    {{else}}
+    <div class="empty">No executions recorded for this flow yet.</div>
+    {{end}}
+  </section>
+</div>
+{{end}}
