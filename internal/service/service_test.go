@@ -2221,10 +2221,20 @@ func TestRegistry_Shutdown_WithMetrics(t *testing.T) {
 	err = registry.Shutdown(ctx)
 	assert.NoError(t, err)
 
-	// The Shutdown method doesn't automatically update metrics
-	// This would need to be done by the caller, so we verify
-	// that the service was actually stopped
-	assert.Len(t, registry.services, 1) // services map still contains entries after shutdown
+	// After shutdown no listeners remain, so the service table must not
+	// retain stale entries: it has to match reality exactly, and the active
+	// services gauge must read zero.
+	assert.Len(t, registry.services, 0)
+
+	dto2 := &dto.Metric{}
+	metricsCollector.ServicesActive.Write(dto2)
+	assert.Equal(t, float64(0), dto2.Gauge.GetValue())
+
+	// Shutdown is idempotent: a second call converges to the same result
+	// without erroring or double-closing resources.
+	err = registry.Shutdown(ctx)
+	assert.NoError(t, err)
+	assert.Len(t, registry.services, 0)
 }
 
 func TestStartService_CleansUpTsnetServerOnHandlerFailure(t *testing.T) {

@@ -27,7 +27,14 @@ type App struct {
 	startOnce     sync.Once
 	stopOnce      sync.Once
 	configWatcher context.CancelFunc
-	mu            sync.RWMutex
+	// mu serializes configuration reloads and makes them mutually exclusive
+	// with shutdown, so concurrent signals/reloads converge to a single
+	// consistent outcome and the service table can never diverge from the
+	// listening sockets.
+	mu sync.RWMutex
+	// shutting is set under mu when shutdown begins; reloads arriving
+	// afterwards are rejected instead of mutating a draining registry.
+	shutting bool
 }
 
 // Options allows customizing App creation for testing
@@ -189,8 +196,14 @@ func (a *App) Shutdown(ctx context.Context) error {
 	return shutdownErr
 }
 
-// performShutdown performs the actual shutdown sequence
+// performShutdown performs the actual shutdown sequence. It takes the same
+// lock as ReloadConfig so a reload and shutdown cannot interleave, and marks
+// the app as shutting so any reload queued afterwards is rejected.
 func (a *App) performShutdown(ctx context.Context) error {
+	a.mu.Lock()
+	a.shutting = true
+	a.mu.Unlock()
+
 	var errs []error
 
 	if a.configWatcher != nil {
@@ -247,26 +260,43 @@ func (a *App) watchConfigChanges(ctx context.Context, configCh <-chan *config.Co
 	}
 }
 
-// ReloadConfig reloads the configuration and restarts affected services
-// This method is exported for testing purposes
+// ReloadConfig converges the running services toward newCfg. The switch is
+// per-service and atomic: each service either fully adopts its new
+// configuration or keeps serving its previous one, and a failure never
+// affects another service. On return, a.cfg is reconciled to match the
+// services that are actually listening, so repeated or concurrent reloads
+// converge to the same end state as a single reload.
+//
+// This method is exported for testing purposes.
 func (a *App) ReloadConfig(newCfg *config.Config) error {
 	start := time.Now()
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	if a.shutting {
+		return tserrors.NewValidationError("cannot reload configuration while shutting down")
+	}
+
 	oldCfg := a.cfg
-	err := reloadConfigWithRegistry(oldCfg, newCfg, a.registry)
+	result, err := reloadConfigWithRegistry(oldCfg, newCfg, a.registry)
+
+	// Reconcile the persisted config with the services that are actually
+	// serving. Successful changes take effect; failed services retain their
+	// previous configuration, matching the live listener table exactly.
+	active := a.registry.ActiveServiceConfigs()
+	a.cfg = reconcileConfig(newCfg, active)
 
 	if a.registry != nil {
 		if collector := a.registry.GetMetricsCollector(); collector != nil {
 			collector.RecordConfigReload(err == nil, time.Since(start))
+			// Surface each failed per-service switch as its own metric so
+			// operators can see which service kept its previous configuration.
+			for name, failure := range result.failed {
+				collector.RecordConfigReloadFailure(failure.operation, name)
+			}
 		}
 	}
-
-	// Always update the config, even if some operations failed
-	// This ensures we're working with the latest intended configuration
-	a.cfg = newCfg
 
 	return err
 }
@@ -328,4 +358,14 @@ func (a *App) MetricsAddr() string {
 		return ""
 	}
 	return a.metricsServer.Addr()
+}
+
+// ShutdownTimeout returns the configured graceful-shutdown budget. It always
+// returns a positive duration, falling back to the package default when the
+// configuration is missing or unset.
+func (a *App) ShutdownTimeout() time.Duration {
+	if a.cfg != nil && a.cfg.Global.ShutdownTimeout != nil && *a.cfg.Global.ShutdownTimeout > 0 {
+		return *a.cfg.Global.ShutdownTimeout
+	}
+	return config.DefaultShutdownTimeout
 }

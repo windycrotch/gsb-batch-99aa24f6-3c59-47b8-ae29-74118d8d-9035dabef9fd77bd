@@ -34,6 +34,10 @@ type Collector struct {
 	ServicesActive       prometheus.Gauge
 	ConfigReloads        *prometheus.CounterVec
 	ConfigReloadDuration prometheus.Histogram
+	// ConfigReloadFailures counts individual per-service switches that failed
+	// during a batch reload, labeled by the operation and service. The affected
+	// service keeps serving its previous configuration.
+	ConfigReloadFailures *prometheus.CounterVec
 }
 
 // NewCollector creates a new metrics collector with all required metrics
@@ -118,6 +122,13 @@ func NewCollector() *Collector {
 				Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 30},
 			},
 		),
+		ConfigReloadFailures: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "tsbridge_config_reload_failures_total",
+				Help: "Per-service switch failures during a configuration reload; the failed service retains its previous configuration",
+			},
+			[]string{"operation", "service"},
+		),
 	}
 }
 
@@ -135,6 +146,7 @@ func (c *Collector) Register(reg prometheus.Registerer) error {
 		c.ServicesActive,
 		c.ConfigReloads,
 		c.ConfigReloadDuration,
+		c.ConfigReloadFailures,
 	}
 
 	for _, collector := range collectors {
@@ -197,6 +209,12 @@ func (c *Collector) RecordConfigReload(success bool, duration time.Duration) {
 	}
 	c.ConfigReloads.WithLabelValues(status).Inc()
 	c.ConfigReloadDuration.Observe(duration.Seconds())
+}
+
+// RecordConfigReloadFailure records a single per-service switch failure
+// during a batch reload. operation is one of add/remove/update.
+func (c *Collector) RecordConfigReloadFailure(operation, service string) {
+	c.ConfigReloadFailures.WithLabelValues(operation, service).Inc()
 }
 
 // responseWriter wraps http.ResponseWriter to capture status code

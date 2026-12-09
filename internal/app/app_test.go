@@ -868,9 +868,8 @@ func TestWatchConfigChanges(t *testing.T) {
 		// Create initial config
 		cfg := &config.Config{
 			Tailscale: config.Tailscale{
-				StateDir:          t.TempDir(),
-				OAuthClientID:     "test-client-id",
-				OAuthClientSecret: "test-client-secret",
+				StateDir: t.TempDir(),
+				AuthKey:  "test-auth-key",
 			},
 			Services: []config.Service{
 				{
@@ -886,6 +885,13 @@ func TestWatchConfigChanges(t *testing.T) {
 		tsServer := testutil.CreateMockTailscaleServer(t, cfg.Tailscale)
 		app, err := NewAppWithOptions(cfg, Options{TSServer: tsServer})
 		require.NoError(t, err)
+
+		// Start the app so the registry actually serves the initial service;
+		// reload reconciliation reflects live listeners rather than blindly
+		// overwriting the in-memory configuration.
+		startCtx := context.Background()
+		require.NoError(t, app.Start(startCtx))
+		t.Cleanup(func() { _ = app.Shutdown(startCtx) })
 
 		// Create config channel
 		configCh := make(chan *config.Config, 1)
@@ -914,8 +920,12 @@ func TestWatchConfigChanges(t *testing.T) {
 
 		configCh <- newCfg
 
-		// Give it time to process
-		time.Sleep(100 * time.Millisecond)
+		// Wait until the reload is reflected in the reconciled configuration.
+		require.Eventually(t, func() bool {
+			app.mu.RLock()
+			defer app.mu.RUnlock()
+			return len(app.cfg.Services) == 2
+		}, 2*time.Second, 10*time.Millisecond)
 
 		// Verify config was updated
 		app.mu.RLock()
@@ -1197,9 +1207,8 @@ func TestReloadConfig(t *testing.T) {
 		// Create initial config
 		cfg := &config.Config{
 			Tailscale: config.Tailscale{
-				StateDir:          t.TempDir(),
-				OAuthClientID:     "test-client-id",
-				OAuthClientSecret: "test-client-secret",
+				StateDir: t.TempDir(),
+				AuthKey:  "test-auth-key",
 			},
 			Services: []config.Service{
 				{
@@ -1211,10 +1220,13 @@ func TestReloadConfig(t *testing.T) {
 		}
 		cfg.SetDefaults()
 
-		// Create app
+		// Create app and start it so reloads converge against live services.
 		tsServer := testutil.CreateMockTailscaleServer(t, cfg.Tailscale)
 		app, err := NewAppWithOptions(cfg, Options{TSServer: tsServer})
 		require.NoError(t, err)
+		startCtx := context.Background()
+		require.NoError(t, app.Start(startCtx))
+		t.Cleanup(func() { _ = app.Shutdown(startCtx) })
 
 		// Run multiple concurrent reloads
 		done := make(chan bool)
@@ -1242,8 +1254,12 @@ func TestReloadConfig(t *testing.T) {
 		}
 
 		// Verify final state is consistent
+		app.mu.RLock()
+		defer app.mu.RUnlock()
 		assert.Equal(t, 1, len(app.cfg.Services))
-		assert.Equal(t, "test-service", app.cfg.Services[0].Name)
+		if len(app.cfg.Services) == 1 {
+			assert.Equal(t, "test-service", app.cfg.Services[0].Name)
+		}
 	})
 }
 
@@ -1542,8 +1558,15 @@ func TestConfigWatchIntegration(t *testing.T) {
 		err = app.Start(ctx)
 		require.NoError(t, err)
 
-		// Wait for config change to be processed
-		time.Sleep(200 * time.Millisecond)
+		// Wait for config change to be processed. Poll the reconciled config
+		// rather than relying on a fixed sleep, which races the watcher
+		// goroutine on slower machines.
+		require.Eventually(t, func() bool {
+			app.mu.RLock()
+			defer app.mu.RUnlock()
+			return len(app.cfg.Services) == 1 &&
+				app.cfg.Services[0].BackendAddr == "localhost:8081"
+		}, 3*time.Second, 10*time.Millisecond)
 
 		// Verify config was updated
 		app.mu.RLock()

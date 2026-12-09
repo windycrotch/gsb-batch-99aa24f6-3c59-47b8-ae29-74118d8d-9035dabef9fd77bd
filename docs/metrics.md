@@ -104,6 +104,10 @@ Counter labeled by `status` (`success` or `failure`). The Docker provider increm
 
 Histogram measuring provider-driven configuration reload time in seconds.
 
+#### tsbridge_config_reload_failures_total
+
+Counter labeled by `operation` (`add`, `remove`, or `update`) and `service`. It increments once per service whose switch failed during a batch reload. A counted failure means that service kept serving its previous configuration while every other service in the batch converged independently. Pair it with `tsbridge_config_reloads_total{status="failure"}` to distinguish a wholly successful batch from one containing per-service rollbacks.
+
 ## Example Queries
 
 ### Service Overview

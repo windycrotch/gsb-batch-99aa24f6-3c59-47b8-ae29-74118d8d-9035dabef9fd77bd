@@ -163,6 +163,13 @@ type Application interface {
 	Shutdown(ctx context.Context) error
 }
 
+// shutdownBudgeter is implemented by applications that carry their own
+// configured shutdown timeout, so the process exit deadline tracks the global
+// configuration instead of a hard-coded default.
+type shutdownBudgeter interface {
+	ShutdownTimeout() time.Duration
+}
+
 func runApplication(application Application, sigCh <-chan os.Signal) error {
 	appErrCh := make(chan error, 1)
 
@@ -179,13 +186,39 @@ func runApplication(application Application, sigCh <-chan os.Signal) error {
 		return err
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), config.DefaultShutdownTimeout)
+	// Use the application's configured shutdown budget when available so the
+	// exit deadline and the in-process graceful timeout are the same value.
+	shutdownTimeout := config.DefaultShutdownTimeout
+	if budgeter, ok := application.(shutdownBudgeter); ok {
+		shutdownTimeout = budgeter.ShutdownTimeout()
+	}
+
+	// A second termination signal forces an immediate exit so repeated
+	// signals cannot leave the process lingering. The first signal already
+	// initiated graceful shutdown within its budget.
+	//
+	// Graceful shutdown must finish within the configured budget; the whole
+	// process exits at most one second after the budget is exhausted, with no
+	// listening ports left behind.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	if err := application.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shutdown error: %w", err)
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- application.Shutdown(shutdownCtx)
+	}()
+
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			return fmt.Errorf("shutdown error: %w", err)
+		}
+		return nil
+	case sig := <-sigCh:
+		return fmt.Errorf("forced exit after repeated termination signal: %v", sig)
+	case <-time.After(shutdownTimeout + time.Second):
+		return fmt.Errorf("shutdown exceeded budget %s by more than 1s; exiting", shutdownTimeout)
 	}
-	return nil
 }
 
 // run executes the main application logic

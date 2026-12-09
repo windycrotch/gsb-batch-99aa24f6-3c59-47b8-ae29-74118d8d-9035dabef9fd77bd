@@ -32,9 +32,14 @@ type Server struct {
 	config config.Tailscale
 	// serviceServers holds the tsnet.Server instance for each service
 	serviceServers map[string]tsnetpkg.TSNetServer
+	// pendingServers holds tsnet servers that have been started by Listen but
+	// are not yet committed. They are owned by the caller of Listen until
+	// CommitService or DiscardService is invoked; a concurrent CloseService
+	// for the same service name must not touch them. Keyed by service name.
+	pendingServers map[string]tsnetpkg.TSNetServer
 	// serverFactory creates new TSNetServer instances
 	serverFactory tsnetpkg.TSNetServerFactory
-	// mu protects serviceServers map
+	// mu protects serviceServers and pendingServers maps
 	mu sync.Mutex
 }
 
@@ -51,6 +56,7 @@ func NewServerWithFactory(cfg config.Tailscale, factory tsnetpkg.TSNetServerFact
 	return &Server{
 		config:         cfg,
 		serviceServers: make(map[string]tsnetpkg.TSNetServer),
+		pendingServers: make(map[string]tsnetpkg.TSNetServer),
 		serverFactory:  factory,
 	}, nil
 }
@@ -103,8 +109,11 @@ func (s *Server) Listen(svc config.Service, tlsMode string, funnelEnabled bool) 
 		return nil, err
 	}
 
-	// Store the service server for later operations
-	s.serviceServers[svc.Name] = serviceServer
+	// Track the new server as pending: it must not be visible to
+	// GetServiceServer/CloseService callers until CommitService runs. This
+	// makes replacing a service (hot reload) safe against concurrent lookups
+	// and shutdowns of the previously committed server.
+	s.pendingServers[svc.Name] = serviceServer
 
 	// Start the service server before listening
 	startupTimeout := config.DefaultStartupTimeout
@@ -112,7 +121,7 @@ func (s *Server) Listen(svc config.Service, tlsMode string, funnelEnabled bool) 
 		startupTimeout = *svc.StartupTimeout
 	}
 	if err := s.startServerWithTimeout(serviceServer, svc.Name, startupTimeout); err != nil {
-		delete(s.serviceServers, svc.Name)
+		delete(s.pendingServers, svc.Name)
 		if closeErr := serviceServer.Close(); closeErr != nil {
 			slog.Debug("failed to close server after start failure", "service", svc.Name, "error", closeErr)
 		}
@@ -123,7 +132,7 @@ func (s *Server) Listen(svc config.Service, tlsMode string, funnelEnabled bool) 
 	listener, err := s.createServiceListener(serviceServer, svc, tlsMode, funnelEnabled, listenStart)
 	if err != nil {
 		slog.Debug("listener creation failed", "service", svc.Name, "error", err)
-		delete(s.serviceServers, svc.Name)
+		delete(s.pendingServers, svc.Name)
 		if closeErr := serviceServer.Close(); closeErr != nil {
 			slog.Debug("failed to close server after listener failure", "service", svc.Name, "error", closeErr)
 		}
@@ -132,6 +141,53 @@ func (s *Server) Listen(svc config.Service, tlsMode string, funnelEnabled bool) 
 	slog.Debug("listener created successfully", "service", svc.Name, "total_duration", time.Since(listenStart))
 
 	return listener, nil
+}
+
+// CommitService promotes the pending tsnet server for serviceName to the
+// active server, replacing any previously committed server. It returns the
+// previous server (or nil) WITHOUT closing it: the caller must keep it alive
+// until in-flight requests on the old listener have drained, then close it
+// with CloseServerInstance. Closing the old node before the drain would cut
+// connections that are still being handled by the previous configuration.
+func (s *Server) CommitService(serviceName string, server tsnetpkg.TSNetServer) (tsnetpkg.TSNetServer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pending, ok := s.pendingServers[serviceName]
+	if !ok || pending != server {
+		return nil, fmt.Errorf("commit called for server that is not pending for service %q", serviceName)
+	}
+	delete(s.pendingServers, serviceName)
+	previous := s.serviceServers[serviceName]
+	s.serviceServers[serviceName] = server
+	return previous, nil
+}
+
+// CloseServerInstance closes a tsnet server that has been superseded (or is
+// otherwise no longer registered by name). It does not mutate the
+// serviceServers map, so it is safe to call after a CommitService even though
+// the service name now points at a different, active server.
+func (s *Server) CloseServerInstance(server tsnetpkg.TSNetServer, serviceName string) error {
+	if server == nil {
+		return nil
+	}
+	return s.closeServerWithTimeout(server, serviceName, tsnetServerCloseTimeout)
+}
+
+// DiscardService abandons the pending server for serviceName whose
+// listener/service could not be brought into service. The pending server is
+// closed; any already committed server for serviceName is left untouched.
+func (s *Server) DiscardService(serviceName string, server tsnetpkg.TSNetServer) error {
+	s.mu.Lock()
+	pending, ok := s.pendingServers[serviceName]
+	if !ok || pending != server {
+		s.mu.Unlock()
+		return nil
+	}
+	delete(s.pendingServers, serviceName)
+	s.mu.Unlock()
+
+	return s.closeServerWithTimeout(server, serviceName, tsnetServerCloseTimeout)
 }
 
 // resolveBaseStateDir determines the base state directory and its source.
@@ -339,9 +395,10 @@ func (s *Server) determineListenAddr(svc config.Service, tlsMode string) string 
 	return ":443"
 }
 
-// isRegistered reports whether server is still the TSNetServer registered under
-// serviceName. It is false once the service has been closed or replaced, which
-// means the server has been shut down too.
+// isRegistered reports whether server is still a committed (active)
+// TSNetServer under serviceName. Pending replacements do not count: once the
+// service has been replaced, the old server's certificate priming is
+// abandoned because the old server has been shut down too.
 func (s *Server) isRegistered(serviceName string, server tsnetpkg.TSNetServer) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -355,11 +412,24 @@ func (s *Server) GetServiceServer(serviceName string) tsnetpkg.TSNetServer {
 	return s.serviceServers[serviceName]
 }
 
-// Close shuts down the server and all service servers
+// GetServiceServerPending returns a pending (started by Listen but not yet
+// committed) TSNetServer for a service. It is used by the service layer to
+// hold a reference for later CommitService/DiscardService calls. Returns nil
+// if no pending server exists.
+func (s *Server) GetServiceServerPending(serviceName string) tsnetpkg.TSNetServer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendingServers[serviceName]
+}
+
+// Close shuts down the server and all service servers, including any
+// servers that were being prepared by an in-flight hot reload.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	servers := s.serviceServers
+	pending := s.pendingServers
 	s.serviceServers = make(map[string]tsnetpkg.TSNetServer)
+	s.pendingServers = make(map[string]tsnetpkg.TSNetServer)
 	s.mu.Unlock()
 
 	var closeErrors []error
@@ -367,6 +437,15 @@ func (s *Server) Close() error {
 	// Close all service servers with timeout
 	for serviceName, server := range servers {
 		slog.Debug("closing tsnet server", "service", serviceName)
+		if err := s.closeServerWithTimeout(server, serviceName, tsnetServerCloseTimeout); err != nil {
+			closeErrors = append(closeErrors, err)
+		}
+	}
+
+	// Close pending (not yet committed) servers so no node is leaked when a
+	// reload is interrupted by process shutdown.
+	for serviceName, server := range pending {
+		slog.Debug("closing pending tsnet server", "service", serviceName)
 		if err := s.closeServerWithTimeout(server, serviceName, tsnetServerCloseTimeout); err != nil {
 			closeErrors = append(closeErrors, err)
 		}
@@ -404,7 +483,10 @@ func (s *Server) closeServerWithTimeout(server tsnetpkg.TSNetServer, serviceName
 	}
 }
 
-// CloseService closes and removes the tsnet server for a specific service
+// CloseService closes and removes the tsnet server for a specific service.
+// Pending replacement servers are not affected: only the committed server is
+// torn down, so a concurrent hot reload can still complete and re-commit a
+// fresh server afterwards. Safe to call repeatedly.
 func (s *Server) CloseService(serviceName string) error {
 	s.mu.Lock()
 	server, exists := s.serviceServers[serviceName]

@@ -70,6 +70,15 @@ func (m *mockServiceRegistry) Shutdown(ctx context.Context) error {
 	return nil
 }
 
+// ActiveServiceConfigs returns the mock's current service configurations.
+func (m *mockServiceRegistry) ActiveServiceConfigs() map[string]config.Service {
+	out := make(map[string]config.Service, len(m.services))
+	for name, svc := range m.services {
+		out[name] = *svc
+	}
+	return out
+}
+
 func TestReloadConfigWithRegistry_WithErrors(t *testing.T) {
 	tests := []struct {
 		name               string
@@ -197,7 +206,7 @@ func TestReloadConfigWithRegistry_WithErrors(t *testing.T) {
 				mockRegistry.services[svc.Name] = &svc
 			}
 
-			err := reloadConfigWithRegistry(tt.oldCfg, tt.newCfg, mockRegistry)
+			_, err := reloadConfigWithRegistry(tt.oldCfg, tt.newCfg, mockRegistry)
 
 			if tt.expectError {
 				assert.Error(t, err)
@@ -232,7 +241,7 @@ func TestReloadConfigWithRegistry_JoinsFailuresWithOperationContext(t *testing.T
 		{Name: "add-me", BackendAddr: "http://localhost:8003"},
 	}}
 
-	err := reloadConfigWithRegistry(oldCfg, newCfg, registry)
+	_, err := reloadConfigWithRegistry(oldCfg, newCfg, registry)
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, removeErr)
@@ -272,8 +281,9 @@ func TestReloadConfigWithRegistry_PartialFailure(t *testing.T) {
 		mockRegistry.services[svc.Name] = &svc
 	}
 
-	err := reloadConfigWithRegistry(oldCfg, newCfg, mockRegistry)
+	result, err := reloadConfigWithRegistry(oldCfg, newCfg, mockRegistry)
 	require.Error(t, err)
+	require.NotNil(t, result)
 
 	// Should have attempted all operations despite failures
 	assert.Len(t, mockRegistry.removeServiceCalls, 2) // svc1, svc2
@@ -302,4 +312,143 @@ func (m *mockServiceRegistryWithConditions) AddService(svcCfg config.Service) er
 	}
 	m.services[svcCfg.Name] = &svcCfg
 	return nil
+}
+
+// mockRegistryConditionalUpdate fails UpdateService only for one named
+// service, letting every other operation succeed against the in-memory map.
+type mockRegistryConditionalUpdate struct {
+	mockServiceRegistry
+	failUpdate string
+	failureErr error
+}
+
+func (m *mockRegistryConditionalUpdate) UpdateService(name string, newCfg config.Service) error {
+	m.operationCalls = append(m.operationCalls, "update:"+name)
+	m.updateServiceCalls = append(m.updateServiceCalls, updateCall{name: name, config: newCfg})
+	if name == m.failUpdate {
+		return m.failureErr
+	}
+	m.services[name] = &newCfg
+	return nil
+}
+
+// TestReloadConfigWithRegistry_FailedUpdateRetainsOldConfig proves the central
+// hot-reload requirement: when one service's update fails, it keeps its prior
+// configuration while the other services in the same batch switch normally.
+func TestReloadConfigWithRegistry_FailedUpdateRetainsOldConfig(t *testing.T) {
+	oldCfg := &config.Config{
+		Services: []config.Service{
+			{Name: "good", BackendAddr: "http://localhost:1001", TLSMode: "off"},
+			{Name: "broken", BackendAddr: "http://localhost:2001", TLSMode: "off"},
+		},
+	}
+	newCfg := &config.Config{
+		Services: []config.Service{
+			{Name: "good", BackendAddr: "http://localhost:1002", TLSMode: "off"},
+			{Name: "broken", BackendAddr: "http://localhost:2002", TLSMode: "off"},
+		},
+	}
+
+	registry := &mockRegistryConditionalUpdate{
+		mockServiceRegistry: *newMockServiceRegistry(),
+		failUpdate:          "broken",
+		failureErr:          errors.New("backend unavailable"),
+	}
+	for _, svc := range oldCfg.Services {
+		s := svc
+		registry.services[svc.Name] = &s
+	}
+
+	result, err := reloadConfigWithRegistry(oldCfg, newCfg, registry)
+
+	// The batch reports a failure, but only for the broken service.
+	require.Error(t, err)
+	require.Len(t, result.failed, 1)
+	_, brokenFailed := result.failed["broken"]
+	assert.True(t, brokenFailed)
+
+	// The good service adopted its new backend.
+	assert.Equal(t, "http://localhost:1002", registry.services["good"].BackendAddr)
+	// The broken service kept serving its previous backend.
+	assert.Equal(t, "http://localhost:2001", registry.services["broken"].BackendAddr)
+}
+
+// TestReloadConfigWithRegistry_FailureIsolationAcrossOperations verifies that a
+// failing add does not roll back successful removes/updates in the same batch
+// and that the surviving service table is independently consistent.
+func TestReloadConfigWithRegistry_FailureIsolationAcrossOperations(t *testing.T) {
+	oldCfg := &config.Config{
+		Services: []config.Service{
+			{Name: "keep", BackendAddr: "http://localhost:1", TLSMode: "off"},
+			{Name: "remove-me", BackendAddr: "http://localhost:2", TLSMode: "off"},
+		},
+	}
+	newCfg := &config.Config{
+		Services: []config.Service{
+			{Name: "keep", BackendAddr: "http://localhost:1-new", TLSMode: "off"},
+			{Name: "add-fails", BackendAddr: "http://localhost:3", TLSMode: "off"},
+		},
+	}
+
+	registry := &mockServiceRegistryWithConditions{
+		mockServiceRegistry: *newMockServiceRegistry(),
+		failOnServiceName:   "add-fails",
+		failureError:        errors.New("cannot listen"),
+	}
+	for _, svc := range oldCfg.Services {
+		s := svc
+		registry.services[svc.Name] = &s
+	}
+
+	result, err := reloadConfigWithRegistry(oldCfg, newCfg, registry)
+	require.Error(t, err)
+	assert.Contains(t, result.failed, "add-fails")
+
+	// The remove and update succeeded despite the add failure.
+	_, keepExists := registry.services["keep"]
+	assert.True(t, keepExists)
+	assert.Equal(t, "http://localhost:1-new", registry.services["keep"].BackendAddr)
+	_, removedStillThere := registry.services["remove-me"]
+	assert.False(t, removedStillThere, "removed service should stay gone")
+	_, addedFailedPresent := registry.services["add-fails"]
+	assert.False(t, addedFailedPresent, "failed add must not register a service")
+}
+
+// TestReconcileConfig_MatchesLiveServices verifies the persisted config is
+// rebuilt from the services actually listening, so a failed switch leaves the
+// in-memory config on the previous configuration.
+func TestReconcileConfig_MatchesLiveServices(t *testing.T) {
+	intended := &config.Config{
+		Global: config.Global{MetricsAddr: "127.0.0.1:9000"},
+		Services: []config.Service{
+			{Name: "switched", BackendAddr: "http://new:8080", TLSMode: "off"},
+			{Name: "retained", BackendAddr: "http://new:9090", TLSMode: "off"},
+			{Name: "dropped", BackendAddr: "http://gone:7070", TLSMode: "off"},
+		},
+	}
+	// Live state: switched took the new config, retained kept its old config,
+	// and dropped was removed (absent from the live map).
+	active := map[string]config.Service{
+		"switched": {Name: "switched", BackendAddr: "http://new:8080", TLSMode: "off"},
+		"retained": {Name: "retained", BackendAddr: "http://old:9090", TLSMode: "off"},
+	}
+
+	got := reconcileConfig(intended, active)
+
+	// Global settings always track the intended config.
+	assert.Equal(t, "127.0.0.1:9000", got.Global.MetricsAddr)
+
+	byName := make(map[string]config.Service, len(got.Services))
+	for _, svc := range got.Services {
+		byName[svc.Name] = svc
+	}
+	assert.Len(t, byName, 2)
+	assert.Equal(t, "http://new:8080", byName["switched"].BackendAddr)
+	assert.Equal(t, "http://old:9090", byName["retained"].BackendAddr)
+	_, hasDropped := byName["dropped"]
+	assert.False(t, hasDropped, "removed service must not be reconciled back in")
+
+	// The intended slice ordering is preserved for the surviving entries.
+	assert.Equal(t, "switched", got.Services[0].Name)
+	assert.Equal(t, "retained", got.Services[1].Name)
 }
