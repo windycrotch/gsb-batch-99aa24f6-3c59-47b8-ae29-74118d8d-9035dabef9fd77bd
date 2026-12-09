@@ -2,8 +2,10 @@ package pipeline_test
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -54,6 +56,21 @@ func setupContext() error {
 		compose.Down()
 		return err.Error
 	}
+
+	// The Kafka log gate does not guarantee MySQL has finished its
+	// entrypoint initialization (schema SQL + the switch from the temporary
+	// init server to the real one). Wait for the published MySQL port to
+	// accept TCP connections so the pipeline's canal connection does not
+	// race the database startup (which previously caused EOF / 1236 flakiness).
+	dbAddr := testCtx.GetDBAddr()
+	Eventually(func() error {
+		conn, dialErr := net.DialTimeout("tcp", dbAddr, 2*time.Second)
+		if dialErr != nil {
+			return dialErr
+		}
+		_ = conn.Close()
+		return nil
+	}, 90*time.Second, 500*time.Millisecond).Should(Succeed())
 
 	testCtx.Compose = compose
 	return nil

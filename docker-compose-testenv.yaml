@@ -3,6 +3,13 @@ services:
   percona8-1:
     container_name: percona8-1_$uid
     image: percona/percona-server:8.0
+    # Command-line flags guarantee ROW binlog + GTID even when the bind-mounted
+    # my-test.cnf is ignored (e.g. world-writable mount on Docker Desktop/Windows).
+    command:
+      - --gtid-mode=ON
+      - --enforce-gtid-consistency=ON
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
     environment:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: "main_test"
@@ -14,7 +21,7 @@ services:
   
   zookeeper-1:
     container_name: zk_1_$uid
-    image: confluentinc/cp-zookeeper:latest
+    image: confluentinc/cp-zookeeper:7.5.0
     depends_on:
       - percona8-1
     environment:
@@ -24,7 +31,7 @@ services:
       - $TEST_ZK1_PORT:2181
   zookeeper-2:
     container_name: zk_2_$uid
-    image: confluentinc/cp-zookeeper:latest
+    image: confluentinc/cp-zookeeper:7.5.0
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
@@ -33,7 +40,7 @@ services:
   
   kafka-1:
     container_name: kafka_1_$uid
-    image: confluentinc/cp-kafka:latest
+    image: confluentinc/cp-kafka:7.5.0
     depends_on:
       - zookeeper-1
       - zookeeper-2
@@ -48,7 +55,7 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
   kafka-2:
     container_name: kafka_2_$uid
-    image: confluentinc/cp-kafka:latest
+    image: confluentinc/cp-kafka:7.5.0
     depends_on:
       - zookeeper-1
       - zookeeper-2
@@ -64,7 +71,7 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
   kafka-3:
     container_name: kafka_3_$uid
-    image: confluentinc/cp-kafka:latest
+    image: confluentinc/cp-kafka:7.5.0
     depends_on:
       - zookeeper-1
       - zookeeper-2

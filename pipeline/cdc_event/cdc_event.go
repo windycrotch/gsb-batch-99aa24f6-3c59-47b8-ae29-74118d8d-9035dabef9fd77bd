@@ -152,20 +152,30 @@ func (e *CDCEvent) ToJson() (string, error) {
 }
 
 func (e *CDCEvent) String() string {
+	gtidText := "<no-gtid>"
+	if e.gtid != nil && *e.gtid != nil {
+		gtidText = (*e.gtid).String()
+	}
 	cols := []string{}
 	for _, c := range e.raw.Table.Columns {
 		cols = append(cols, fmt.Sprintf("%s (%s)", c.Name, c.RawType))
 	}
 	return fmt.Sprintf(
 		"CDC Event:\n\tGTID=%s\n\tschema.table=%s, pos=%d,\n\tcolumns=%s",
-		*e.gtid,
+		gtidText,
 		e.raw.Table.String(),
 		e.raw.Header.LogPos,
 		strings.Join(cols, ", "),
 	)
 }
 
+// GetGTID returns the GTID of the transaction that produced the event, or ""
+// when the source is not emitting GTIDs (e.g. gtid_mode=OFF). Callers must
+// treat "" as "checkpoint unavailable" rather than persisting it.
 func (e *CDCEvent) GetGTID() string {
+	if e.gtid == nil || *e.gtid == nil {
+		return ""
+	}
 	gtid := *e.gtid
 	return gtid.String()
 }

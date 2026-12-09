@@ -103,7 +103,10 @@ func (ts *TestContext) ChangeAndReadOne(query string, kafkaTopic string) (*mysql
 
 	time.Sleep(time.Microsecond * 500)
 	fmt.Printf("read start. offset=%d, time=%s\n", kReader.Offset(), time.Now().Local())
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	// Generous bound: the suite runs against a Dockerized 3-broker cluster
+	// whose cold reader metadata discovery and Docker port forwarding can be
+	// slow on a loaded host. The drop-test relies on this deadline expiring.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
 	defer cancel()
 
 	msg, err := kReader.ReadMessage(ctx)

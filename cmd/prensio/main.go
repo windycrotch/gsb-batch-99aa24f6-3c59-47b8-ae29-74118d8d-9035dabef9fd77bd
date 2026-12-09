@@ -1,8 +1,10 @@
 package main
 
 import (
-	"fmt"
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/siddontang/go-log/log"
 	"github.com/urfave/cli/v2"
@@ -26,56 +28,74 @@ func main() {
 						Value:   "/etc/prensio/default-pipeline.toml",
 						Aliases: []string{"c"},
 						EnvVars: []string{"PRENSIO_PIPELINE_CONF"},
-						Usage:   "configuration `FILE` for the pipline",
+						Usage:   "configuration `FILE` or directory of .toml files for the pipeline(s)",
 					},
 				},
 				Action: func(cCtx *cli.Context) error {
-					fmt.Println("conf:", cCtx.String("conf}"))
-					run(cCtx.String("conf"))
-					return cli.Exit("", 0)
+					cfgPath := cCtx.String("conf")
+					log.Infof("conf: %s", cfgPath)
+					code := run(cfgPath)
+					return cli.Exit("", code)
 				},
 			},
 		},
 	}
 
-	app.Run(os.Args)
+	if err := app.Run(os.Args); err != nil {
+		// cli.Exit(code) carries the process exit code and is handled here
+		// (HandleExitCoder calls os.Exit); any other error is a real failure.
+		cli.HandleExitCoder(err)
+		log.Errorf("prensio exited with error: %v", err)
+		os.Exit(1)
+	}
 }
 
-func run(cfgPath string) {
+// run builds the manager, wires termination signals to a graceful manager
+// stop, and returns the process exit code: 0 for a clean signal-driven
+// shutdown (or all pipelines stopping without failure), 1 when one or more
+// pipelines terminated with a terminal error.
+func run(cfgPath string) int {
 	initLogger()
 
 	pm, err := pipeline.NewPipelineManager(cfgPath)
 	if err != nil {
-		panic(err)
+		log.Errorf("failed to create pipeline manager: %v", err)
+		return 2
 	}
 
-	pm.Start()
+	// Ctrl+C / SIGTERM (and the Windows interrupt equivalent) trigger the
+	// same graceful path: cancel root context, stop every pipeline, release
+	// MySQL/Kafka/state connections and let all goroutines exit.
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(),
+		os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 
-	/*
+	go func() {
+		<-sigCtx.Done()
+		log.Info("termination signal received; stopping all pipelines")
+		pm.Stop()
+	}()
 
-		//filepath.WalkDir(root string, fn WalkFunc)
-		conf, err := config.NewCDCConfig(cfgPath)
-		if err != nil {
-			panic(err)
-		}
+	if err := pm.Start(); err != nil {
+		log.Errorf("pipeline manager stopped with failure: %v", err)
+		// Make sure resources are released even if Start returned via the
+		// failure path (each pipeline already tears itself down on terminal
+		// failure; Stop is a no-op-ish safety net for any remaining ones).
+		pm.Stop()
+		return 1
+	}
 
-			myPipeline := pipeline.NewCDCPipeline("first-pipeline", &conf)
-			log.Infof("[%s] created.", "first-pipeline")
-
-			err = myPipeline.Init()
-			if err != nil {
-				panic(err)
-			}
-
-			ctx := context.Background()
-			myPipeline.Run(ctx)
-	*/
+	log.Info("prensio finished and exited cleanly")
+	return 0
 }
 
 func initLogger() {
 	logLevel, ok := os.LookupEnv("LOG_LEVEL")
 	if !ok {
-		logLevel = "debug"
+		// Default to info: the per-event debug traces (including per-column
+		// logging) must not dominate the hot path or flood stdout in
+		// production. Set LOG_LEVEL=debug for troubleshooting.
+		logLevel = "info"
 	}
 
 	log.SetLevelByName(logLevel)

@@ -38,14 +38,27 @@ func (h *eventHandler) OnXID(header *replication.EventHeader, nextPos mysql.Posi
 	return nil
 }
 
+// OnRow hands the converted event to the single pipeline processor. The
+// channel is unbuffered, so this provides backpressure: while the processor is
+// stuck in bounded retries the binlog reader stops advancing. If the pipeline
+// is shutting down (stopCh closed) the send is aborted so canal's event loop
+// cannot leak a goroutine blocked on a channel with no receiver.
 func (h *eventHandler) OnRow(e *canal.RowsEvent) error {
-	h.source.eventCh <- cdc.NewCDCEvent(e, h.lastGtid)
-	return nil
+	event := cdc.NewCDCEvent(e, h.lastGtid)
+
+	select {
+	case h.source.eventCh <- event:
+		return nil
+	case <-h.source.StopChannel():
+		log.Debugf("event handler stopping; dropping event for %s.%s", e.Table.Schema, e.Table.Name)
+		return nil
+	}
 }
 
 func (h *eventHandler) OnGTID(header *replication.EventHeader, gtid mysql.GTIDSet) error {
 	log.Debugf("OnGTID. %s", gtid.String())
-	h.lastGtid = &gtid
+	gtidCopy := gtid
+	h.lastGtid = &gtidCopy
 	return nil
 }
 

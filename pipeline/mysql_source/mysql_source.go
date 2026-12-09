@@ -3,33 +3,43 @@ package mysql_source
 import (
 	"context"
 	"fmt"
-	"regexp"
-	"strings"
+	"sync"
 
 	"github.com/go-mysql-org/go-mysql/canal"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/siddontang/go-log/log"
 	"github.com/vnvo/prensio/config"
 	cdc "github.com/vnvo/prensio/pipeline/cdc_event"
+	"github.com/vnvo/prensio/pipeline/gtidutil"
 )
 
+// MySQLBinlogSource reads the MySQL binlog through go-mysql canal and pushes
+// CDC events onto the pipeline's unbuffered event channel.
 type MySQLBinlogSource struct {
 	fromGtid *mysql.GTIDSet
 	config   *config.MySQLSourceConfig
 	canal    *canal.Canal
 	eventCh  chan<- cdc.CDCEvent
+
+	// stopCh is shared (channel header is copied by value) between the
+	// source value stored in the pipeline and the eventHandler pointer that
+	// canal calls. Closing it unblocks an OnRow send when the pipeline is
+	// shutting down and the processor has already exited.
+	stopCh    chan struct{}
+	closeOnce *sync.Once
 }
 
 func NewMySQLBinlogSource(config *config.CDCConfig, eventCh chan<- cdc.CDCEvent) (MySQLBinlogSource, error) {
 	mys := MySQLBinlogSource{
-		nil,
-		&config.Mysql,
-		nil,
-		eventCh,
+		fromGtid:  nil,
+		config:    &config.Mysql,
+		canal:     nil,
+		eventCh:   eventCh,
+		stopCh:    make(chan struct{}),
+		closeOnce: &sync.Once{},
 	}
 
-	err := mys.prepareCanal()
-	if err != nil {
+	if err := mys.prepareCanal(); err != nil {
 		return mys, err
 	}
 
@@ -50,99 +60,88 @@ func (mys *MySQLBinlogSource) prepareCanal() error {
 	conf.Dump.DiscardErr = false
 	conf.Dump.SkipMasterData = true
 
-	new_canal, err := canal.NewCanal(conf)
+	newCanal, err := canal.NewCanal(conf)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("create canal for %s (%s): %w", mys.config.Name, mys.config.Addr, err)
 	}
 
-	mys.canal = new_canal
-	mys.canal.SetEventHandler(&eventHandler{mys, nil})
+	mys.canal = newCanal
+	mys.canal.SetEventHandler(&eventHandler{source: mys, lastGtid: nil})
 
 	return nil
 }
 
+// Init parses the durably persisted checkpoint GTID. An empty state means
+// "start from the earliest available binlog".
 func (mys *MySQLBinlogSource) Init(lastState string) error {
 	mys.fromGtid = nil
 	if len(lastState) > 0 {
-		//lastState = mys.getGTIDRange(masterGTID, lastGTID string)
 		gtidSet, err := mysql.ParseGTIDSet("mysql", lastState)
 		if err != nil {
-			log.Errorf("[%s] failed to parse last state: %v", mys.config.Name, err)
+			log.Errorf("[%s] failed to parse last state %q: %v", mys.config.Name, lastState, err)
 			return err
 		}
-
 		mys.fromGtid = &gtidSet
 	}
-
 	return nil
 }
 
+// Run starts binlog replication and blocks until canal stops (typically via
+// Close during pipeline shutdown) or the context is canceled.
 func (mys *MySQLBinlogSource) Run(ctx context.Context) error {
-	masterGTID, err := mys.canal.GetMasterGTIDSet()
-	if err != nil {
-		panic(err)
+	if mys.canal == nil {
+		return fmt.Errorf("[%s] canal was not initialized", mys.config.Name)
 	}
 
-	log.Debugf("master GTID=%s", masterGTID)
+	masterGTID, err := mys.canal.GetMasterGTIDSet()
+	if err != nil {
+		return fmt.Errorf("[%s] get master GTID set: %w", mys.config.Name, err)
+	}
+	log.Debugf("[%s] master GTID=%s", mys.config.Name, masterGTID)
 
 	if mys.fromGtid != nil {
 		lastGTID := *mys.fromGtid
-		gtidStart := mys.getGTIDRange(masterGTID.String(), lastGTID.String())
-		startSet, err := mysql.ParseGTIDSet("mysql", gtidStart)
+
+		startText, err := gtidutil.ResumeGTIDSet(masterGTID.String(), lastGTID.String())
 		if err != nil {
-			log.Errorf("[%s] failed to parse calculated start state: %v", mys.config.Name, err)
+			log.Errorf("[%s] cannot build resume GTID set: %v", mys.config.Name, err)
 			return err
 		}
 
-		log.Infof("starting binlog reader from GTID=%s, calculated start=%s", lastGTID, gtidStart)
-		mys.canal.StartFromGTID(startSet)
+		startSet, err := mysql.ParseGTIDSet("mysql", startText)
+		if err != nil {
+			log.Errorf("[%s] failed to parse calculated start state %q: %v", mys.config.Name, startText, err)
+			return err
+		}
 
-	} else {
-		log.Info("starting binlog reader from the begining (first GTID available)")
-		mys.canal.Run()
+		log.Infof("[%s] resuming binlog from checkpoint GTID=%s; dump GTID set=%s",
+			mys.config.Name, lastGTID, startText)
+		return mys.canal.StartFromGTID(startSet)
 	}
 
-	<-ctx.Done()
-	return nil
+	log.Infof("[%s] starting binlog reader from the earliest available GTID", mys.config.Name)
+	return mys.canal.Run()
 }
 
+// Close releases the canal/MySQL connection and signals any blocked event
+// delivery to abort. Idempotent and safe for concurrent use.
 func (mys *MySQLBinlogSource) Close() {
-	mys.canal.Close()
+	mys.closeOnce.Do(func() {
+		if mys.stopCh != nil {
+			close(mys.stopCh)
+		}
+		if mys.canal != nil {
+			mys.canal.Close()
+		}
+	})
+}
+
+// StopChannel is used by the event handler to abort a blocked channel send
+// during pipeline shutdown.
+func (mys *MySQLBinlogSource) StopChannel() <-chan struct{} {
+	return mys.stopCh
 }
 
 func (mys *MySQLBinlogSource) Query(query string) (*mysql.Result, error) {
 	return mys.canal.Execute(query)
-}
-
-func (mys *MySQLBinlogSource) getGTIDRange(masterGTID, lastGTID string) string {
-	// master=fa632d10-864b-11ed-843e-0242c0a86002:1-28
-	// lastgtid=fa632d10-864b-11ed-843e-0242c0a86002:18
-	log.Debugf("masterGTID=%s lastGTID=%s", masterGTID, lastGTID)
-	r := regexp.MustCompile("(.*):(.*)-(.*)")
-	master := r.FindStringSubmatch(masterGTID)[1:] //uuid, start, end
-	last := strings.Split(lastGTID, ":")           //uuid, end
-
-	if master[0] == last[0] {
-		if master[2] >= last[1] {
-			//master is ahead, safe to use the last
-			return fmt.Sprintf("%s:%s-%s", master[0], master[1], last[1])
-		} else {
-			// master is behind, this probably needs manual interventaion or
-			// some kind of pre-defined recovery strategy.
-			// for now, lets panic.
-			log.Error(
-				"[%s] last GTID is ahead of current master GTID\nMaster GTID=%s, Prensio GTID=%s",
-				mys.config.Name, masterGTID, lastGTID,
-			)
-			log.Errorf("Tip: Consider manually adjusting the pipeline state. Side effects: duplicate events!")
-			panic("")
-		}
-
-	} else {
-		log.Errorf(
-			"[%s] GTID mismatch. master=%s, prensio=%s",
-			mys.config.Name, masterGTID, lastGTID)
-		return lastGTID
-	}
-
 }

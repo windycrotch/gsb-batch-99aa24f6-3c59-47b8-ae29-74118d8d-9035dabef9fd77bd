@@ -69,7 +69,7 @@ func NewCDCConfig(path string) (CDCConfig, error) {
 	err = toml.Unmarshal(data, &conf)
 
 	if err != nil {
-		panic(err)
+		return conf, err
 	}
 
 	return conf, nil
