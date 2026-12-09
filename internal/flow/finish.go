@@ -48,15 +48,23 @@ func (s *Service) lookupRequest(ctx context.Context, connectionID, state string,
 
 // finishIdentity issues the code for one verified identity and retires the
 // pending login, so the same login can never mint a second code.
+//
+// The two happen atomically in storage: if the pending login is already
+// gone (a disable/delete swept it, or another finish consumed it) or the
+// connection is no longer active, storage reports ErrNotFound and no code
+// exists. That is what makes "disabled means no new identities" hold even
+// when the disable and this callback commit concurrently: whichever
+// transaction commits first wins, and a disable that already returned
+// success can never be followed by a mint.
 func (s *Service) finishIdentity(ctx context.Context, req AuthRequest, identity normalize.Identity) (FinishResult, error) {
-	code, err := NewAuthCode(req.TenantID, identity, req.RedirectURI, s.now())
+	code, err := NewLoginAuthCode(req.TenantID, req.ConnectionID, req.ID,
+		identity, req.RedirectURI, s.now())
 	if err != nil {
 		return FinishResult{}, err
 	}
 	if err := s.store.IssueCode(ctx, code); err != nil {
 		return FinishResult{}, fmt.Errorf("flow: finish login: %w", err)
 	}
-	_ = s.store.DeleteAuthRequest(ctx, req.ID)
 	return FinishResult{Code: code.Code, RedirectURI: req.RedirectURI, AppState: req.AppState}, nil
 }
 

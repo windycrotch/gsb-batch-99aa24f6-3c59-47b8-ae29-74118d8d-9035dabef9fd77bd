@@ -50,7 +50,7 @@ Deep-dive with pictures and ELI5 explanations: [`docs/engineering.md`](docs/engi
 | Idea | Plain meaning | Example |
 |---|---|---|
 | **Tenant** | One customer company. Owns an allowlist of where logins may return to. | `acme` may return to `http://localhost:3000/callback` and nowhere else. |
-| **Connection** | One trusted IdP for one tenant. Knows the protocol (`saml`/`oidc`), the trust material (issuer + client ID, or IdP metadata XML), and which IdP field holds email/name/groups. Has a status: `untested → active ⇄ disabled`. Only `active` can log users in. | `conn-abc123`: Acme's Auth0, OIDC, `email` holds the email. |
+| **Connection** | One trusted IdP for one tenant. Knows the protocol (`saml`/`oidc`), the trust material (issuer + client ID, or IdP metadata XML), and which IdP field holds email/name/groups. Has a status: `untested → active ⇄ disabled`. Only `active` can log users in — and disabling takes effect immediately, mid-login: a login already in flight cannot finish, and a code already issued cannot be redeemed. | `conn-abc123`: Acme's Auth0, OIDC, `email` holds the email. |
 | **Login flow** | A short-lived handoff, not a session. Pending login lives 10 min, one-time code lives 60 s, is single-use, and is bound to the exact `redirect_uri` it started with. | Steal a code after 60 s or replay it twice → it is already dead. |
 
 Three safety rules that never bend:

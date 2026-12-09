@@ -42,8 +42,18 @@ func TestAuthRequestRoundTrip(t *testing.T) {
 func TestConsumeCodeExactlyOnce(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()
+	if err := store.CreateTenant(ctx, tenant.Tenant{ID: "acme", Name: "Acme", CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	if err := store.CreateConnection(ctx, connection.Connection{ID: "conn-1", TenantID: "acme",
+		Type:         connection.ConnectionTypeOIDC,
+		OIDC:         &connection.OIDCConnectionConfig{IssuerURL: "https://issuer.test", ClientID: "c1"},
+		AttributeMap: connection.AttributeMap{EmailClaim: "email"},
+		Status:       connection.ConnectionStatusActive, CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("CreateConnection: %v", err)
+	}
 	now := time.Now()
-	code, err := flow.NewAuthCode("acme", normalize.Identity{Email: "ada@example.com"}, "https://app/cb", now)
+	code, err := flow.NewAuthCode("acme", "conn-1", normalize.Identity{Email: "ada@example.com"}, "https://app/cb", now)
 	if err != nil {
 		t.Fatalf("NewAuthCode: %v", err)
 	}
@@ -73,7 +83,7 @@ func TestExpiredRecordsRejectedAndSwept(t *testing.T) {
 	}
 	past := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
 	expiredCode := flow.AuthCode{
-		Code: "expired-code", TenantID: "acme",
+		Code: "expired-code", TenantID: "acme", ConnectionID: "conn-1",
 		Identity:    normalize.Identity{Email: "ada@example.com"},
 		RedirectURI: "https://app/cb", ExpiresAt: past, CreatedAt: past,
 	}
@@ -99,5 +109,59 @@ func TestExpiredRecordsRejectedAndSwept(t *testing.T) {
 	}
 	if removed != 2 {
 		t.Errorf("DeleteExpired removed %d, want 2", removed)
+	}
+}
+
+// TestDeleteExpiredReclaimsInvalidatedResidue pins the janitor's second job:
+// a record whose connection was disabled behind the store's back (the way an
+// older binary, a crash, or a failed retry could leave one) is reclaimed by
+// the cleanup pass instead of waiting out its TTL.
+func TestDeleteExpiredReclaimsInvalidatedResidue(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	if err := store.CreateTenant(ctx, tenant.Tenant{ID: "acme", Name: "Acme", CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	conn := connection.Connection{ID: "conn-1", TenantID: "acme",
+		Type:         connection.ConnectionTypeOIDC,
+		OIDC:         &connection.OIDCConnectionConfig{IssuerURL: "https://issuer.test", ClientID: "c1"},
+		AttributeMap: connection.AttributeMap{EmailClaim: "email"},
+		Status:       connection.ConnectionStatusActive, CreatedAt: time.Now()}
+	if err := store.CreateConnection(ctx, conn); err != nil {
+		t.Fatalf("CreateConnection: %v", err)
+	}
+	req, err := flow.NewAuthRequest(flow.NewAuthRequestParams{TenantID: "acme",
+		ConnectionID: "conn-1", Protocol: connection.ConnectionTypeOIDC,
+		State: "live-state", Nonce: "nonce-1", RedirectURI: "https://app/cb", Now: time.Now()})
+	if err != nil {
+		t.Fatalf("NewAuthRequest: %v", err)
+	}
+	if err := store.SaveAuthRequest(ctx, req); err != nil {
+		t.Fatalf("SaveAuthRequest: %v", err)
+	}
+	code, err := flow.NewAuthCode("acme", "conn-1",
+		normalize.Identity{Email: "ada@example.com"}, "https://app/cb", time.Now())
+	if err != nil {
+		t.Fatalf("NewAuthCode: %v", err)
+	}
+	if err := store.IssueCode(ctx, code); err != nil {
+		t.Fatalf("IssueCode: %v", err)
+	}
+	// Both records are well inside their TTLs; only the connection state
+	// makes them invalid. Flip it directly to model residue a crash or an
+	// older binary could leave behind.
+	if _, err := store.db.ExecContext(ctx, `UPDATE connections SET status = ? WHERE id = ?`,
+		string(connection.ConnectionStatusDisabled), "conn-1"); err != nil {
+		t.Fatalf("seed residue: %v", err)
+	}
+	removed, err := store.DeleteExpired(ctx, time.Now().Unix())
+	if err != nil {
+		t.Fatalf("DeleteExpired: %v", err)
+	}
+	if removed != 2 {
+		t.Errorf("DeleteExpired removed %d invalidated records, want 2", removed)
+	}
+	if _, err := store.GetAuthRequest(ctx, req.ID); err != flow.ErrNotFound {
+		t.Errorf("stale pending login survived cleanup")
 	}
 }

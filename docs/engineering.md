@@ -181,7 +181,7 @@ if now >= req.ExpiresAt { Delete(req); REJECT }              // late? out.
 Codes give nothing away (`internal/flow/store.go:11-14`, `storage/sqlite_codes.go:30-44`):
 
 ```text
-Wrong code? Expired code? Already-used code? → same answer: "not found".
+Wrong code? Expired code? Already-used code? Disabled/deleted connection? → same answer: "not found".
 ```
 
 Like a bouncer who says "nope" the same way every time, so you can't learn which fake IDs almost worked. And a redirect mismatch **burns** the already-consumed code (`flow/finish.go:66-77`) — fail-closed.
@@ -303,7 +303,7 @@ Prod safety net (both must agree): compose fails fast without token + Caddy answ
 
 ## 6. Storage: one file, four tables, zero servers
 
-`internal/storage/sqlite.go:15-59` (pure-Go `modernc.org/sqlite`, WAL, single conn, FK on):
+`internal/storage/sqlite.go:15-59` (pure-Go `modernc.org/sqlite`, WAL, `synchronous=NORMAL`, single conn, FK on):
 
 ```sql
 tenants(id PK, name, redirect_uris JSON '[]', created_at)

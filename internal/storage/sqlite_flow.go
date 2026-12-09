@@ -87,24 +87,53 @@ func (s *SQLiteStore) DeleteAuthRequest(ctx context.Context, id string) error {
 	return nil
 }
 
-// DeleteExpired removes pending logins and codes past their expiry,
-// reporting how many records were removed.
+// DeleteExpired removes pending logins and codes past their expiry AND
+// records invalidated by connection lifecycle (their connection missing or
+// no longer active), reporting how many records were removed.
+//
+// WHY invalidation is reclaimed here as well as in the disable/delete
+// transaction: the transactional purge is the fast path, but a record can
+// still be stranded by an older binary that lacked it, a crash, or a
+// concurrent path. A single janitor that reclaims both expired and
+// invalidated records means one call always converges to zero residue,
+// regardless of how the record was orphaned.
+//
+// A code with an empty connection_id predates attribution (v1 rows); its
+// connection is unknowable, and the v2 migration leaves such rows in place
+// rather than guessing, so they are reclaimed by nothing but expiry. New
+// codes always name a connection, so this only affects restored old files.
 func (s *SQLiteStore) DeleteExpired(ctx context.Context, nowUnix int64) (int64, error) {
-	requests, err := s.db.ExecContext(ctx, `DELETE FROM auth_requests WHERE expires_at <= ?`, nowUnix)
-	if err != nil {
-		return 0, fmt.Errorf("storage: delete expired: %w", err)
+	active := string(connection.ConnectionStatusActive)
+	var removed int64
+	for _, query := range []string{
+		`DELETE FROM auth_requests WHERE expires_at <= ?`,
+		`DELETE FROM auth_codes WHERE expires_at <= ?`,
+	} {
+		result, err := s.db.ExecContext(ctx, query, nowUnix)
+		if err != nil {
+			return 0, fmt.Errorf("storage: delete expired: %w", err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("storage: delete expired: %w", err)
+		}
+		removed += affected
 	}
-	codes, err := s.db.ExecContext(ctx, `DELETE FROM auth_codes WHERE expires_at <= ?`, nowUnix)
-	if err != nil {
-		return 0, fmt.Errorf("storage: delete expired: %w", err)
+	for _, query := range []string{
+		`DELETE FROM auth_requests WHERE NOT EXISTS (
+			SELECT 1 FROM connections c WHERE c.id = auth_requests.connection_id AND c.status = ?)`,
+		`DELETE FROM auth_codes WHERE connection_id <> '' AND NOT EXISTS (
+			SELECT 1 FROM connections c WHERE c.id = auth_codes.connection_id AND c.status = ?)`,
+	} {
+		result, err := s.db.ExecContext(ctx, query, active)
+		if err != nil {
+			return 0, fmt.Errorf("storage: delete expired: %w", err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("storage: delete expired: %w", err)
+		}
+		removed += affected
 	}
-	removedRequests, err := requests.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("storage: delete expired: %w", err)
-	}
-	removedCodes, err := codes.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("storage: delete expired: %w", err)
-	}
-	return removedRequests + removedCodes, nil
+	return removed, nil
 }

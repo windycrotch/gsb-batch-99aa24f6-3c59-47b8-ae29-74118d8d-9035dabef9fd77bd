@@ -12,9 +12,11 @@ import (
 func TestRedeemBindsRedirect(t *testing.T) {
 	ctx := context.Background()
 	store := testStore(t)
+	seedTenant(t, store)
+	seedOIDC(t, store, "conn-1", testOIDCIssuer(t))
 	svc := testService(t, store)
 	now := time.Now()
-	code, err := flow.NewAuthCode("acme", normalize.Identity{Email: "ada@example.com"}, "https://app.example/callback", now)
+	code, err := flow.NewAuthCode("acme", "conn-1", normalize.Identity{Email: "ada@example.com"}, "https://app.example/callback", now)
 	if err != nil {
 		t.Fatalf("NewAuthCode: %v", err)
 	}
@@ -29,7 +31,7 @@ func TestRedeemBindsRedirect(t *testing.T) {
 		t.Errorf("Email = %q", identity.Email)
 	}
 
-	code2, err := flow.NewAuthCode("acme", normalize.Identity{Email: "ada@example.com"}, "https://app.example/callback", now)
+	code2, err := flow.NewAuthCode("acme", "conn-1", normalize.Identity{Email: "ada@example.com"}, "https://app.example/callback", now)
 	if err != nil {
 		t.Fatalf("NewAuthCode: %v", err)
 	}

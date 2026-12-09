@@ -149,7 +149,8 @@ func TestSPKeygen(t *testing.T) {
 	}
 }
 
-func TestConnectionActivate(t *testing.T) {	store := testCLIStore(t)
+func TestConnectionActivate(t *testing.T) {
+	store := testCLIStore(t)
 	ctx := context.Background()
 	if err := store.CreateTenant(ctx, tenant.Tenant{ID: "acme", Name: "Acme", CreatedAt: time.Now()}); err != nil {
 		t.Fatalf("CreateTenant: %v", err)
@@ -249,5 +250,46 @@ func TestConnectionDisable(t *testing.T) {
 	}
 	if _, err := ConnectionDisable(store, "nope"); err == nil {
 		t.Errorf("disable unknown: expected rejection, got nil error")
+	}
+}
+
+// TestConnectionDisablePurgesInFlight pins that the CLI path (which talks to
+// storage directly, not through the server) still invalidates a login
+// already in flight. The purge lives in the storage transaction precisely so
+// both entry points inherit it.
+func TestConnectionDisablePurgesInFlight(t *testing.T) {
+	store := testCLIStore(t)
+	ctx := context.Background()
+	if err := store.CreateTenant(ctx, tenant.Tenant{ID: "acme", Name: "Acme", CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	if _, err := ConnectionAdd(store, ConnectionAddParams{TenantID: "acme",
+		Type: connection.ConnectionTypeOIDC, IssuerURL: "https://issuer.test",
+		ClientID: "c1", EmailClaim: "email"}); err != nil {
+		t.Fatalf("ConnectionAdd: %v", err)
+	}
+	conns, err := store.ListConnectionsByTenant(ctx, "acme")
+	if err != nil || len(conns) != 1 {
+		t.Fatalf("ListConnectionsByTenant = %v, %v", conns, err)
+	}
+	connID := conns[0].ID
+	if _, err := ConnectionActivate(store, connID); err != nil {
+		t.Fatalf("ConnectionActivate: %v", err)
+	}
+	req, err := flow.NewAuthRequest(flow.NewAuthRequestParams{TenantID: "acme",
+		ConnectionID: connID, Protocol: connection.ConnectionTypeOIDC,
+		State: "state-mid", Nonce: "nonce-1", RedirectURI: "https://app.example/cb",
+		Now: time.Now()})
+	if err != nil {
+		t.Fatalf("NewAuthRequest: %v", err)
+	}
+	if err := store.SaveAuthRequest(ctx, req); err != nil {
+		t.Fatalf("SaveAuthRequest: %v", err)
+	}
+	if _, err := ConnectionDisable(store, connID); err != nil {
+		t.Fatalf("ConnectionDisable: %v", err)
+	}
+	if _, err := store.GetAuthRequest(ctx, req.ID); err != flow.ErrNotFound {
+		t.Errorf("pending login survived CLI disable: err = %v", err)
 	}
 }

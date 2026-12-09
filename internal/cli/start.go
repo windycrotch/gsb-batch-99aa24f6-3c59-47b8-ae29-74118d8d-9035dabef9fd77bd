@@ -62,6 +62,7 @@ func Start(params StartParams) error {
 	httpServer := &http.Server{Addr: params.Addr, Handler: server.Routes()}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	go svc.RunSweeper(ctx)
 	go func() {
 		<-ctx.Done()
 		_ = httpServer.Close()

@@ -54,14 +54,17 @@ type Storage interface {
 	// admin API. It never returns connections belonging to other tenants.
 	ListConnectionsByTenant(ctx context.Context, tenantID string) ([]connection.Connection, error)
 
-	// DeleteConnection removes one IdP config so a decommissioned IdP can
-	// no longer complete logins through its old callback URL.
+	// DeleteConnection removes one IdP config and reclaims its pending
+	// logins and issued codes in the same transaction, so a decommissioned
+	// IdP can no longer complete logins and nothing from it lingers.
 	DeleteConnection(ctx context.Context, id string) error
 
 	// UpdateConnectionStatus flips one connection's lifecycle state (e.g.
 	// untested to active after a dry-run passes). Only active and disabled
 	// are legal targets: there is no path back to untested, so a tested
-	// connection can never silently regress to pre-test state.
+	// connection can never silently regress to pre-test state. Disabling
+	// also purges that connection's pending logins and issued codes in the
+	// same transaction, making the change effective mid-login.
 	UpdateConnectionStatus(ctx context.Context, id string, status connection.ConnectionStatus) error
 
 	// SaveAuthRequest records one pending login started by /authorize.
@@ -83,16 +86,24 @@ type Storage interface {
 	DeleteAuthRequest(ctx context.Context, id string) error
 
 	// IssueCode stores one single-use code carrying its verified Identity.
+	// When the code names a pending login (AuthRequestID), the write is
+	// atomic: it retires that login and inserts the code only if the login
+	// still exists and its connection is still active, so a finish racing a
+	// disable/delete either wins wholly or mints nothing. Otherwise it
+	// reports ErrNotFound.
 	IssueCode(ctx context.Context, c AuthCode) error
 
 	// ConsumeCode atomically redeems one code: a single DELETE with a
-	// RETURNING clause enforces exactly-once redemption and the expiry
-	// window in one statement, regardless of connection pool size.
-	// Unknown, expired, or already-consumed codes all report ErrNotFound.
+	// RETURNING clause enforces exactly-once redemption, the expiry window,
+	// and the connection's continued active state in one statement,
+	// regardless of connection pool size. Unknown, expired, already-consumed,
+	// and disabled-connection codes all report ErrNotFound.
 	ConsumeCode(ctx context.Context, code string, nowUnix int64) (AuthCode, error)
 
-	// DeleteExpired removes pending logins and codes past their expiry so
-	// the database cannot fill with abandoned login attempts. It reports
-	// how many records were removed.
+	// DeleteExpired removes pending logins and codes past their expiry, and
+	// any record invalidated by a connection lifecycle change (its
+	// connection missing or inactive), so the database cannot fill with
+	// abandoned login attempts or stale invalidation residue. It reports how
+	// many records were removed.
 	DeleteExpired(ctx context.Context, nowUnix int64) (int64, error)
 }

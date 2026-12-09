@@ -116,8 +116,10 @@ func (s *Server) handleAdminListConnections(w http.ResponseWriter, r *http.Reque
 	_ = json.NewEncoder(w).Encode(out)
 }
 
-// handleAdminDeleteConnection removes one IdP config and drops any cached
-// adapter, so a decommissioned IdP stops validating immediately.
+// handleAdminDeleteConnection removes one IdP config, reclaims its pending
+// logins and issued codes in the same transaction, and drops any cached
+// adapter, so a decommissioned IdP stops validating and redeeming
+// immediately.
 func (s *Server) handleAdminDeleteConnection(w http.ResponseWriter, r *http.Request) {
 	connectionID := r.PathValue("connectionID")
 	if err := s.store.DeleteConnection(r.Context(), connectionID); err != nil {

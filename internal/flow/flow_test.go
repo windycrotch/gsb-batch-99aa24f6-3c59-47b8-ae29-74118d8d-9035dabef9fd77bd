@@ -50,14 +50,17 @@ func TestNewAuthRequestValidation(t *testing.T) {
 func TestNewAuthCodeValidation(t *testing.T) {
 	now := time.Now()
 	identity := normalize.Identity{Email: "ada@example.com", Name: "Ada"}
-	code, err := flow.NewAuthCode("acme", identity, "https://app/cb", now)
+	code, err := flow.NewAuthCode("acme", "conn-1", identity, "https://app/cb", now)
 	if err != nil {
 		t.Fatalf("valid code: %v", err)
 	}
 	if len(code.Code) != 64 || !code.ExpiresAt.Equal(now.Add(flow.CodeTTL)) {
 		t.Errorf("code malformed: %+v", code)
 	}
-	if _, err := flow.NewAuthCode("acme", normalize.Identity{}, "https://app/cb", now); err == nil {
+	if _, err := flow.NewAuthCode("acme", "conn-1", normalize.Identity{}, "https://app/cb", now); err == nil {
 		t.Errorf("empty identity: expected rejection, got nil error")
+	}
+	if _, err := flow.NewAuthCode("acme", "", identity, "https://app/cb", now); err == nil {
+		t.Errorf("missing connection: expected rejection, got nil error")
 	}
 }

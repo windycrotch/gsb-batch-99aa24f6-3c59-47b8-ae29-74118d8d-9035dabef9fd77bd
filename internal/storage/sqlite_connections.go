@@ -132,9 +132,24 @@ func (s *SQLiteStore) ListConnectionsByTenant(ctx context.Context, tenantID stri
 	return connections, nil
 }
 
-// DeleteConnection removes one IdP config.
+// DeleteConnection removes one IdP config and, in the same transaction,
+// reclaims every flow record that depended on it.
+//
+// WHY the records are purged here: deleting a connection must make its
+// in-flight logins and outstanding codes dead immediately. A pending login
+// for a deleted connection can never finish (issuance checks the connection
+// exists and is active), and a code for it can never redeem; leaving them
+// until expiry would both delay invalidation and let the table grow with
+// repeated delete/retry churn. One transaction means a success response
+// cannot race a surviving record.
 func (s *SQLiteStore) DeleteConnection(ctx context.Context, id string) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM connections WHERE id = ?`, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: delete connection %q: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	result, err := tx.ExecContext(ctx, `DELETE FROM connections WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("storage: delete connection %q: %w", id, err)
 	}
@@ -144,6 +159,25 @@ func (s *SQLiteStore) DeleteConnection(ctx context.Context, id string) error {
 	}
 	if affected == 0 {
 		return flow.ErrNotFound
+	}
+	if err := purgeConnectionFlow(ctx, tx, id); err != nil {
+		return fmt.Errorf("storage: delete connection %q: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: delete connection %q: %w", id, err)
+	}
+	return nil
+}
+
+// purgeConnectionFlow removes the pending logins and issued codes owned by
+// one connection. Both statements run inside the caller's transaction so the
+// lifecycle change and the reclaim commit or roll back together.
+func purgeConnectionFlow(ctx context.Context, tx *sql.Tx, connectionID string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_requests WHERE connection_id = ?`, connectionID); err != nil {
+		return fmt.Errorf("purge pending logins: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_codes WHERE connection_id = ?`, connectionID); err != nil {
+		return fmt.Errorf("purge codes: %w", err)
 	}
 	return nil
 }
@@ -151,6 +185,12 @@ func (s *SQLiteStore) DeleteConnection(ctx context.Context, id string) error {
 // UpdateConnectionStatus flips one connection's lifecycle state. Only active
 // and disabled are legal targets: untested is the creation state and must
 // never be re-entered, so a tested connection cannot silently regress.
+//
+// Disabling also purges that connection's pending logins and issued codes in
+// the same transaction: a login started before the disable must not be able
+// to finish afterwards, and a code minted before it must not redeem. The
+// atomicity is what makes "disable returned success" imply "no login from
+// before can still complete".
 func (s *SQLiteStore) UpdateConnectionStatus(ctx context.Context, id string, status connection.ConnectionStatus) error {
 	switch status {
 	case connection.ConnectionStatusActive, connection.ConnectionStatusDisabled:
@@ -158,7 +198,13 @@ func (s *SQLiteStore) UpdateConnectionStatus(ctx context.Context, id string, sta
 		return fmt.Errorf("storage: update connection %q status: status must be %q or %q",
 			id, connection.ConnectionStatusActive, connection.ConnectionStatusDisabled)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE connections SET status = ? WHERE id = ?`, string(status), id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: update connection %q status: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	result, err := tx.ExecContext(ctx, `UPDATE connections SET status = ? WHERE id = ?`, string(status), id)
 	if err != nil {
 		return fmt.Errorf("storage: update connection %q status: %w", id, err)
 	}
@@ -168,6 +214,14 @@ func (s *SQLiteStore) UpdateConnectionStatus(ctx context.Context, id string, sta
 	}
 	if affected == 0 {
 		return flow.ErrNotFound
+	}
+	if status == connection.ConnectionStatusDisabled {
+		if err := purgeConnectionFlow(ctx, tx, id); err != nil {
+			return fmt.Errorf("storage: disable connection %q: %w", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: update connection %q status: %w", id, err)
 	}
 	return nil
 }

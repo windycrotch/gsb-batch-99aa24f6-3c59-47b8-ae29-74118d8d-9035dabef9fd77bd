@@ -74,13 +74,17 @@ func ConnectionList(store flow.Storage, tenantID string) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-// ConnectionDelete removes one IdP config.
+// ConnectionDelete removes one IdP config. The storage layer reclaims that
+// connection's pending logins and issued codes in the same transaction, so a
+// CLI delete invalidates in-flight logins exactly as an admin API delete
+// does — the purge lives at the persistence boundary, not per entry point.
 func ConnectionDelete(store flow.Storage, id string) (string, error) {
 	if err := store.DeleteConnection(context.Background(), id); err != nil {
 		return "", fmt.Errorf("cli: connection delete: %w", err)
 	}
 	return fmt.Sprintf("connection %q deleted", id), nil
 }
+
 // ConnectionActivate approves one connection for logins. The legal states
 // live on the domain transition; this function only fetches, persists, and
 // reports, so its messages stay identical while the rules cannot drift from
@@ -106,7 +110,9 @@ func ConnectionActivate(store flow.Storage, id string) (string, error) {
 
 // ConnectionDisable takes one connection out of login service without
 // deleting its config. Like activate, the legal states live on the domain
-// transition; this function only fetches, persists, and reports.
+// transition; this function only fetches, persists, and reports. The storage
+// update purges in-flight logins and issued codes atomically with the status
+// change, so the CLI disable takes effect mid-login like the admin one.
 func ConnectionDisable(store flow.Storage, id string) (string, error) {
 	ctx := context.Background()
 	conn, err := store.GetConnection(ctx, id)
