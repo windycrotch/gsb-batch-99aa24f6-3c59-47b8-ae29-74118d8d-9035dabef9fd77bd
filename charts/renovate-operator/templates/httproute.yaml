@@ -1,0 +1,44 @@
+{{- if .Values.route.enabled }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "renovate-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  {{- if .Values.route.labels }}
+  labels:
+    {{- toYaml .Values.route.labels | nindent 4 }}
+  {{- end }}
+  {{- if .Values.route.annotations }}
+  annotations:
+    {{- toYaml .Values.route.annotations | nindent 4 }}
+  {{- end }}
+spec:
+  parentRefs:
+    {{- if .Values.route.parentRefs }}
+    {{- toYaml .Values.route.parentRefs | nindent 4 }}
+    {{- else if .Values.route.listenerset.enabled }}
+    - group: gateway.networking.k8s.io
+      kind: ListenerSet
+      name: {{ include "renovate-operator.fullname" . }}
+      namespace: {{ .Release.Namespace }}
+      sectionName: {{ .Values.route.listenerset.listenerName }}
+    {{- end }}
+  {{- with .Values.route.hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- if .Values.route.additionalRules }}
+    {{- tpl (toYaml .Values.route.additionalRules) $ | nindent 4 }}
+    {{- end }}
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ include "renovate-operator.basePath" . | default "/" }}
+      backendRefs:
+        - name: {{ include "renovate-operator.fullname" . }}
+          port: 8081
+          group: {{ .Values.route.group | quote }}
+          kind: {{ .Values.route.kind | quote }}
+          weight: {{ .Values.route.weight }}
+{{- end }}

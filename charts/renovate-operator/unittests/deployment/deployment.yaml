@@ -1,0 +1,583 @@
+chart:
+  appVersion: 0.1.0
+  version: 0.1.0
+suite: Template deployment
+release:
+  name: renovate-operator-unittest
+  namespace: testing
+templates:
+- templates/deployment.yaml
+tests:
+- it: Uses explicit service account name
+  set:
+    serviceAccount:
+      name: custom-service-account
+  asserts:
+  - equal:
+      path: spec.template.spec.serviceAccountName
+      value: custom-service-account
+
+- it: Test default valkey credential secret
+  set:
+    valkey:
+      enabled: true
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: renovate-operator-unittest-valkey-auth
+            key: default-password
+
+- it: Test existing valkey credential secret
+  set:
+    valkey:
+      enabled: true
+      auth:
+        usersExistingSecret: my-custom-secret
+        aclUsers:
+          default:
+            passwordKey: my-custom-secret-key
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: my-custom-secret
+            key: my-custom-secret-key
+
+- it: OIDC_PKCE_ENABLED defaults to true
+  set:
+    auth:
+      oidc:
+        enabled: true
+        existingSecret: my-oidc-secret
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: OIDC_PKCE_ENABLED
+        value: "true"
+
+- it: OIDC_PKCE_ENABLED can be disabled
+  set:
+    auth:
+      oidc:
+        enabled: true
+        existingSecret: my-oidc-secret
+        pkceEnabled: false
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: OIDC_PKCE_ENABLED
+        value: "false"
+
+- it: OIDC redirect URL derived from route defaults to http without ingress tls
+  set:
+    route:
+      enabled: true
+      hostnames:
+      - renovate.example.org
+    auth:
+      oidc:
+        enabled: true
+        existingSecret: my-oidc-secret
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: OIDC_REDIRECT_URL
+        value: http://renovate.example.org/auth/callback
+
+- it: OIDC redirectScheme overrides the detected scheme
+  set:
+    route:
+      enabled: true
+      hostnames:
+      - renovate.example.org
+    auth:
+      oidc:
+        enabled: true
+        existingSecret: my-oidc-secret
+        redirectScheme: https
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: OIDC_REDIRECT_URL
+        value: https://renovate.example.org/auth/callback
+
+- it: OIDC redirectScheme is ignored when an explicit redirectUrl is set
+  set:
+    auth:
+      oidc:
+        enabled: true
+        existingSecret: my-oidc-secret
+        redirectUrl: https://custom.example.org/auth/callback
+        redirectScheme: http
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: OIDC_REDIRECT_URL
+        value: https://custom.example.org/auth/callback
+
+- it: OIDC redirectScheme rejects invalid values
+  set:
+    route:
+      enabled: true
+      hostnames:
+      - renovate.example.org
+    auth:
+      oidc:
+        enabled: true
+        existingSecret: my-oidc-secret
+        redirectScheme: ftp
+  asserts:
+  - failedTemplate:
+      errorPattern: "at '/auth/oidc/redirectScheme': value must be one of '', 'http', 'https'"
+
+- it: GitHub redirectScheme overrides the detected scheme
+  set:
+    ingress:
+      host: renovate.example.org
+    auth:
+      github:
+        enabled: true
+        existingSecret: my-github-secret
+        redirectScheme: https
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: GITHUB_REDIRECT_URL
+        value: https://renovate.example.org/auth/callback
+
+- it: Webhook base URL derived from ingress defaults to http without tls
+  set:
+    webhook:
+      enabled: true
+      ingress:
+        enabled: true
+        host: webhook.example.org
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: WEBHOOK_BASE_URL
+        value: http://webhook.example.org
+
+- it: Webhook baseUrlScheme overrides the scheme detected from ingress
+  set:
+    webhook:
+      enabled: true
+      baseUrlScheme: https
+      ingress:
+        enabled: true
+        host: webhook.example.org
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: WEBHOOK_BASE_URL
+        value: https://webhook.example.org
+
+- it: Webhook baseUrlScheme overrides the https default of route
+  set:
+    webhook:
+      enabled: true
+      baseUrlScheme: http
+      route:
+        enabled: true
+        hostnames:
+        - webhook.example.org
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: WEBHOOK_BASE_URL
+        value: http://webhook.example.org
+
+- it: External key value store url from secret ignores all other keys
+  set:
+    externalKeyValueStore:
+      host: ignored.example.com
+      username: ignored
+      existingSecret:
+        name: my-kv-secret
+        urlKey: url
+        passwordKey: password
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_URL
+        valueFrom:
+          secretKeyRef:
+            name: my-kv-secret
+            key: url
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_HOST
+        value: ignored.example.com
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: my-kv-secret
+            key: password
+
+- it: External key value store with all connection values from secret
+  set:
+    externalKeyValueStore:
+      useTls: true
+      cluster: true
+      existingSecret:
+        name: my-kv-secret
+        hostKey: SERVICEUSER_HOST
+        portKey: SERVICEUSER_PORT
+        usernameKey: SERVICEUSER_USERNAME
+        passwordKey: SERVICEUSER_PASSWORD
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_HOST
+        valueFrom:
+          secretKeyRef:
+            name: my-kv-secret
+            key: SERVICEUSER_HOST
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_PORT
+        valueFrom:
+          secretKeyRef:
+            name: my-kv-secret
+            key: SERVICEUSER_PORT
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_USERNAME
+        valueFrom:
+          secretKeyRef:
+            name: my-kv-secret
+            key: SERVICEUSER_USERNAME
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: my-kv-secret
+            key: SERVICEUSER_PASSWORD
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_TLS
+        value: "true"
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_CLUSTER
+        value: "true"
+
+- it: External key value store clear values with secret keys taking precedence
+  set:
+    externalKeyValueStore:
+      host: valkey.example.com
+      port: 6380
+      username: clear-user
+      existingSecret:
+        name: my-kv-secret
+        usernameKey: username
+        passwordKey: password
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_HOST
+        value: valkey.example.com
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_PORT
+        value: "6380"
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_USERNAME
+        valueFrom:
+          secretKeyRef:
+            name: my-kv-secret
+            key: username
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_USERNAME
+        value: clear-user
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: VALKEY_TLS
+        value: "true"
+
+- it: Joins default access group lists into comma-separated env values
+  set:
+    authorization:
+      defaults:
+        readerGroups:
+        - team-platform
+        - team-qa
+        adminGroups:
+        - team-devops
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_DEFAULT_READER_GROUPS
+        value: "team-platform,team-qa"
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_DEFAULT_ADMIN_GROUPS
+        value: "team-devops"
+
+- it: Joins default access user lists into comma-separated env values
+  set:
+    authorization:
+      defaults:
+        readerUsers:
+        - reader@example.com
+        adminUsers:
+        - me@example.com
+        - octocat
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_DEFAULT_READER_USERS
+        value: "reader@example.com"
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_DEFAULT_ADMIN_USERS
+        value: "me@example.com,octocat"
+
+- it: Omits default access group env vars when no groups are configured
+  asserts:
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_DEFAULT_READER_GROUPS
+        value: ""
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_DEFAULT_ADMIN_USERS
+        value: ""
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_DEFAULT_ANONYMOUS_READ
+        value: "false"
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_DEFAULT_ANONYMOUS_READ_LOGS
+        value: "false"
+
+- it: Enables anonymous read and anonymous log access
+  set:
+    authorization:
+      defaults:
+        anonymousRead: true
+        anonymousReadLogs: true
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_DEFAULT_ANONYMOUS_READ
+        value: "true"
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_DEFAULT_ANONYMOUS_READ_LOGS
+        value: "true"
+
+- it: Passes GitHub org groups flag when GitHub OAuth is enabled
+  set:
+    auth:
+      github:
+        enabled: true
+        clientId: some-client-id
+        existingSecret: github-oauth
+        orgGroups: true
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: GITHUB_ORG_GROUPS
+        value: "true"
+
+- it: Enables authorization by default
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_ENABLED
+        value: "true"
+
+- it: Disables authorization when authorization.enabled is false
+  set:
+    authorization:
+      enabled: false
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_ENABLED
+        value: "false"
+
+- it: Keeps the UI suspend button off by default
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_SUSPEND_FROM_UI
+        value: "false"
+
+- it: Offers the UI suspend button when authorization.suspendFromUI is true
+  set:
+    authorization:
+      suspendFromUI: true
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: AUTHORIZATION_SUSPEND_FROM_UI
+        value: "true"
+
+- it: OIDC public client renders no OIDC_CLIENT_SECRET when existingSecret is empty
+  set:
+    auth:
+      oidc:
+        enabled: true
+        issuerUrl: https://keycloak.example.org/realms/main
+        clientId: renovate-operator
+  asserts:
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      any: true
+      content:
+        name: OIDC_CLIENT_SECRET
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: OIDC_PKCE_ENABLED
+        value: "true"
+
+- it: OIDC renders OIDC_CLIENT_SECRET from existingSecret
+  set:
+    auth:
+      oidc:
+        enabled: true
+        existingSecret: my-oidc-secret
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: OIDC_CLIENT_SECRET
+        valueFrom:
+          secretKeyRef:
+            name: my-oidc-secret
+            key: client-secret
+
+- it: OIDC without existingSecret fails when PKCE is disabled
+  set:
+    auth:
+      oidc:
+        enabled: true
+        pkceEnabled: false
+  asserts:
+  - failedTemplate:
+      errorPattern: "auth.oidc.existingSecret is required when auth.oidc.pkceEnabled is false"
+
+- it: OIDC sessionSecretKey without existingSecret fails
+  set:
+    auth:
+      oidc:
+        enabled: true
+        sessionSecretKey: session-secret
+  asserts:
+  - failedTemplate:
+      errorPattern: "auth.oidc.sessionSecretKey requires auth.oidc.existingSecret"
+
+- it: Enables leader election with a single replica
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: LEADER_ELECTION_ID
+        value: renovate-operator-unittest-renovate-operator-leader
+
+- it: Enables leader election with several replicas
+  set:
+    replicaCount: 3
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: LEADER_ELECTION_ID
+        value: renovate-operator-unittest-renovate-operator-leader
+
+- it: Keeps the fixed pod user and group ids by default
+  asserts:
+  - equal:
+      path: spec.template.spec.securityContext.runAsUser
+      value: 1000
+  - equal:
+      path: spec.template.spec.securityContext.fsGroup
+      value: 1000
+  - equal:
+      path: spec.template.spec.containers[0].securityContext.runAsUser
+      value: 1000
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: OPENSHIFT
+        value: "false"
+
+- it: Leaves user and group ids to the platform on OpenShift
+  set:
+    openshift: true
+  asserts:
+  - notExists:
+      path: spec.template.spec.securityContext.runAsUser
+  - notExists:
+      path: spec.template.spec.securityContext.runAsGroup
+  - notExists:
+      path: spec.template.spec.securityContext.fsGroup
+  - equal:
+      path: spec.template.spec.securityContext.runAsNonRoot
+      value: true
+  - notExists:
+      path: spec.template.spec.containers[0].securityContext.runAsUser
+  - notExists:
+      path: spec.template.spec.containers[0].securityContext.runAsGroup
+  - equal:
+      path: spec.template.spec.containers[0].securityContext.capabilities.drop
+      value: [ALL]
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: OPENSHIFT
+        value: "true"

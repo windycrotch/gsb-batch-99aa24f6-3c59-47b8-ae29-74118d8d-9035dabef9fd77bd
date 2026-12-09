@@ -1,0 +1,3721 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Renovate Operator</title>
+    <link
+      rel="icon"
+      type="image/png"
+      sizes="16x16"
+      href="assets/favicon-small.png"
+    />
+    <link
+      rel="icon"
+      type="image/png"
+      sizes="32x32"
+      href="assets/favicon.png"
+    />
+
+    <script src="js/tailwind.min.js"></script>
+    <script>
+      tailwind.config = {
+        darkMode: 'class',
+        theme: {
+          extend: {
+            colors: {
+              primary: "#009bc5",
+              "primary-hover": "#00556c",
+              success: "#00c567",
+              error: "#c22828",
+              warning: "#ff8c1a",
+            },
+          },
+        },
+      };
+    </script>
+    <script src="js/theme-utils.js"></script>
+    <script src="js/floating-utils.js"></script>
+    <script src="js/babel.min.js"></script>
+    <script src="js/babel-config.js"></script>
+    <script type="module">
+      import { React, createRoot, createPortal } from './js/react-bundle.esm.js';
+      window.React = React;
+      window.createRoot = createRoot;
+      window.createPortal = createPortal;
+    </script>
+    <script type="module">
+      import * as FloatingUI from './js/floating-ui.esm.js';
+      window.FloatingUI = FloatingUI;
+    </script>
+    <script type="text/babel" src="components/Spinner.js"></script>
+    <script type="text/babel" src="components/ThemeToggle.js"></script>
+    <script type="text/babel" src="components/SiteHeader.js"></script>
+    <script type="text/babel" src="components/StatBadge.js"></script>
+    <script type="text/babel" src="components/StickyToolbar.js"></script>
+    <script type="text/babel" src="components/Footer.js"></script>
+    <script type="text/babel" src="components/Keycap.js"></script>
+    <script type="text/babel" src="components/Tooltip.js"></script>
+    <script type="text/babel" src="components/ShortcutsModal.js"></script>
+    <script type="text/babel" src="components/DebugRunModal.js"></script>
+
+    <link rel="stylesheet" href="css/styles.css" />
+  </head>
+  <body class="bg-gray-50 dark:bg-slate-900 text-gray-900 dark:text-slate-100 transition-colors duration-200">
+    <div id="root"></div>
+
+    <script type="text/babel">
+      const { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } = React;
+
+      const formatTimeAgo = (timestamp) => {
+        const now = new Date();
+        const past = new Date(timestamp);
+        const diffInSeconds = Math.floor((now - past) / 1000);
+
+        if (diffInSeconds < 60) {
+          return `${diffInSeconds}s ago`;
+        } else if (diffInSeconds < 3600) {
+          const minutes = Math.floor(diffInSeconds / 60);
+          return `${minutes}m ago`;
+        } else if (diffInSeconds < 86400) {
+          const hours = Math.floor(diffInSeconds / 3600);
+          return `${hours}h ago`;
+        } else {
+          const days = Math.floor(diffInSeconds / 86400);
+          return `${days}d ago`;
+        }
+      };
+
+      const formatLocalTime = (timestamp) => {
+        if (!timestamp) return "Never";
+        const date = new Date(timestamp);
+        return date.toLocaleString(undefined, {
+          year: 'numeric',
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          timeZoneName: 'short'
+        });
+      };
+
+      const formatCountdown = (timestamp) => {
+        const now = new Date();
+        const future = new Date(timestamp);
+        const diffInSeconds = Math.floor((future - now) / 1000);
+
+        if (diffInSeconds < 0) {
+          return "Overdue";
+        }
+
+        const days = Math.floor(diffInSeconds / 86400);
+        const hours = Math.floor((diffInSeconds % 86400) / 3600);
+        const minutes = Math.floor((diffInSeconds % 3600) / 60);
+        const seconds = diffInSeconds % 60;
+
+        if (days > 0) {
+          return { days, hours, minutes, seconds };
+        } else if (hours > 0) {
+          return { hours, minutes, seconds };
+        } else if (minutes > 0) {
+          return { minutes, seconds };
+        } else {
+          return { seconds };
+        }
+      };
+
+      const getProjectOpenPRCount = (project) => {
+        const activity = project?.prActivity;
+        if (!activity) {
+          return 0;
+        }
+
+        return (activity.created || 0)
+          + (activity.updated || 0)
+          + (activity.unchanged || 0);
+      };
+
+      const projectHasIssues = (project) => {
+        return !!(
+          project?.logIssues
+          && ((project.logIssues.warnCount || 0) > 0
+            || (project.logIssues.errorCount || 0) > 0)
+        );
+      };
+
+      // Expansion state a job card opens in before the user has touched it.
+      // This is the single switch for the dashboard default.
+      const JOB_CARDS_EXPANDED_BY_DEFAULT = true;
+
+      // The jobs whose expansion the user changed away from the constant above --
+      // the only thing persisted. Storing the deviations instead of the expanded
+      // jobs is what keeps that constant meaningful: flipping it re-applies to
+      // every card nobody has touched, while explicit choices still survive.
+      const TOGGLED_JOB_CARDS_STORAGE_KEY = "toggledJobCards";
+
+      const jobStorageKey = (job) => `${job.namespace}/${job.name}`;
+
+      const isJobCardExpanded = (toggledJobCardKeys, jobKey) => (
+        toggledJobCardKeys.has(jobKey)
+          ? !JOB_CARDS_EXPANDED_BY_DEFAULT
+          : JOB_CARDS_EXPANDED_BY_DEFAULT
+      );
+
+      const projectMatchesStatFilter = (project, filterKey) => {
+        if (!filterKey) {
+          return true;
+        }
+
+        switch (filterKey) {
+          case "withIssues":
+            return projectHasIssues(project);
+          case "openPRs":
+            return getProjectOpenPRCount(project) > 0;
+          case "pending":
+            return (project?.prActivity?.needsApproval || 0) > 0;
+          default:
+            return (project?.status || "").toLowerCase() === filterKey;
+        }
+      };
+
+      const buildDashboardUrl = (platform, endpoint, projectName) => {
+        if (!platform || platform === 'github') {
+          let base = 'https://github.com';
+          if (endpoint && !endpoint.includes('api.github.com')) {
+            base = endpoint.replace(/\/api\/v\d+\/?$/, '').replace(/\/$/, '');
+          }
+          return `${base}/${projectName}/issues?q=${encodeURIComponent('is:issue is:open "Dependency Dashboard" in:title')}`;
+        } else if (platform === 'gitlab') {
+          const base = (endpoint || 'https://gitlab.com').replace(/\/api\/v\d+\/?$/, '').replace(/\/$/, '');
+          return `${base}/${projectName}/-/issues?search=Dependency+Dashboard&state=opened`;
+        } else if (platform === 'gitea' || platform === 'forgejo') {
+          if (endpoint) {
+            const base = endpoint.replace(/\/api\/v\d+\/?$/, '').replace(/\/$/, '');
+            return `${base}/${projectName}/issues?q=Dependency+Dashboard&type=comment&state=open`;
+          }
+        }
+        return null;
+      };
+
+      const _platformWebBase = (platform, endpoint) => {
+        if (!platform || platform === 'github') {
+          if (endpoint && !endpoint.includes('api.github.com')) {
+            return endpoint.replace(/\/api\/v\d+\/?$/, '').replace(/\/$/, '');
+          }
+          return 'https://github.com';
+        } else if (platform === 'gitlab') {
+          return (endpoint || 'https://gitlab.com').replace(/\/api\/v\d+\/?$/, '').replace(/\/$/, '');
+        } else if (platform === 'bitbucket') {
+          return 'https://bitbucket.org';
+        } else if (platform === 'bitbucket-server') {
+          return endpoint
+            ? endpoint.replace(/\/rest\/api\/(?:latest|\d+(?:\.\d+)*)\/?$/, '').replace(/\/$/, '')
+            : null;
+        } else if (platform === 'gitea' || platform === 'forgejo') {
+          return endpoint ? endpoint.replace(/\/api\/v\d+\/?$/, '').replace(/\/$/, '') : null;
+        }
+        return null;
+      };
+
+      const _bitbucketServerRepoUrl = (base, projectName) => {
+        const separator = projectName ? projectName.indexOf('/') : -1;
+        if (separator <= 0 || separator === projectName.length - 1) return null;
+
+        const projectKey = projectName.slice(0, separator);
+        const repoSlug = projectName.slice(separator + 1);
+        if (projectKey.startsWith('~')) {
+          return `${base}/users/${encodeURIComponent(projectKey.slice(1))}/repos/${encodeURIComponent(repoSlug)}`;
+        }
+        return `${base}/projects/${encodeURIComponent(projectKey)}/repos/${encodeURIComponent(repoSlug)}`;
+      };
+
+      const buildPRUrl = (platform, endpoint, projectName) => {
+        const base = _platformWebBase(platform, endpoint);
+        if (!base) return null;
+        if (!platform || platform === 'github') return `${base}/${projectName}/pulls`;
+        if (platform === 'gitlab') return `${base}/${projectName}/-/merge_requests`;
+        if (platform === 'bitbucket') return `${base}/${projectName}/pull-requests`;
+        if (platform === 'bitbucket-server') {
+          const repoUrl = _bitbucketServerRepoUrl(base, projectName);
+          return repoUrl ? `${repoUrl}/pull-requests` : null;
+        }
+        if (platform === 'gitea' || platform === 'forgejo') return `${base}/${projectName}/pulls`;
+        return null;
+      };
+
+      const buildSinglePRUrl = (platform, endpoint, projectName, prNumber) => {
+        if (!prNumber) return null;
+        const base = _platformWebBase(platform, endpoint);
+        if (!base) return null;
+        if (!platform || platform === 'github') return `${base}/${projectName}/pull/${prNumber}`;
+        if (platform === 'gitlab') return `${base}/${projectName}/-/merge_requests/${prNumber}`;
+        if (platform === 'bitbucket') return `${base}/${projectName}/pull-requests/${prNumber}`;
+        if (platform === 'bitbucket-server') {
+          const repoUrl = _bitbucketServerRepoUrl(base, projectName);
+          return repoUrl ? `${repoUrl}/pull-requests/${prNumber}` : null;
+        }
+        if (platform === 'gitea' || platform === 'forgejo') return `${base}/${projectName}/pulls/${prNumber}`;
+        return null;
+      };
+
+      // The "Last Run Duration" tooltip of a job card's project list: one per
+      // list, fed by event delegation, so a job with thousands of projects
+      // does not pay for thousands of timers and portals. Rows name their
+      // project in data-project-row; cells holding controls opt out with
+      // data-no-tooltip. Opens after the same TOOLTIP_DELAY_MS that
+      // components/Tooltip.js defines.
+
+      function useProjectDurationTooltip(projects) {
+        // Name of the row the tooltip shows for, once the delay ran out. The row
+        // element itself lives in hoveredRowRef so Floating UI can follow it.
+        const [shown, setShown] = useState(null);
+        const timeoutRef = useRef(null);
+        const hoveredRowRef = useRef(null);
+        const tooltipRef = useRef(null);
+
+        const cancelPending = () => {
+          if (timeoutRef.current) {
+            clearTimeout(timeoutRef.current);
+            timeoutRef.current = null;
+          }
+        };
+
+        const hide = () => {
+          cancelPending();
+          hoveredRowRef.current = null;
+          setShown(null);
+        };
+
+        useEffect(() => cancelPending, []);
+
+        const onMouseMove = (e) => {
+          const row = e.target.closest("[data-project-row]");
+          if (!row || e.target.closest("[data-no-tooltip]")) {
+            hide();
+            return;
+          }
+          if (hoveredRowRef.current === row) return;
+          hide();
+          hoveredRowRef.current = row;
+          timeoutRef.current = setTimeout(() => {
+            timeoutRef.current = null;
+            setShown({ name: row.getAttribute("data-project-row") });
+          }, TOOLTIP_DELAY_MS);
+        };
+
+        // Anchor the tooltip to the hovered row and keep it there while the row
+        // scrolls or the viewport resizes.
+        useLayoutEffect(() => {
+          const row = hoveredRowRef.current;
+          const tooltip = tooltipRef.current;
+          if (!shown || !row || !tooltip) return;
+
+          return window.FloatingUtils.anchorBelow(row, tooltip);
+        }, [shown]);
+
+        // Looked up on every render so a refresh that lands while the tooltip
+        // is up shows the new duration, as the row itself does.
+        const project = shown ? projects.find((p) => p.name === shown.name) : null;
+        const tooltip = project && project.duration ? (
+          <div ref={tooltipRef} className="pointer-events-none fixed top-0 left-0 z-50">
+            <div className="max-w-xs rounded-lg bg-gray-900 dark:bg-slate-700 px-2.5 py-1.5 text-xs text-white shadow-xl">
+              <div className="font-semibold mb-1">Last Run Duration</div>
+              <div className="text-gray-300 dark:text-slate-300 whitespace-nowrap">{project.duration}</div>
+            </div>
+          </div>
+        ) : null;
+
+        return { tooltipHandlers: { onMouseMove, onMouseLeave: hide }, tooltip };
+      }
+
+      // Tailwind's lg breakpoint: from there on a job card lists its projects as
+      // a table, below it as stacked cards.
+      const LARGE_SCREEN_MEDIA_QUERY = "(min-width: 1024px)";
+
+      function useMediaQuery(query) {
+        const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+        useEffect(() => {
+          const mediaQueryList = window.matchMedia(query);
+          const onChange = () => setMatches(mediaQueryList.matches);
+          onChange();
+          mediaQueryList.addEventListener("change", onChange);
+          return () => mediaQueryList.removeEventListener("change", onChange);
+        }, [query]);
+        return matches;
+      }
+
+      // A job card holding more projects than this renders only the ones near
+      // the viewport, so a job with thousands of them costs what a screenful
+      // does. Shorter lists render whole: that is cheap, and it keeps the
+      // browser's find-in-page working on them.
+      const VIRTUALIZE_ABOVE = 200;
+
+      // How far beyond the viewport edges rows stay rendered, so a scroll
+      // reveals rows that are already there.
+      const VIRTUAL_OVERSCAN_PX = 800;
+
+      // The first index in [0, count) for which a monotonic predicate holds,
+      // or count when it never does.
+      function firstIndexWhere(count, predicate) {
+        let low = 0;
+        let high = count;
+        while (low < high) {
+          const middle = (low + high) >> 1;
+          if (predicate(middle)) {
+            high = middle;
+          } else {
+            low = middle + 1;
+          }
+        }
+        return low;
+      }
+
+      // Renders the window of a long list that the page's own scrolling brings
+      // into view. The caller renders keys[start..end) between a spacer of
+      // topPad pixels and one of bottomPad, each item as an element carrying
+      // data-project-row directly inside the container, and the bottom spacer
+      // carrying data-virtual-end. Item heights are measured from those
+      // elements' tops as they render, so rows that wrap or expand a detail
+      // panel take their real height; an item never rendered counts as the
+      // average measured so far.
+      function useWindowVirtualizer({ keys, enabled, containerRef, estimatedHeight }) {
+        const count = keys.length;
+        const heightsRef = useRef(new Map());
+        // Bumped whenever a measured height changes, to recompute the offsets.
+        const [measuredVersion, setMeasuredVersion] = useState(0);
+        const [range, setRange] = useState({ start: 0, end: 0 });
+
+        // A layout switch rewraps every item: measure again from scratch.
+        useEffect(() => {
+          heightsRef.current = new Map();
+          setMeasuredVersion((version) => version + 1);
+        }, [estimatedHeight]);
+
+        // offsets[i] is the top of item i within the container, offsets[count]
+        // the height of the whole list.
+        const offsets = useMemo(() => {
+          if (!enabled) return null;
+          const heights = heightsRef.current;
+          let measuredTotal = 0;
+          for (const height of heights.values()) measuredTotal += height;
+          const fallback = heights.size > 0 ? measuredTotal / heights.size : estimatedHeight;
+          const result = new Float64Array(count + 1);
+          for (let i = 0; i < count; i++) {
+            result[i + 1] = result[i] + (heights.get(keys[i]) ?? fallback);
+          }
+          return result;
+        }, [enabled, keys, count, estimatedHeight, measuredVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+
+        const updateRange = useCallback(() => {
+          const container = containerRef.current;
+          if (!offsets || !container) return;
+          const top = container.getBoundingClientRect().top;
+          const from = -top - VIRTUAL_OVERSCAN_PX;
+          const to = -top + window.innerHeight + VIRTUAL_OVERSCAN_PX;
+          const start = firstIndexWhere(count, (i) => offsets[i + 1] > from);
+          const end = Math.max(start, firstIndexWhere(count, (i) => offsets[i] >= to));
+          setRange((current) => (current.start === start && current.end === end ? current : { start, end }));
+        }, [offsets, count, containerRef]);
+
+        // On every render rather than on scroll alone: a card above this one
+        // opening or closing moves the list without scrolling the page.
+        useLayoutEffect(() => {
+          if (enabled) updateRange();
+        });
+
+        useEffect(() => {
+          if (!enabled) return;
+          let frame = 0;
+          let width = window.innerWidth;
+          const onScrollOrResize = () => {
+            if (frame) return;
+            frame = requestAnimationFrame(() => {
+              frame = 0;
+              if (window.innerWidth !== width) {
+                // Every row may wrap differently now.
+                width = window.innerWidth;
+                heightsRef.current = new Map();
+                setMeasuredVersion((version) => version + 1);
+              } else {
+                updateRange();
+              }
+            });
+          };
+          window.addEventListener("scroll", onScrollOrResize, { passive: true });
+          window.addEventListener("resize", onScrollOrResize);
+          return () => {
+            cancelAnimationFrame(frame);
+            window.removeEventListener("scroll", onScrollOrResize);
+            window.removeEventListener("resize", onScrollOrResize);
+          };
+        }, [enabled, updateRange]);
+
+        // Measure what this render put on screen.
+        useLayoutEffect(() => {
+          const container = containerRef.current;
+          if (!enabled || !container) return;
+          const items = container.querySelectorAll(":scope > [data-project-row]");
+          const end = container.querySelector(":scope > [data-virtual-end]");
+          if (!end || items.length === 0) return;
+          const tops = [...items, end].map((element) => element.getBoundingClientRect().top);
+          const heights = heightsRef.current;
+          let changed = false;
+          items.forEach((item, i) => {
+            const key = item.getAttribute("data-project-row");
+            const height = tops[i + 1] - tops[i];
+            if (Math.abs((heights.get(key) ?? -1) - height) > 0.5) {
+              heights.set(key, height);
+              changed = true;
+            }
+          });
+          if (changed) setMeasuredVersion((version) => version + 1);
+        });
+
+        // Brings an item that may not be rendered into view: the page scrolls to
+        // where the item sits, and the scroll renders it.
+        const scrollToIndex = useCallback((index) => {
+          const container = containerRef.current;
+          if (!offsets || !container) return;
+          const top = container.getBoundingClientRect().top + window.scrollY + offsets[index];
+          window.scrollTo({ top: Math.max(0, top - window.innerHeight / 2) });
+        }, [offsets, containerRef]);
+
+        if (!enabled) {
+          return { enabled, start: 0, end: count, topPad: 0, bottomPad: 0, scrollToIndex };
+        }
+        const start = Math.min(range.start, count);
+        const end = Math.min(Math.max(range.end, start), count);
+        return {
+          enabled,
+          start,
+          end,
+          topPad: offsets[start],
+          bottomPad: offsets[count] - offsets[end],
+          scrollToIndex,
+        };
+      }
+
+      function Countdown({ nextSchedule }) {
+        const [countdown, setCountdown] = useState(() =>
+          formatCountdown(nextSchedule)
+        );
+
+        useEffect(() => {
+          const interval = setInterval(() => {
+            setCountdown(formatCountdown(nextSchedule));
+          }, 1000);
+
+          return () => clearInterval(interval);
+        }, [nextSchedule]);
+
+        if (countdown === "Overdue") {
+          return <span className="text-error font-semibold">Overdue</span>;
+        }
+
+        const pad = (n) => String(n).padStart(2, "0");
+        const segments = [];
+        if (countdown.days !== undefined) segments.push(`${countdown.days}d`);
+        if (countdown.hours !== undefined) segments.push(`${pad(countdown.hours)}h`);
+        if (countdown.minutes !== undefined) segments.push(`${pad(countdown.minutes)}m`);
+        if (countdown.seconds !== undefined) segments.push(`${pad(countdown.seconds)}s`);
+
+        return (
+          <span className="font-mono text-xs font-semibold text-primary tabular-nums">
+            {segments.join(" ")}
+          </span>
+        );
+      }
+
+      function Toast({ toast, onClose }) {
+        const getToastClasses = (type) => {
+          const base =
+            "w-full sm:min-w-[300px] sm:max-w-[400px] p-3 sm:p-4 rounded-lg shadow-xl backdrop-blur-sm border border-white/20 text-white";
+          const gradients = {
+            success: "bg-gradient-to-br from-success/95 to-success/85",
+            error: "bg-gradient-to-br from-error/95 to-error/85",
+            info: "bg-gradient-to-br from-primary/95 to-primary/85",
+          };
+          return `${base} ${gradients[type]}`;
+        };
+
+        return (
+          <div className={getToastClasses(toast.type)}>
+            <div className="flex items-start gap-3">
+              <div className="flex-shrink-0">
+                {toast.type === "success" && (
+                  <svg
+                    className="w-5 h-5"
+                    fill="currentColor"
+                    viewBox="0 0 20 20"
+                  >
+                    <path
+                      fillRule="evenodd"
+                      d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                )}
+                {toast.type === "error" && (
+                  <svg
+                    className="w-5 h-5"
+                    fill="currentColor"
+                    viewBox="0 0 20 20"
+                  >
+                    <path
+                      fillRule="evenodd"
+                      d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                )}
+                {toast.type === "info" && (
+                  <svg
+                    className="w-5 h-5"
+                    fill="currentColor"
+                    viewBox="0 0 20 20"
+                  >
+                    <path
+                      fillRule="evenodd"
+                      d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                )}
+              </div>
+              <div className="flex-1">
+                <p className="font-semibold text-sm">{toast.title}</p>
+                {toast.message && (
+                  <p className="text-xs mt-1 opacity-90">{toast.message}</p>
+                )}
+              </div>
+              <button
+                onClick={() => onClose(toast.id)}
+                className="text-current opacity-60 hover:opacity-100 transition"
+                aria-label="Close notification"
+              >
+                <svg
+                  className="w-4 h-4"
+                  fill="currentColor"
+                  viewBox="0 0 20 20"
+                  aria-hidden="true"
+                >
+                  <path
+                    fillRule="evenodd"
+                    d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z"
+                    clipRule="evenodd"
+                  />
+                </svg>
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      function ToastContainer({ toasts, onRemove }) {
+        if (toasts.length === 0) return null;
+
+        return (
+          <div className="fixed top-4 right-2 left-2 sm:left-auto sm:right-4 z-50 space-y-3 sm:w-auto">
+            {toasts.map((toast) => (
+              <div
+                key={toast.id}
+                style={{
+                  animation: toast.removing
+                    ? "slideOut 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards"
+                    : "slideIn 0.5s cubic-bezier(0.16, 1, 0.3, 1)",
+                }}
+              >
+                <Toast toast={toast} onClose={onRemove} />
+              </div>
+            ))}
+          </div>
+        );
+      }
+
+      const BASE = window.__BASE_PATH__ || "";
+      const withBase = (path) => (path.startsWith("/") ? BASE + path : path);
+
+      const authFetch = async (url, options = {}) => {
+        const response = await fetch(withBase(url), options);
+        if (response.status === 401) {
+          window.location.href = BASE + "/auth/login";
+          throw new Error("Unauthorized");
+        }
+        return response;
+      };
+
+      // The server ships the permitted actions per job, so the frontend never
+      // maps roles to actions itself: two readers can differ on log access.
+      const can = (job, permission) =>
+        Array.isArray(job?.permissions) && job.permissions.includes(permission);
+
+      // Explains a disabled control. Anonymous visitors get a route to access,
+      // signed-in users get the reason they lack it.
+      const permissionHint = (authInfo) =>
+        authInfo && authInfo.enabled && !authInfo.authenticated
+          ? "Sign in with an account that has admin access to use this"
+          : "Requires admin access";
+
+      const DASHBOARD_SHORTCUTS = [
+        [['j', 'k'], 'Navigate job cards (hovering also focuses)'],
+        [['Space'], 'Expand / collapse focused card'],
+        [['↑', '↓'], 'Navigate projects in card'],
+        [['t'], 'Trigger focused project'],
+        [['T'], 'Trigger all projects in focused card'],
+        [['e'], 'Expand / collapse all cards'],
+        [['r'], 'Refresh'],
+        [['/'], 'Focus search'],
+        [['Esc'], 'Clear active filter'],
+        [['?'], 'Toggle this panel'],
+      ];
+
+      function App() {
+        const [jobs, setJobs] = useState([]);
+        const [loading, setLoading] = useState(true);
+        const [error, setError] = useState(null);
+        const [stats, setStats] = useState({
+          total: 0,
+          scheduled: 0,
+          running: 0,
+          completed: 0,
+          failed: 0,
+          withIssues: 0,
+          openPRs: 0,
+          pending: 0,
+        });
+        const [version, setVersion] = useState(null);
+        const [toasts, setToasts] = useState([]);
+        const nextToastIdRef = useRef(0);
+        const hasLoadedOnce = useRef(false);
+        const [authInfo, setAuthInfo] = useState(null);
+        // Set when the operator cannot enforce its access rules. It then hides
+        // every job, so this is the only explanation the visitor gets.
+        const [accessStatus, setAccessStatus] = useState(null);
+        // First-run setup state. The guide itself lives on /setup; the
+        // dashboard only decides whether to send the visitor there. Null
+        // until the first fetch answers, {visible: false} once an auth
+        // provider is configured. The dismissed flag is written on /setup
+        // ("Skip guide") and cleared by opening /setup again.
+        const [setupStatus, setSetupStatus] = useState(null);
+        const [setupGuideDismissed] = useState(() => {
+          try {
+            return localStorage.getItem("setupGuideDismissed") === "true";
+          } catch {
+            return false;
+          }
+        });
+        const STAT_FILTER_LABELS = {
+          failed: "Failed",
+          scheduled: "Scheduled",
+          running: "Running",
+          completed: "Completed",
+          openPRs: "Open PRs",
+          pending: "Pending",
+          withIssues: "With Issues",
+        };
+        const STAT_FILTER_PARAM = "filter";
+
+        const [selectedStatFilter, setSelectedStatFilter] = useState(() => {
+          try {
+            const fromUrl = new URLSearchParams(window.location.search).get(STAT_FILTER_PARAM);
+            if (fromUrl && STAT_FILTER_LABELS[fromUrl]) {
+              return fromUrl;
+            }
+            const stored = localStorage.getItem('selectedStatFilter');
+            return stored && STAT_FILTER_LABELS[stored] ? stored : null;
+          } catch {
+            return null;
+          }
+        });
+
+        useEffect(() => {
+          try {
+            const url = new URL(window.location.href);
+            if (selectedStatFilter) {
+              url.searchParams.set(STAT_FILTER_PARAM, selectedStatFilter);
+            } else {
+              url.searchParams.delete(STAT_FILTER_PARAM);
+            }
+            window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+          } catch {}
+        }, [selectedStatFilter]);
+
+        const persistStatFilter = (value) => {
+          try {
+            if (value === null) {
+              localStorage.removeItem('selectedStatFilter');
+            } else {
+              localStorage.setItem('selectedStatFilter', value);
+            }
+          } catch {}
+        };
+
+        const toggleStatFilter = useCallback((filterKey) => {
+          setSelectedStatFilter((current) => {
+            const next = current === filterKey ? null : filterKey;
+            persistStatFilter(next);
+            return next;
+          });
+        }, []);
+
+        const clearStatFilter = useCallback(() => {
+          setSelectedStatFilter(null);
+          persistStatFilter(null);
+        }, []);
+
+        const [showShortcuts, setShowShortcuts] = useState(false);
+        // { job, project } while the "Debug run" dialog is open
+        const [debugRunTarget, setDebugRunTarget] = useState(null);
+        const [focusedJobIndex, setFocusedJobIndex] = useState(null);
+        const [focusedProjectName, setFocusedProjectName] = useState(null);
+        const [focusedCardProjects, setFocusedCardProjects] = useState([]);
+        const jobCardRefsRef = useRef([]);
+
+        // Job cards open according to JOB_CARDS_EXPANDED_BY_DEFAULT. This Set holds
+        // the jobs the user toggled *away* from that default -- not the expanded
+        // ones -- so a card the user collapsed stays collapsed across the 30s
+        // auto-refresh while untouched cards keep following the constant.
+        const [toggledJobCardKeys, setToggledJobCardKeys] = useState(() => {
+          try {
+            const stored = JSON.parse(localStorage.getItem(TOGGLED_JOB_CARDS_STORAGE_KEY) || '[]');
+            return new Set(Array.isArray(stored) ? stored : []);
+          } catch {
+            return new Set();
+          }
+        });
+
+        const persistToggledJobCardKeys = (keys) => {
+          try { localStorage.setItem(TOGGLED_JOB_CARDS_STORAGE_KEY, JSON.stringify([...keys])); } catch {}
+        };
+
+        const toggleJobCardExpansion = useCallback((jobKey) => {
+          setToggledJobCardKeys((current) => {
+            const next = new Set(current);
+            if (next.has(jobKey)) {
+              next.delete(jobKey);
+            } else {
+              next.add(jobKey);
+            }
+            persistToggledJobCardKeys(next);
+            return next;
+          });
+        }, []);
+
+        const filteredJobs = useMemo(() => {
+          if (!selectedStatFilter) {
+            return jobs;
+          }
+
+          return jobs
+            .map((job) => {
+              const projects = (Array.isArray(job.projects) ? job.projects : [])
+                .filter((project) => projectMatchesStatFilter(project, selectedStatFilter));
+
+              return {
+                ...job,
+                projects,
+              };
+            })
+            .filter((job) => job.projects.length > 0);
+        }, [jobs, selectedStatFilter]);
+
+        const filteredProjectCount = useMemo(() => {
+          return filteredJobs.reduce(
+            (total, job) => total + (Array.isArray(job.projects) ? job.projects.length : 0),
+            0
+          );
+        }, [filteredJobs]);
+
+        const SEARCH_PARAM = "search";
+
+        const [searchTerm, setSearchTerm] = useState(() => {
+          try {
+            return new URLSearchParams(window.location.search).get(SEARCH_PARAM) || "";
+          } catch {
+            return "";
+          }
+        });
+
+        useEffect(() => {
+          try {
+            const url = new URL(window.location.href);
+            if (searchTerm) {
+              url.searchParams.set(SEARCH_PARAM, searchTerm);
+            } else {
+              url.searchParams.delete(SEARCH_PARAM);
+            }
+            window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+          } catch {}
+        }, [searchTerm]);
+
+        const clearSearch = useCallback(() => setSearchTerm(""), []);
+
+        const searchFilteredJobs = useMemo(() => {
+          const term = searchTerm.trim().toLowerCase();
+          if (!term) return filteredJobs;
+          return filteredJobs
+            .map((job) => ({
+              ...job,
+              projects: (Array.isArray(job.projects) ? job.projects : [])
+                .filter((p) => (p.name || "").toLowerCase().includes(term)),
+            }))
+            .filter((job) => job.projects.length > 0);
+        }, [filteredJobs, searchTerm]);
+
+        // The stat badges and the search box narrow every card's project list, but a
+        // card cannot tell a filtered list from a short one — so App states it.
+        const projectListIsFiltered = Boolean(selectedStatFilter) || searchTerm.trim() !== "";
+
+        const searchFilteredProjectCount = useMemo(() => {
+          return searchFilteredJobs.reduce(
+            (total, job) => total + (Array.isArray(job.projects) ? job.projects.length : 0),
+            0
+          );
+        }, [searchFilteredJobs]);
+
+        // Expand/collapse all only act on the jobs currently rendered, so neither
+        // the stat filter nor the search box silently changes the state of a job
+        // it hides.
+        const expandedVisibleJobCount = useMemo(
+          () => searchFilteredJobs.filter((job) => isJobCardExpanded(toggledJobCardKeys, jobStorageKey(job))).length,
+          [searchFilteredJobs, toggledJobCardKeys]
+        );
+
+        // Whether a bulk action has to add or remove keys depends on the default,
+        // so the toggle goes through one helper stating the state it wants.
+        const setExpansionForVisibleJobs = useCallback((expanded) => {
+          setToggledJobCardKeys((current) => {
+            const next = new Set(current);
+            searchFilteredJobs.forEach((job) => {
+              const jobKey = jobStorageKey(job);
+              if (expanded === JOB_CARDS_EXPANDED_BY_DEFAULT) {
+                next.delete(jobKey);
+              } else {
+                next.add(jobKey);
+              }
+            });
+            persistToggledJobCardKeys(next);
+            return next;
+          });
+        }, [searchFilteredJobs]);
+
+        // Expand only once every visible job is already collapsed; any other mix,
+        // including a partial one, collapses the rest instead.
+        const allVisibleCollapsed = expandedVisibleJobCount === 0;
+
+        const toggleAllJobs = useCallback(
+          () => setExpansionForVisibleJobs(allVisibleCollapsed),
+          [allVisibleCollapsed, setExpansionForVisibleJobs]
+        );
+
+        // Unlike expand/collapse, the suspend toggle acts on every job the visitor
+        // may suspend, whatever the stat filter and search show: they narrow
+        // projects, while suspending pauses whole jobs, and a job left running
+        // because a filter hid it would defeat the button.
+        // The bulk change in flight: true suspends, false resumes, null is none.
+        const [bulkSuspend, setBulkSuspend] = useState(null);
+        const suspendFromUI = jobs.some((job) => job.suspendFromUI);
+        const suspendableJobs = useMemo(() => jobs.filter((job) => can(job, "suspend")), [jobs]);
+        const suspendedJobCount = suspendableJobs.filter((job) => job.suspended).length;
+        const activeSuspendableJobCount = suspendableJobs.length - suspendedJobCount;
+
+        // Resume only once every job you can suspend is already suspended; any
+        // other mix, including a partial one, suspends the rest instead.
+        const allSuspendableSuspended = suspendableJobs.length > 0 && activeSuspendableJobCount === 0;
+
+        const toggleSuspendAllBlocked = suspendableJobs.length === 0 ? permissionHint(authInfo) : undefined;
+
+        const addToast = useCallback(
+          (type, title, message = "", duration = 5000) => {
+            nextToastIdRef.current += 1;
+            const id = nextToastIdRef.current;
+            const toast = { id, type, title, message, removing: false };
+            setToasts((prev) => [...prev, toast]);
+            setTimeout(() => removeToast(id), duration);
+          },
+          []
+        );
+
+        const removeToast = (id) => {
+          setToasts((prev) =>
+            prev.map((t) => (t.id === id ? { ...t, removing: true } : t))
+          );
+          setTimeout(() => {
+            setToasts((prev) => prev.filter((t) => t.id !== id));
+          }, 400);
+        };
+
+        const calculateStats = (jobsList) => {
+          const newStats = {
+            total: 0,
+            scheduled: 0,
+            running: 0,
+            completed: 0,
+            failed: 0,
+            withIssues: 0,
+            openPRs: 0,
+            pending: 0,
+          };
+          jobsList.forEach((job) => {
+            if (Array.isArray(job.projects)) {
+              newStats.total += job.projects.length;
+              job.projects.forEach((project) => {
+                const status = (project.status || "").toLowerCase();
+                if (newStats.hasOwnProperty(status)) {
+                  newStats[status]++;
+                }
+                if (projectHasIssues(project)) {
+                  newStats.withIssues++;
+                }
+                newStats.openPRs += getProjectOpenPRCount(project);
+                newStats.pending += project?.prActivity?.needsApproval || 0;
+              });
+            }
+          });
+          return newStats;
+        };
+
+        const loadJobs = useCallback(async () => {
+          try {
+            if (!hasLoadedOnce.current) {
+              setLoading(true);
+            }
+            setError(null);
+
+            // Fetched on every poll, not once on mount, so the banner clears as
+            // soon as the configuration is fixed.
+            fetch(BASE + "/api/v1/access/status")
+              .then((res) => res.json())
+              .then((data) => setAccessStatus(data))
+              .catch(() => {});
+
+            // Plain fetch on purpose: for anonymous visitors with auth enabled
+            // this answers 401, which must not bounce them to the login page.
+            fetch(BASE + "/api/v1/setup/status")
+              .then((res) => (res.ok ? res.json() : null))
+              .then((data) => { if (data) setSetupStatus(data); })
+              .catch(() => {});
+
+            const response = await authFetch("/api/v1/renovatejobs");
+            if (!response.ok)
+              throw new Error(`HTTP ${response.status}: Failed to fetch jobs`);
+
+            const data = await response.json();
+            if (typeof data !== "object" || data === null)
+              throw new Error("Invalid response format");
+
+            let jobsList = Array.isArray(data)
+              ? data.sort((a, b) => (a.name || "").localeCompare(b.name || ""))
+              : [];
+
+            for (const job of jobsList) {
+              job.discoveryRunning = job.discoveryStatus === "running";
+              if (Array.isArray(job.projects)) {
+                job.projects.forEach((project) => {
+                  project.triggering = false;
+                  project.cancelling = false;
+                });
+              }
+            }
+
+            hasLoadedOnce.current = true;
+            setJobs(jobsList);
+            setStats(calculateStats(jobsList));
+          } catch (err) {
+            console.error("Error loading jobs:", err);
+            setError(err.message);
+            addToast("error", "Failed to load jobs", err.message);
+          } finally {
+            setLoading(false);
+          }
+        }, [addToast]);
+
+        const runDiscovery = async (job) => {
+          if (job.discoveryRunning) return;
+
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.name === job.name && j.namespace === job.namespace
+                ? { ...j, discoveryRunning: true }
+                : j
+            )
+          );
+
+          try {
+            const response = await authFetch("/api/v1/discovery/start", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                renovateJob: job.name,
+                namespace: job.namespace,
+              }),
+            });
+
+            if (response.ok) {
+              addToast(
+                "success",
+                "Discovery Started",
+                `Discovery job for ${job.name} has been triggered`
+              );
+            } else {
+              const errorText = await response.text();
+              throw new Error(errorText || "Failed to start discovery");
+            }
+          } catch (err) {
+            console.error("Error running discovery:", err);
+            setJobs((prev) =>
+              prev.map((j) =>
+                j.name === job.name && j.namespace === job.namespace
+                  ? { ...j, discoveryRunning: false }
+                  : j
+              )
+            );
+            addToast("error", "Discovery Failed", err.message);
+          }
+        };
+
+        const toggleSuspend = async (job) => {
+          if (job.suspendToggling) return;
+          const suspend = !job.suspended;
+
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.name === job.name && j.namespace === job.namespace
+                ? { ...j, suspendToggling: true }
+                : j
+            )
+          );
+
+          try {
+            const response = await authFetch("/api/v1/renovatejob/suspend", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                renovateJobs: [{ name: job.name, namespace: job.namespace }],
+                suspend,
+              }),
+            });
+
+            if (response.ok) {
+              addToast(
+                "success",
+                suspend ? "Job Suspended" : "Job Resumed",
+                suspend
+                  ? `No new run starts for ${job.name} until it is resumed`
+                  : `${job.name} starts new runs again`
+              );
+            } else {
+              const errorText = await response.text();
+              throw new Error(errorText || "Failed to update the job");
+            }
+          } catch (err) {
+            console.error("Error changing suspend:", err);
+            addToast("error", suspend ? "Suspend Failed" : "Resume Failed", err.message);
+          } finally {
+            loadJobs();
+          }
+        };
+
+        // One request naming every job to change, rather than one per job, so the
+        // operator finishes the batch even if this tab dies right after the click.
+        const setAllJobsSuspended = async (suspend) => {
+          if (bulkSuspend !== null) return;
+          setBulkSuspend(suspend);
+          const verb = suspend ? "suspend" : "resume";
+          const renovateJobs = suspendableJobs
+            .filter((job) => !!job.suspended !== suspend)
+            .map((job) => ({ name: job.name, namespace: job.namespace }));
+
+          try {
+            const response = await authFetch("/api/v1/renovatejob/suspend", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ renovateJobs, suspend }),
+            });
+
+            // A refusal comes back as plain text, the outcome as JSON.
+            const text = await response.text();
+            let result = null;
+            try {
+              result = JSON.parse(text);
+            } catch {}
+
+            if (response.ok && result) {
+              const count = result.changed?.length ?? 0;
+              let message;
+              if (count === 0) {
+                message = suspend
+                  ? "Every job you can suspend was already suspended"
+                  : "No job you can resume was suspended";
+              } else if (suspend) {
+                message = count === 1
+                  ? "No new run starts for 1 job until it is resumed"
+                  : `No new run starts for ${count} jobs until they are resumed`;
+              } else {
+                message = count === 1
+                  ? "1 job starts new runs again"
+                  : `${count} jobs start new runs again`;
+              }
+              addToast("success", suspend ? "All Jobs Suspended" : "All Jobs Resumed", message);
+            } else if (result?.failed?.length) {
+              throw new Error(
+                `${result.changed.length} ${verb}d, could not ${verb} ${result.failed.join(", ")}`
+              );
+            } else {
+              throw new Error(text || `Failed to ${verb} the jobs`);
+            }
+          } catch (err) {
+            console.error(`Error trying to ${verb} all jobs:`, err);
+            addToast("error", suspend ? "Suspend All Failed" : "Resume All Failed", err.message);
+          } finally {
+            setBulkSuspend(null);
+            loadJobs();
+          }
+        };
+
+        const triggerRenovate = async (job, project, executionOptions = {}) => {
+          if (project.triggering) return;
+
+          setJobs((prev) =>
+            prev.map((j) => {
+              if (j.name === job.name && j.namespace === job.namespace) {
+                return {
+                  ...j,
+                  projects: j.projects.map((p) =>
+                    p.name === project.name ? { ...p, triggering: true } : p
+                  ),
+                };
+              }
+              return j;
+            })
+          );
+
+          try {
+            const response = await authFetch("/api/v1/renovate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                renovateJob: job.name,
+                namespace: job.namespace,
+                project: project.name,
+                executionOptions: Object.keys(executionOptions).length > 0 ? executionOptions : undefined,
+              }),
+            });
+
+            if (response.ok) {
+              addToast(
+                "success",
+                "Renovate Triggered",
+                `Job triggered for ${project.name}`
+              );
+            } else {
+              const errorText = await response.text();
+              throw new Error(errorText || "Failed to trigger renovate");
+            }
+          } catch (err) {
+            console.error("Error triggering renovate:", err);
+            addToast("error", "Trigger Failed", err.message);
+          } finally {
+            loadJobs();
+          }
+        };
+
+        const cancelRenovate = async (job, project) => {
+          if (project.cancelling) return;
+
+          setJobs((prev) =>
+            prev.map((j) => {
+              if (j.name === job.name && j.namespace === job.namespace) {
+                return {
+                  ...j,
+                  projects: j.projects.map((p) =>
+                    p.name === project.name ? { ...p, cancelling: true } : p
+                  ),
+                };
+              }
+              return j;
+            })
+          );
+
+          try {
+            const response = await authFetch("/api/v1/renovate/cancel", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                renovateJob: job.name,
+                namespace: job.namespace,
+                project: project.name,
+              }),
+            });
+
+            if (response.ok) {
+              addToast(
+                "success",
+                "Renovate Cancelled",
+                `Job cancelled for ${project.name}`
+              );
+            } else {
+              const errorText = await response.text();
+              throw new Error(errorText || "Failed to cancel renovate");
+            }
+          } catch (err) {
+            console.error("Error cancelling renovate:", err);
+            addToast("error", "Cancel Failed", err.message);
+          } finally {
+            loadJobs();
+          }
+        };
+
+        // `projects` is the list the caller wants run — the rows a card currently
+        // shows. Left null it is omitted from the request, which is what tells the
+        // operator to take every project of that job (issue #626).
+        const triggerAllRenovate = async (job, executionOptions = {}, projects = null) => {
+          if (job.triggeringAll) return;
+
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.name === job.name && j.namespace === job.namespace
+                ? { ...j, triggeringAll: true }
+                : j
+            )
+          );
+
+          try {
+            const response = await authFetch("/api/v1/renovate/all", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                renovateJob: job.name,
+                namespace: job.namespace,
+                projects: projects && projects.length > 0 ? projects : undefined,
+                executionOptions: Object.keys(executionOptions).length > 0 ? executionOptions : undefined,
+              }),
+            });
+
+            if (response.ok) {
+              addToast(
+                "success",
+                projects ? "Filtered Projects Triggered" : "All Triggered",
+                projects
+                  ? `${projects.length} ${projects.length === 1 ? "project" : "projects"} triggered for ${job.name}`
+                  : `All projects triggered for ${job.name}`
+              );
+            } else {
+              const errorText = await response.text();
+              throw new Error(errorText || "Failed to trigger all projects");
+            }
+          } catch (err) {
+            console.error("Error triggering all projects:", err);
+            addToast("error", "Trigger All Failed", err.message);
+          } finally {
+            setJobs((prev) =>
+              prev.map((j) =>
+                j.name === job.name && j.namespace === job.namespace
+                  ? { ...j, triggeringAll: false }
+                  : j
+              )
+            );
+            loadJobs();
+          }
+        };
+
+        useEffect(() => {
+          fetch(BASE + "/api/v1/auth/status")
+            .then((res) => res.json())
+            .then((data) => setAuthInfo(data))
+            .catch(() => {});
+
+          fetch(BASE + "/api/v1/version")
+            .then((res) => res.json())
+            .then((data) => setVersion(data.version))
+            .catch(() => {});
+        }, []);
+
+        useEffect(() => {
+          loadJobs();
+          const interval = setInterval(loadJobs, 30000);
+          return () => clearInterval(interval);
+        }, [loadJobs]);
+
+        useEffect(() => {
+          const handleKeyDown = (e) => {
+            if (e.ctrlKey || e.altKey || e.metaKey) return;
+            const inInput = e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable;
+            if (e.key === '?' && !inInput) {
+              setShowShortcuts((s) => !s);
+              return;
+            }
+            if (showShortcuts || debugRunTarget) return;
+            if (inInput) return;
+            switch (e.key) {
+              case '/':
+                e.preventDefault();
+                document.getElementById('project-search')?.focus();
+                break;
+              case 'Escape':
+                if (selectedStatFilter) clearStatFilter();
+                setFocusedJobIndex(null);
+                setFocusedProjectName(null);
+                break;
+              case 'j':
+                e.preventDefault();
+                setFocusedProjectName(null);
+                setFocusedJobIndex((prev) => {
+                  if (searchFilteredJobs.length === 0) return null;
+                  return prev === null ? 0 : Math.min(prev + 1, searchFilteredJobs.length - 1);
+                });
+                break;
+              case 'k':
+                e.preventDefault();
+                setFocusedProjectName(null);
+                setFocusedJobIndex((prev) => {
+                  if (searchFilteredJobs.length === 0) return null;
+                  return prev === null ? 0 : Math.max(prev - 1, 0);
+                });
+                break;
+              case ' ':
+                if (focusedJobIndex !== null) {
+                  e.preventDefault();
+                  const job = searchFilteredJobs[focusedJobIndex];
+                  if (job) toggleJobCardExpansion(jobStorageKey(job));
+                }
+                break;
+              case 'ArrowDown': {
+                e.preventDefault();
+                if (focusedJobIndex === null) break;
+                const job = searchFilteredJobs[focusedJobIndex];
+                if (!job) break;
+                if (!isJobCardExpanded(toggledJobCardKeys, jobStorageKey(job))) {
+                  toggleJobCardExpansion(jobStorageKey(job));
+                }
+                if (focusedCardProjects.length === 0) break;
+                setFocusedProjectName((prev) => {
+                  const idx = focusedCardProjects.findIndex((p) => p.name === prev);
+                  return focusedCardProjects[idx === -1 ? 0 : Math.min(idx + 1, focusedCardProjects.length - 1)].name;
+                });
+                break;
+              }
+              case 'ArrowUp': {
+                e.preventDefault();
+                if (focusedJobIndex === null || focusedCardProjects.length === 0) break;
+                setFocusedProjectName((prev) => {
+                  const idx = focusedCardProjects.findIndex((p) => p.name === prev);
+                  return focusedCardProjects[idx <= 0 ? 0 : idx - 1].name;
+                });
+                break;
+              }
+              case 't': {
+                e.preventDefault();
+                if (focusedJobIndex === null || !focusedProjectName) break;
+                const job = searchFilteredJobs[focusedJobIndex];
+                if (!job || !can(job, 'trigger')) break;
+                const project = (job.projects || []).find((p) => p.name === focusedProjectName);
+                if (project) triggerRenovate(job, project);
+                break;
+              }
+              case 'T': {
+                e.preventDefault();
+                // Clicking the card's own button keeps its scope, permission and disabled checks in one place.
+                // Caps Lock also yields 'T'; a mass trigger requires an explicit Shift.
+                if (focusedJobIndex === null || !e.shiftKey) break;
+                jobCardRefsRef.current[focusedJobIndex]?.querySelector('[data-testid="trigger-all"]')?.click();
+                break;
+              }
+              case 'e':
+                e.preventDefault();
+                toggleAllJobs();
+                break;
+              case 'r':
+                e.preventDefault();
+                loadJobs();
+                break;
+            }
+          };
+          document.addEventListener('keydown', handleKeyDown);
+          return () => document.removeEventListener('keydown', handleKeyDown);
+        }, [showShortcuts, debugRunTarget, selectedStatFilter, clearStatFilter, searchFilteredJobs, focusedJobIndex, focusedProjectName, focusedCardProjects, toggledJobCardKeys, toggleAllJobs, loadJobs, toggleJobCardExpansion, triggerRenovate]);
+
+        // The pointer moves the same focus as the keyboard, so shortcuts always act on what carries the focus ring.
+        useEffect(() => {
+          let last = null;
+          const handleMouseMove = (e) => {
+            // Chromium dispatches mousemove when content scrolls under a resting pointer; only real movement counts.
+            if (last && last[0] === e.screenX && last[1] === e.screenY) return;
+            last = [e.screenX, e.screenY];
+            const idx = jobCardRefsRef.current.findIndex((el) => el?.contains(e.target));
+            if (idx === -1) return;
+            setFocusedJobIndex(idx);
+            setFocusedProjectName(e.target.closest('[data-project-row]')?.dataset.projectRow ?? null);
+          };
+          document.addEventListener('mousemove', handleMouseMove);
+          return () => document.removeEventListener('mousemove', handleMouseMove);
+        }, []);
+
+        useEffect(() => {
+          const card = focusedJobIndex !== null && jobCardRefsRef.current[focusedJobIndex];
+          if (card && !card.matches(':hover')) {
+            card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+          }
+        }, [focusedJobIndex]);
+
+        useEffect(() => {
+          setFocusedJobIndex(null);
+          setFocusedProjectName(null);
+        }, [searchFilteredJobs]);
+
+        // A fresh install (no jobs at all) is sent to the dedicated /setup
+        // page outright; once jobs exist the dashboard stays usable and a
+        // slim banner links back until setup is finished. The
+        // misconfiguration banner outranks both: nothing else is
+        // trustworthy in that state.
+        const setupIncomplete =
+          !!setupStatus?.visible &&
+          !setupStatus.complete &&
+          !setupGuideDismissed &&
+          !loading &&
+          !error &&
+          !accessStatus?.misconfigured;
+        const goToSetup = setupIncomplete && jobs.length === 0;
+
+        useEffect(() => {
+          if (goToSetup) {
+            window.location.replace(withBase("/setup"));
+          }
+        }, [goToSetup]);
+
+        return (
+          <div className="min-h-screen flex flex-col">
+            <ToastContainer toasts={toasts} onRemove={removeToast} />
+            {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} shortcuts={DASHBOARD_SHORTCUTS} />}
+            {debugRunTarget && (
+              <DebugRunModal
+                projectName={debugRunTarget.project.name}
+                onClose={() => setDebugRunTarget(null)}
+                onSubmit={(executionOptions) => {
+                  triggerRenovate(debugRunTarget.job, debugRunTarget.project, executionOptions);
+                  setDebugRunTarget(null);
+                }}
+              />
+            )}
+
+            {/* Brand strip only — everything the user filters and searches with
+                lives in the sticky toolbar below, so it stays reachable while
+                scrolling through the job cards. */}
+            <SiteHeader version={version} authInfo={authInfo} hasBottomMargin={false} />
+
+            <StickyToolbar testId="dashboard-toolbar">
+              {/* One scrollable row rather than a wrapping grid: the toolbar has to
+                  stay short enough that it does not eat the viewport it is pinned to. */}
+              <div className="flex items-center gap-2 overflow-x-auto -mx-1 px-1 py-1">
+                <StatBadge
+                  label="All"
+                  value={loading ? "—" : stats.total}
+                  onClick={clearStatFilter}
+                  selected={!selectedStatFilter}
+                  title="Show all projects"
+                />
+                <StatBadge
+                  label="Failed"
+                  value={loading ? "—" : stats.failed}
+                  valueClass="text-error"
+                  onClick={() => toggleStatFilter("failed")}
+                  selected={selectedStatFilter === "failed"}
+                  title="Show only jobs with failed projects"
+                />
+                <StatBadge
+                  label="Scheduled"
+                  value={loading ? "—" : stats.scheduled}
+                  valueClass="text-warning"
+                  onClick={() => toggleStatFilter("scheduled")}
+                  selected={selectedStatFilter === "scheduled"}
+                  title="Show only jobs with scheduled projects"
+                />
+                <StatBadge
+                  label="Running"
+                  value={loading ? "—" : stats.running}
+                  valueClass="text-primary"
+                  onClick={() => toggleStatFilter("running")}
+                  selected={selectedStatFilter === "running"}
+                  title="Show only jobs with running projects"
+                />
+                <StatBadge
+                  label="Completed"
+                  value={loading ? "—" : stats.completed}
+                  valueClass="text-success"
+                  onClick={() => toggleStatFilter("completed")}
+                  selected={selectedStatFilter === "completed"}
+                  title="Show only jobs with completed projects"
+                />
+                <StatBadge
+                  label="Open PRs"
+                  value={loading ? "—" : stats.openPRs}
+                  valueClass="text-blue-500"
+                  borderClass="border-blue-200 dark:border-blue-700"
+                  onClick={() => toggleStatFilter("openPRs")}
+                  selected={selectedStatFilter === "openPRs"}
+                  title="Show only jobs with open pull requests or merge requests"
+                />
+                <StatBadge
+                  label="Pending"
+                  value={loading ? "—" : stats.pending}
+                  valueClass="text-orange-500"
+                  borderClass="border-orange-200 dark:border-orange-700"
+                  onClick={() => toggleStatFilter("pending")}
+                  selected={selectedStatFilter === "pending"}
+                  title="Show only jobs with updates awaiting approval"
+                />
+                <StatBadge
+                  label="With Issues"
+                  value={loading ? "—" : stats.withIssues}
+                  valueClass="text-amber-500"
+                  borderClass="border-amber-300 dark:border-amber-600"
+                  onClick={() => toggleStatFilter("withIssues")}
+                  selected={selectedStatFilter === "withIssues"}
+                  title="Show only jobs with warnings or errors"
+                />
+              </div>
+
+              {(!loading || jobs.length > 0) && (
+                <div className="flex items-center gap-2">
+                  <label htmlFor="project-search" className="sr-only">Search projects</label>
+                  <div className="relative flex-1 min-w-0">
+                    <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3">
+                      <svg className="h-4 w-4 text-gray-400 dark:text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                      </svg>
+                    </div>
+                    <input
+                      id="project-search"
+                      type="search"
+                      value={searchTerm}
+                      onChange={(e) => setSearchTerm(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === "Escape") { clearSearch(); e.target.blur(); } }}
+                      placeholder="Search projects…"
+                      className="block w-full rounded-lg border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800 py-1.5 pl-9 pr-9 text-sm text-gray-900 dark:text-slate-100 placeholder:text-gray-400 dark:placeholder:text-slate-500 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                      aria-label="Search projects by name"
+                    />
+                    {searchTerm && (
+                      <button
+                        type="button"
+                        onClick={clearSearch}
+                        className="absolute inset-y-0 right-0 flex items-center pr-3 text-gray-400 hover:text-gray-600 dark:hover:text-slate-300 transition-colors"
+                        aria-label="Clear search"
+                      >
+                        <svg className="h-4 w-4" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
+                          <path fillRule="evenodd" d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z" clipRule="evenodd" />
+                        </svg>
+                      </button>
+                    )}
+                  </div>
+                  {searchFilteredJobs.length > 0 && (
+                    <Tooltip
+                      className="shrink-0"
+                      label={allVisibleCollapsed ? "Expand all job cards" : "Collapse all job cards"}
+                      keys={["e"]}
+                    >
+                      <button
+                        type="button"
+                        onClick={toggleAllJobs}
+                        className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-gray-200 dark:border-slate-700 text-gray-600 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-700/50 hover:text-primary dark:hover:text-primary transition-colors"
+                        aria-label={allVisibleCollapsed ? "Expand all job cards" : "Collapse all job cards"}
+                      >
+                        <span className="flex h-5 items-center shrink-0">
+                          <svg
+                            className={`w-4 h-4 transition-transform duration-200 ${allVisibleCollapsed ? "" : "rotate-180"}`}
+                            fill="none"
+                            stroke="currentColor"
+                            viewBox="0 0 24 24"
+                            aria-hidden="true"
+                          >
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="m4.5 5.25 7.5 7.5 7.5-7.5m-15 6 7.5 7.5 7.5-7.5" />
+                          </svg>
+                        </span>
+                        <span className="hidden sm:inline">{allVisibleCollapsed ? "Expand all" : "Collapse all"}</span>
+                      </button>
+                    </Tooltip>
+                  )}
+                  {/* Only where the operator offers suspending (authorization.suspendFromUI),
+                      and only with jobs to batch: a lone job has its card's button. The
+                      toggle offers to suspend whatever is still active, unless every job
+                      you can suspend already is, in which case it offers to resume them,
+                      whatever suspended each one. */}
+                  {suspendFromUI && jobs.length > 1 && (
+                    <Tooltip
+                      className="shrink-0"
+                      content={
+                        toggleSuspendAllBlocked ||
+                        (allSuspendableSuspended
+                          ? `Resume ${suspendedJobCount} suspended job${suspendedJobCount === 1 ? "" : "s"}${
+                              projectListIsFiltered ? ", including any the filter hides," : ""
+                            } whatever suspended ${suspendedJobCount === 1 ? "it" : "them"}`
+                          : `Stop new runs for ${activeSuspendableJobCount} job${activeSuspendableJobCount === 1 ? "" : "s"}${
+                              projectListIsFiltered ? ", including any the filter hides" : ""
+                            }`)
+                      }
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setAllJobsSuspended(!allSuspendableSuspended)}
+                        data-testid="suspend-resume-all"
+                        disabled={bulkSuspend !== null || !!toggleSuspendAllBlocked}
+                        className="shrink-0 px-3 py-1.5 text-sm font-medium rounded-lg border border-gray-200 dark:border-slate-700 text-gray-600 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-700/50 hover:text-primary dark:hover:text-primary transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-gray-600 dark:disabled:hover:text-slate-300 flex items-center gap-1.5"
+                        aria-label={
+                          toggleSuspendAllBlocked ||
+                          (bulkSuspend !== null
+                            ? (bulkSuspend ? "Suspending all jobs" : "Resuming all jobs")
+                            : (allSuspendableSuspended ? "Resume all jobs" : "Suspend all jobs"))
+                        }
+                      >
+                        {bulkSuspend !== null ? (
+                          <Spinner />
+                        ) : allSuspendableSuspended ? (
+                          <svg className="w-3.5 h-3.5 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
+                            <path
+                              fillRule="evenodd"
+                              d="M10 18a8 8 0 100-16 8 8 0 000 16zM9.555 7.168A1 1 0 008 8v4a1 1 0 001.555.832l3-2a1 1 0 000-1.664l-3-2z"
+                              clipRule="evenodd"
+                            />
+                          </svg>
+                        ) : (
+                          <svg className="w-3.5 h-3.5 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
+                            <path
+                              fillRule="evenodd"
+                              d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zM7 8a1 1 0 012 0v4a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v4a1 1 0 102 0V8a1 1 0 00-1-1z"
+                              clipRule="evenodd"
+                            />
+                          </svg>
+                        )}
+                        {/* Icon only on a phone, where the row shares one line with the search box. */}
+                        <span className="hidden sm:inline">
+                          {bulkSuspend === true
+                            ? "Suspending..."
+                            : bulkSuspend === false
+                              ? "Resuming..."
+                              : allSuspendableSuspended
+                                ? "Resume all"
+                                : "Suspend all"}
+                        </span>
+                      </button>
+                    </Tooltip>
+                  )}
+                  <Tooltip label="Keyboard shortcuts" keys={["?"]} className="shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowShortcuts(true)}
+                      className="shrink-0 px-3 py-1.5 text-sm font-medium rounded-lg border border-gray-200 dark:border-slate-700 text-gray-500 dark:text-slate-400 hover:bg-gray-50 dark:hover:bg-slate-700/50 hover:text-primary dark:hover:text-primary transition-colors"
+                      aria-label="Keyboard shortcuts"
+                    >
+                      ?
+                    </button>
+                  </Tooltip>
+                </div>
+              )}
+
+              {(selectedStatFilter || searchTerm.trim()) && (
+                <div
+                  className="flex items-center justify-between gap-3 rounded-lg border border-primary/20 bg-primary/5 dark:bg-primary/10 px-3 py-2"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <p className="min-w-0 truncate text-sm text-gray-700 dark:text-slate-300">
+                    Showing{" "}
+                    <span className="font-semibold text-primary">{searchFilteredProjectCount}</span>{" "}
+                    project{searchFilteredProjectCount === 1 ? "" : "s"} in{" "}
+                    <span className="font-semibold text-primary">{searchFilteredJobs.length}</span>{" "}
+                    job{searchFilteredJobs.length === 1 ? "" : "s"}
+                    {selectedStatFilter && (
+                      <>{" "}with status <span className="font-semibold text-primary">{STAT_FILTER_LABELS[selectedStatFilter]}</span></>
+                    )}
+                    {searchTerm.trim() && (
+                      <>{" "}matching <span className="font-semibold">"{searchTerm.trim()}"</span></>
+                    )}
+                  </p>
+                  <div className="flex shrink-0 items-center gap-3">
+                    {searchTerm.trim() && (
+                      <button
+                        type="button"
+                        onClick={clearSearch}
+                        className="text-sm font-medium text-primary hover:text-primary-hover transition-colors"
+                      >
+                        Clear search
+                      </button>
+                    )}
+                    {selectedStatFilter && (
+                      <button
+                        type="button"
+                        onClick={clearStatFilter}
+                        className="text-sm font-medium text-primary hover:text-primary-hover transition-colors"
+                      >
+                        Clear filter
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </StickyToolbar>
+
+            <main className="flex-1 max-w-7xl mx-auto w-full px-3 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-6 sm:pb-8">
+              {accessStatus?.misconfigured && (
+                <div
+                  role="alert"
+                  data-testid="access-misconfigured"
+                  className="mb-6 rounded-lg bg-error/10 border-2 border-error/40 p-4 sm:p-6"
+                >
+                  <div className="flex items-start gap-3">
+                    <svg
+                      className="w-6 h-6 text-error flex-shrink-0"
+                      fill="currentColor"
+                      viewBox="0 0 20 20"
+                      aria-hidden="true"
+                    >
+                      <path
+                        fillRule="evenodd"
+                        d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z"
+                        clipRule="evenodd"
+                      />
+                    </svg>
+                    <div className="min-w-0">
+                      <h3 className="text-base sm:text-lg font-semibold text-error">
+                        Access rules cannot be enforced
+                      </h3>
+                      <p className="mt-1 text-sm text-gray-700 dark:text-slate-300 break-words">
+                        {accessStatus.message}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {accessStatus?.warning && !accessStatus?.misconfigured && (
+                <div
+                  role="alert"
+                  data-testid="access-warning"
+                  className="mb-6 rounded-lg bg-warning/10 border border-warning/30 p-4 sm:p-6"
+                >
+                  <div className="flex items-start gap-3">
+                    <svg
+                      className="w-6 h-6 text-warning flex-shrink-0"
+                      fill="currentColor"
+                      viewBox="0 0 20 20"
+                      aria-hidden="true"
+                    >
+                      <path
+                        fillRule="evenodd"
+                        d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z"
+                        clipRule="evenodd"
+                      />
+                    </svg>
+                    <div className="min-w-0">
+                      <h3 className="text-base sm:text-lg font-semibold text-warning">
+                        Some RenovateJobs grant no one access
+                      </h3>
+                      <p className="mt-1 text-sm text-gray-700 dark:text-slate-300 break-words">
+                        {accessStatus.warning.message}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {loading && jobs.length === 0 && (
+                <div className="space-y-6">
+                  <div className="bg-white dark:bg-slate-800 rounded-lg p-6 border border-gray-200 dark:border-slate-700 shadow-sm animate-pulse">
+                    <div className="h-8 bg-gradient-to-r from-gray-200 via-gray-100 to-gray-200 dark:from-slate-700 dark:via-slate-600 dark:to-slate-700 bg-[length:200%_100%] rounded-lg mb-4 skeleton-header"></div>
+                    <div className="flex flex-col gap-3">
+                      <div className="h-4 bg-gradient-to-r from-gray-200 via-gray-100 to-gray-200 dark:from-slate-700 dark:via-slate-600 dark:to-slate-700 bg-[length:200%_100%] rounded skeleton-line"></div>
+                      <div className="h-4 bg-gradient-to-r from-gray-200 via-gray-100 to-gray-200 dark:from-slate-700 dark:via-slate-600 dark:to-slate-700 bg-[length:200%_100%] rounded skeleton-line"></div>
+                      <div className="h-4 bg-gradient-to-r from-gray-200 via-gray-100 to-gray-200 dark:from-slate-700 dark:via-slate-600 dark:to-slate-700 bg-[length:200%_100%] rounded skeleton-line"></div>
+                    </div>
+                  </div>
+                  <div className="bg-white dark:bg-slate-800 rounded-lg p-6 border border-gray-200 dark:border-slate-700 shadow-sm animate-pulse">
+                    <div className="h-8 bg-gradient-to-r from-gray-200 via-gray-100 to-gray-200 dark:from-slate-700 dark:via-slate-600 dark:to-slate-700 bg-[length:200%_100%] rounded-lg mb-4 skeleton-header"></div>
+                    <div className="flex flex-col gap-3">
+                      <div className="h-4 bg-gradient-to-r from-gray-200 via-gray-100 to-gray-200 dark:from-slate-700 dark:via-slate-600 dark:to-slate-700 bg-[length:200%_100%] rounded skeleton-line"></div>
+                      <div className="h-4 bg-gradient-to-r from-gray-200 via-gray-100 to-gray-200 dark:from-slate-700 dark:via-slate-600 dark:to-slate-700 bg-[length:200%_100%] rounded skeleton-line"></div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {error && !loading && (
+                <div className="bg-error/10 border border-error/20 rounded-lg p-6 text-center">
+                  <svg
+                    className="w-12 h-12 text-error mx-auto mb-4"
+                    fill="currentColor"
+                    viewBox="0 0 20 20"
+                    aria-hidden="true"
+                  >
+                    <path
+                      fillRule="evenodd"
+                      d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                  <h3 className="text-lg font-semibold text-error mb-2">
+                    Failed to load jobs
+                  </h3>
+                  <p className="text-gray-600 dark:text-slate-400 mb-4">{error}</p>
+                  <button
+                    onClick={loadJobs}
+                    className="px-3 py-1.5 text-sm bg-primary hover:bg-primary-hover text-white rounded-lg transition-colors"
+                    aria-label="Retry loading jobs"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {setupIncomplete && jobs.length > 0 && (
+                <a
+                  href={withBase("/setup")}
+                  data-testid="setup-banner"
+                  className="mb-6 flex items-center justify-between gap-3 rounded-lg border border-primary/20 bg-primary/5 dark:bg-primary/10 px-4 py-3 hover:border-primary/40 transition-colors"
+                >
+                  <p className="text-sm text-gray-700 dark:text-slate-300">
+                    Setup is not finished yet — some steps still need your attention.
+                  </p>
+                  <span className="text-sm font-semibold text-primary whitespace-nowrap">
+                    Continue setup →
+                  </span>
+                </a>
+              )}
+
+              {/* The misconfiguration banner already explains an empty list, and
+                  its advice outranks this. A fresh install is redirected to
+                  /setup instead of seeing this. Unauthenticated visitors with
+                  no anonymous access are redirected to login by authFetch
+                  before reaching this state. */}
+              {!loading && !error && jobs.length === 0 && !accessStatus?.misconfigured && !goToSetup && (
+                <div className="bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-lg p-6 text-center">
+                  <h3 className="text-lg font-semibold text-gray-900 dark:text-slate-100 mb-2">
+                    No RenovateJobs visible
+                  </h3>
+                  <p className="text-gray-600 dark:text-slate-400">
+                    Either no RenovateJob exists yet, or none of them grant your account access.
+                  </p>
+                </div>
+              )}
+
+              {(!loading || jobs.length > 0) && (
+                <div className="space-y-6">
+                  {searchFilteredJobs.map((job, idx) => (
+                    <JobCard
+                      key={`${job.name}-${job.namespace}`}
+                      job={job}
+                      focused={focusedJobIndex === idx}
+                      innerRef={(el) => { jobCardRefsRef.current[idx] = el; }}
+                      focusedProjectName={focusedJobIndex === idx ? focusedProjectName : null}
+                      onSortedProjectsChange={focusedJobIndex === idx ? setFocusedCardProjects : undefined}
+                      expanded={isJobCardExpanded(toggledJobCardKeys, jobStorageKey(job))}
+                      onToggleExpanded={toggleJobCardExpansion}
+                      onRunDiscovery={runDiscovery}
+                      onToggleSuspend={toggleSuspend}
+                      onTriggerRenovate={triggerRenovate}
+                      onOpenDebugRun={(job, project) => setDebugRunTarget({ job, project })}
+                      onTriggerAllRenovate={triggerAllRenovate}
+                      onCancelRenovate={cancelRenovate}
+                      projectListIsFiltered={projectListIsFiltered}
+                      authInfo={authInfo}
+                    />
+                  ))}
+
+                  {/* Only when a filter or search hid existing jobs: a genuinely
+                      empty install is covered by the setup guide or the empty
+                      state above, and this card would just repeat them. */}
+                  {searchFilteredJobs.length === 0 && !loading && !error &&
+                    (jobs.length > 0 || searchTerm.trim() || selectedStatFilter) && (
+                    <div className="text-center py-12 bg-white dark:bg-slate-800 rounded-lg border border-gray-200 dark:border-slate-700 shadow-sm">
+                      <svg
+                        className="w-16 h-16 text-gray-400 mx-auto mb-4"
+                        fill="none"
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                        aria-hidden="true"
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          strokeWidth="2"
+                          d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4"
+                        />
+                      </svg>
+                      <h3 className="text-lg font-semibold text-gray-700 dark:text-slate-300 mb-2">
+                        {searchTerm.trim()
+                          ? "No projects match your search"
+                          : selectedStatFilter
+                          ? "No jobs match this filter"
+                          : "No Renovate Jobs Found"}
+                      </h3>
+                      <p className="text-gray-500 dark:text-slate-400 mb-4">
+                        {searchTerm.trim()
+                          ? `No projects found matching "${searchTerm.trim()}".`
+                          : selectedStatFilter
+                          ? `Try clearing the ${STAT_FILTER_LABELS[selectedStatFilter]} filter to see all jobs again.`
+                          : "Create a RenovateJob resource to get started."}
+                      </p>
+                      {(searchTerm.trim() || selectedStatFilter) && (
+                        <div className="flex items-center justify-center gap-3">
+                          {searchTerm.trim() && (
+                            <button
+                              type="button"
+                              onClick={clearSearch}
+                              className="px-3 py-1.5 text-sm bg-primary hover:bg-primary-hover text-white rounded-lg transition-colors"
+                            >
+                              Clear search
+                            </button>
+                          )}
+                          {selectedStatFilter && (
+                            <button
+                              type="button"
+                              onClick={clearStatFilter}
+                              className="px-3 py-1.5 text-sm bg-gray-600 hover:bg-gray-700 text-white rounded-lg transition-colors"
+                            >
+                              Clear filter
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </main>
+            <Footer />
+          </div>
+        );
+      }
+
+      // Shared collators: a sort compares names tens of thousands of times on a
+      // large job, and String.prototype.localeCompare may set up a collator per
+      // call. compareText orders like localeCompare(); compareTextIgnoringCase
+      // like comparing the lowercased strings.
+      const compareText = new Intl.Collator().compare;
+      const compareTextIgnoringCase = new Intl.Collator(undefined, { sensitivity: "accent" }).compare;
+
+      function getSortedProjects(projects, sortConfig) {
+        if (!projects || projects.length === 0) {
+          return [];
+        }
+
+        const sortedProjects = [...projects];
+
+        if (sortConfig.key) {
+          sortedProjects.sort((a, b) => {
+            let aValue = a[sortConfig.key];
+            let bValue = b[sortConfig.key];
+
+            // Handle null/undefined values
+            if (!aValue && !bValue) return 0;
+            if (!aValue) return sortConfig.direction === "asc" ? 1 : -1;
+            if (!bValue) return sortConfig.direction === "asc" ? -1 : 1;
+
+            if (sortConfig.key === "status") {
+              const statusOrder = {
+                running: 0,
+                scheduled: 1,
+                failed: 2,
+                completed: 3,
+              };
+              const aStatus = statusOrder[(a.status || "").toLowerCase()] ?? 99;
+              const bStatus = statusOrder[(b.status || "").toLowerCase()] ?? 99;
+
+              // Primary: status
+              if (aStatus !== bStatus) {
+                return sortConfig.direction === "asc"
+                  ? aStatus - bStatus
+                  : bStatus - aStatus;
+              }
+
+              // Secondary: onboarding state within same status
+              const aHasConfig = a.renovateResultStatus && a.renovateResultStatus !== "done";
+              const bHasConfig = b.renovateResultStatus && b.renovateResultStatus !== "done";
+              const aOnboarding = aHasConfig ? 1 : 0;
+              const bOnboarding = bHasConfig ? 1 : 0;
+
+              if (aOnboarding !== bOnboarding) {
+                return sortConfig.direction === "asc"
+                  ? aOnboarding - bOnboarding
+                  : bOnboarding - aOnboarding;
+              }
+
+              // Tertiary: name
+              return compareTextIgnoringCase(a.name || "", b.name || "");
+            }
+
+            // Special handling for lastTransition (date comparison)
+            if (sortConfig.key === "lastTransition") {
+              aValue = new Date(aValue).getTime();
+              bValue = new Date(bValue).getTime();
+            }
+
+            // String comparison
+            if (typeof aValue === "string" && typeof bValue === "string") {
+              return sortConfig.direction === "asc"
+                ? compareText(aValue, bValue)
+                : compareText(bValue, aValue);
+            }
+
+            // Numeric comparison
+            if (aValue < bValue) {
+              return sortConfig.direction === "asc" ? -1 : 1;
+            }
+            if (aValue > bValue) {
+              return sortConfig.direction === "asc" ? 1 : -1;
+            }
+            return 0;
+          });
+        }
+
+        return sortedProjects;
+      };
+
+      // Sanitize project name for use in HTML IDs (replace characters invalid in IDs like slashes)
+      const safeId = (name) => name.replace(/[^a-zA-Z0-9_-]/g, '-');
+
+      // Shared badge class for PR action types
+      const prActionBadgeClass = (action) => {
+        const base = "inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap";
+        switch (action) {
+          case "automerged": return `${base} bg-purple-100 dark:bg-purple-900/30 text-purple-700 dark:text-purple-400 ring-1 ring-purple-300 dark:ring-purple-700`;
+          case "created": return `${base} bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400 ring-1 ring-green-300 dark:ring-green-700`;
+          case "updated": return `${base} bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400 ring-1 ring-amber-300 dark:ring-amber-700`;
+          case "needs-approval": return `${base} bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-400 ring-1 ring-orange-300 dark:ring-orange-700`;
+          default: return `${base} bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-400 ring-1 ring-gray-300 dark:ring-gray-600`;
+        }
+      };
+
+      function PRActivityBadges({ prActivity, expanded, onToggle, projectName }) {
+        if (!prActivity) return <span className="text-gray-400 dark:text-slate-500 text-sm">-</span>;
+
+        const { automerged = 0, created = 0, updated = 0, needsApproval = 0, unchanged = 0 } = prActivity;
+        if (!automerged && !created && !updated && !needsApproval && !unchanged) {
+          return <span className="text-gray-400 dark:text-slate-500 text-sm">-</span>;
+        }
+
+        const hasPRs = prActivity.prs && prActivity.prs.length > 0;
+        const badges = [];
+        if (automerged > 0) badges.push(
+          <span key="automerged" className={prActionBadgeClass("automerged")}>{automerged} automerged</span>
+        );
+        if (created > 0) badges.push(
+          <span key="created" className={prActionBadgeClass("created")}>{created} created</span>
+        );
+        if (updated > 0) badges.push(
+          <span key="updated" className={prActionBadgeClass("updated")}>{updated} updated</span>
+        );
+        if (needsApproval > 0) badges.push(
+          <span key="needs-approval" className={prActionBadgeClass("needs-approval")}>{needsApproval} needs approval</span>
+        );
+        if (unchanged > 0) badges.push(
+          <span key="unchanged" className={prActionBadgeClass("unchanged")}>{unchanged} unchanged</span>
+        );
+
+        const chevron = hasPRs ? (
+          <svg
+            className={`w-4 h-4 text-gray-400 dark:text-slate-500 transition-transform duration-200 ${expanded ? "rotate-180" : ""}`}
+            fill="none" stroke="currentColor" viewBox="0 0 24 24"
+          >
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+          </svg>
+        ) : null;
+
+        if (!hasPRs) {
+          return <div className="flex items-center gap-1.5 flex-wrap">{badges}</div>;
+        }
+
+        return (
+          <button
+            onClick={(e) => { e.stopPropagation(); onToggle(); }}
+            className="flex items-center gap-1.5 flex-wrap rounded-lg p-0.5 -m-0.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none hover:opacity-80 transition-opacity"
+            {...(expanded ? { "aria-expanded": true, "aria-controls": `pr-details-${safeId(projectName)}` } : { "aria-expanded": false })}
+          >
+            {badges}
+            {chevron}
+          </button>
+        );
+      }
+
+      function PRRowItem({ pr, projectName, platform, platformEndpoint }) {
+        const prUrl = buildSinglePRUrl(platform, platformEndpoint, projectName, pr.number);
+        return (
+          <div className="flex items-center gap-2 text-sm min-w-0">
+            <span className={`${prActionBadgeClass(pr.action)} flex-shrink-0`}>{pr.action}</span>
+            {prUrl ? (
+              <Tooltip content={pr.title || prUrl} className="min-w-0 flex-1">
+                <a
+                  href={prUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-primary hover:text-primary-hover hover:underline truncate text-xs"
+                >
+                  {pr.title || prUrl}
+                </a>
+              </Tooltip>
+            ) : (
+              <Tooltip content={pr.title} className="min-w-0 flex-1">
+                <span className="text-gray-700 dark:text-slate-300 truncate text-xs">{pr.title || "Untitled PR"}</span>
+              </Tooltip>
+            )}
+            {pr.number && prUrl && (
+              <a href={prUrl} target="_blank" rel="noopener noreferrer" className="text-gray-400 dark:text-slate-500 hover:text-primary hover:dark:text-primary-hover text-xs flex-shrink-0">#{pr.number}</a>
+            )}
+            {pr.number && !prUrl && (
+              <span className="text-gray-400 dark:text-slate-500 text-xs flex-shrink-0">#{pr.number}</span>
+            )}
+          </div>
+        );
+      }
+
+      function PRDetailRow({ prActivity, projectName, platform, platformEndpoint }) {
+        if (!prActivity || !prActivity.prs || prActivity.prs.length === 0) return null;
+
+        return (
+          <tr id={`pr-details-${safeId(projectName)}`}>
+            <td colSpan="7" className="px-6 py-0">
+              <div className="py-3 pl-4 border-l-2 border-gray-200 dark:border-slate-600 max-h-64 overflow-y-auto">
+                <div className="space-y-1.5">
+                  {prActivity.prs.map((pr, idx) => (
+                    <PRRowItem key={idx} pr={pr} projectName={projectName} platform={platform} platformEndpoint={platformEndpoint} />
+                  ))}
+                  {prActivity.truncated && (
+                    <div className="text-xs text-gray-400 dark:text-slate-500 italic mt-1">
+                      Some PRs omitted (list truncated)
+                    </div>
+                  )}
+                </div>
+              </div>
+            </td>
+          </tr>
+        );
+      }
+
+      const issueLevelBadgeClass = (level) => {
+        const base = "inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap";
+        if (level >= 50) return `${base} bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-400 ring-1 ring-red-300 dark:ring-red-700`;
+        return `${base} bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400 ring-1 ring-amber-300 dark:ring-amber-700`;
+      };
+
+      // ponytail: native title tooltip for the package list; a richer popover if lists get long
+      function AbandonedBadge({ count, dependencies }) {
+        const deps = dependencies || [];
+        const more = count - deps.length;
+        const title = "Abandoned dependencies (no release within abandonmentThreshold):\n"
+          + deps.join("\n") + (more > 0 ? `\n… and ${more} more` : "");
+        return (
+          <span
+            title={title}
+            className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap bg-slate-100 dark:bg-slate-700/50 text-slate-700 dark:text-slate-300 ring-1 ring-slate-300 dark:ring-slate-600"
+          >
+            {count} abandoned
+          </span>
+        );
+      }
+
+      function IssuesBadges({ logIssues, expanded, onToggle, projectName }) {
+        if (!logIssues || (logIssues.warnCount === 0 && logIssues.errorCount === 0 && !logIssues.abandonedCount)) {
+          return <span className="text-gray-400 dark:text-slate-500 text-sm">-</span>;
+        }
+
+        const hasDetails = logIssues.issues && logIssues.issues.length > 0;
+        const badges = [];
+        if (logIssues.errorCount > 0) badges.push(
+          <span key="error" className={issueLevelBadgeClass(50)}>{logIssues.errorCount} error{logIssues.errorCount !== 1 ? "s" : ""}</span>
+        );
+        if (logIssues.warnCount > 0) badges.push(
+          <span key="warn" className={issueLevelBadgeClass(40)}>{logIssues.warnCount} warn{logIssues.warnCount !== 1 ? "s" : ""}</span>
+        );
+        if (logIssues.abandonedCount > 0) badges.push(
+          <AbandonedBadge key="abandoned" count={logIssues.abandonedCount} dependencies={logIssues.abandonedDependencies} />
+        );
+
+        const chevron = hasDetails ? (
+          <svg
+            className={`w-4 h-4 text-gray-400 dark:text-slate-500 transition-transform duration-200 ${expanded ? "rotate-180" : ""}`}
+            fill="none" stroke="currentColor" viewBox="0 0 24 24"
+          >
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+          </svg>
+        ) : null;
+
+        if (!hasDetails) {
+          return <div className="flex items-center gap-1.5 flex-wrap">{badges}</div>;
+        }
+
+        return (
+          <button
+            onClick={(e) => { e.stopPropagation(); onToggle(); }}
+            className="flex items-center gap-1.5 flex-wrap rounded-lg p-0.5 -m-0.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none hover:opacity-80 transition-opacity"
+            {...(expanded ? { "aria-expanded": true, "aria-controls": `issue-details-${safeId(projectName)}` } : { "aria-expanded": false })}
+          >
+            {badges}
+            {chevron}
+          </button>
+        );
+      }
+
+      function issueLogsHref(jobName, jobNamespace, projectName, level) {
+        const levels = level >= 50 ? "ERROR,FATAL" : "WARN";
+        return `${BASE}/logs?renovate=${encodeURIComponent(jobName)}&namespace=${encodeURIComponent(jobNamespace)}&project=${encodeURIComponent(projectName)}&levels=${levels}`;
+      }
+
+      // Backend truncates issue messages at 256 bytes and appends "…". Older CRD-stored
+      // messages predating that change lack the suffix, so render one when the length
+      // indicates truncation and none is present.
+      const ISSUE_MESSAGE_LIMIT = 256;
+      function displayIssueMessage(msg) {
+        if (!msg) return "";
+        if (msg.endsWith("…")) return msg;
+        if (msg.length >= ISSUE_MESSAGE_LIMIT) return msg + "…";
+        return msg;
+      }
+
+      function IssueRowItem({ issue, projectName, jobName, jobNamespace }) {
+        return (
+          <Tooltip content="Open full message in logs">
+            <a
+              href={issueLogsHref(jobName, jobNamespace, projectName, issue.level)}
+              target="_blank"
+              rel="noopener"
+              className="group flex items-start gap-2 text-sm rounded-md hover:bg-amber-50 dark:hover:bg-amber-900/20 -mx-1 px-1 py-0.5 transition-colors"
+            >
+              <span className={`flex-shrink-0 ${issueLevelBadgeClass(issue.level)}`}>{issue.level >= 50 ? "error" : "warn"}</span>
+              <span className="text-gray-700 dark:text-slate-300 break-all text-xs">
+                {displayIssueMessage(issue.message)}
+                <span className="inline-flex items-center gap-0.5 ml-1.5 text-primary hover:underline whitespace-nowrap">
+                  View in logs
+                  <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                  </svg>
+                </span>
+              </span>
+            </a>
+          </Tooltip>
+        );
+      }
+
+      function IssueDetailRow({ logIssues, projectName, jobName, jobNamespace }) {
+        if (!logIssues || !logIssues.issues || logIssues.issues.length === 0) return null;
+
+        return (
+          <tr id={`issue-details-${safeId(projectName)}`}>
+            <td colSpan="7" className="px-6 py-0">
+              <div className="py-3 pl-4 border-l-2 border-amber-300 dark:border-amber-600 max-h-64 overflow-y-auto">
+                <div className="space-y-1.5">
+                  {logIssues.issues.map((issue, idx) => (
+                    <IssueRowItem key={idx} issue={issue} projectName={projectName} jobName={jobName} jobNamespace={jobNamespace} />
+                  ))}
+                  {logIssues.truncated && (
+                    <div className="text-xs text-gray-400 dark:text-slate-500 italic mt-1">
+                      Some issues omitted (list truncated)
+                    </div>
+                  )}
+                </div>
+              </div>
+            </td>
+          </tr>
+        );
+      }
+
+      function BugIcon({ className }) {
+        return (
+          <svg className={className} fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 8h-2.81c-.45-.78-1.07-1.45-1.82-1.96L17 4.41 15.59 3l-2.17 2.17C12.96 5.06 12.49 5 12 5c-.49 0-.96.06-1.41.17L8.41 3 7 4.41l1.62 1.63C7.88 6.55 7.26 7.22 6.81 8H4v2h2.09c-.05.33-.09.66-.09 1v1H4v2h2v1c0 .34.04.67.09 1H4v2h2.81c1.04 1.79 2.97 3 5.19 3s4.15-1.21 5.19-3H20v-2h-2.09c.05-.33.09-.66.09-1v-1h2v-2h-2v-1c0-.34-.04-.67-.09-1H20V8zm-6 8h-4v-2h4v2zm0-4h-4v-2h4v2z"/>
+          </svg>
+        );
+      }
+
+      function ActionButton({ project, onTrigger, onOpenDebugRun, onCancel, width, jobAccepted, canTrigger = true, canCancel = true, hint }) {
+        const isRunning = project.status === "running";
+        const isScheduled = project.status === "scheduled";
+        const isPrioritized = isScheduled && (project.priority || 0) > 0;
+        const isTriggering = !!project.triggering;
+        const isCancelling = !!project.cancelling;
+        const scheduledBaseBranch = isScheduled ? project.executionOptions?.baseBranch : undefined;
+        const isDebugRunScheduled = isScheduled && (!!project.executionOptions?.debug || !!scheduledBaseBranch);
+        const queuedDebugRun = scheduledBaseBranch
+          ? `Queued: dry run against branch ${scheduledBaseBranch}${project.executionOptions?.debug ? " with debug logs" : ""}`
+          : isDebugRunScheduled
+          ? "Queued: debug run on the default branch"
+          : undefined;
+        if (isRunning) {
+          return (
+            <Tooltip content={canCancel ? undefined : hint}>
+              <button
+                onClick={onCancel}
+                disabled={isCancelling || !canCancel}
+                className={`bg-error hover:bg-red-700 disabled:opacity-60 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded-lg font-semibold text-[0.813rem] shadow-sm hover:shadow-md transition-all inline-flex items-center justify-center gap-1.5 ${width || ""}`}
+                aria-label={isCancelling ? "Cancelling renovate" : `Cancel renovate for ${project.name}`}
+              >
+                {isCancelling && <Spinner />}
+                <span>{isCancelling ? "Cancelling..." : "Cancel"}</span>
+              </button>
+            </Tooltip>
+          );
+        }
+
+        const label = isTriggering
+          ? "Triggering..."
+          : isPrioritized
+          ? "Prioritized"
+          : isScheduled
+          ? "Prioritize"
+          : "Trigger";
+
+        // Why the controls are dead, if they are: a policy halt outranks a
+        // missing permission, since fixing the policy is the prerequisite.
+        const blocked = !jobAccepted
+          ? "Halted by the operator's policy"
+          : !canTrigger
+          ? hint
+          : undefined;
+
+        return (
+          <div className={`flex items-stretch shadow-sm rounded-lg ${width || ""}`}>
+            <Tooltip content={blocked}>
+              <button
+                onClick={onTrigger}
+                disabled={isTriggering || isPrioritized || !!blocked}
+                className="flex-1 rounded-l-lg bg-primary hover:bg-primary-hover disabled:opacity-60 disabled:cursor-not-allowed text-white px-3 py-1.5 font-semibold text-[0.813rem] transition-all inline-flex items-center justify-center gap-1.5"
+                aria-label={
+                  blocked
+                    ? blocked
+                    : isTriggering
+                    ? "Triggering renovate"
+                    : isPrioritized
+                    ? `Renovate already prioritized for ${project.name}`
+                    : isScheduled
+                    ? `Prioritize renovate for ${project.name}`
+                    : `Trigger renovate for ${project.name}`
+                }
+              >
+                {isTriggering && <Spinner />}
+                {label}
+              </button>
+            </Tooltip>
+            {/* One button for both debug runs: on the default branch, or on a specific
+                branch as a dry run. The dialog picks which; the tooltip says so, since a
+                bug icon alone does not tell that a branch can be chosen. */}
+            <Tooltip
+              content={
+                blocked ? (
+                  blocked
+                ) : (
+                  <div className="w-64 text-left">
+                    {queuedDebugRun && <div className="font-semibold text-amber-300 mb-1.5">{queuedDebugRun}</div>}
+                    <div className="font-semibold mb-1">Debug or dry run</div>
+                    <div className="text-gray-300"><span className="text-amber-300 font-medium">Debug run</span> on the default branch: a real run with debug logs.</div>
+                    <div className="text-gray-300 mt-1"><span className="text-teal-300 font-medium">Dry run</span> on a specific branch: tests its Renovate config before merging; nothing changes.</div>
+                  </div>
+                )
+              }
+            >
+              <button
+                onClick={onOpenDebugRun}
+                disabled={isTriggering || !!blocked}
+                data-testid="debug-run"
+                aria-label={blocked || queuedDebugRun || `Debug or dry run for ${project.name}`}
+                className={`${isDebugRunScheduled ? "bg-amber-600 text-white" : "bg-gray-600 text-amber-400"} rounded-r-lg hover:bg-amber-600 disabled:opacity-60 disabled:cursor-not-allowed hover:text-white px-2 py-1.5 text-[0.813rem] transition-all border-l border-white/10`}
+              >
+                <BugIcon className="w-3.5 h-3.5" />
+              </button>
+            </Tooltip>
+          </div>
+        );
+      }
+
+      // Brand marks (simple-icons paths) keyed by the platform values Renovate
+      // accepts. GitHub deliberately carries no color class so it inherits the
+      // header text color; the rest keep their brand color in both themes.
+      const PROVIDER_LOGOS = {
+        github: {
+          label: "GitHub",
+          path: "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12",
+        },
+        gitlab: {
+          label: "GitLab",
+          colorClass: "text-[#FC6D26]",
+          path: "m23.6004 9.5927-.0337-.0862L20.3.9814a.851.851 0 0 0-.3362-.405.8748.8748 0 0 0-.9997.0539.8748.8748 0 0 0-.29.4399l-2.2055 6.748H7.5375l-2.2057-6.748a.8573.8573 0 0 0-.29-.4412.8748.8748 0 0 0-.9997-.0537.8585.8585 0 0 0-.3362.4049L.4332 9.5015l-.0325.0862a6.0657 6.0657 0 0 0 2.0119 7.0105l.0113.0087.03.0213 4.976 3.7264 2.462 1.8633 1.4995 1.1321a1.0085 1.0085 0 0 0 1.2197 0l1.4995-1.1321 2.4619-1.8633 5.006-3.7489.0125-.01a6.0682 6.0682 0 0 0 2.0094-7.003z",
+        },
+        gitea: {
+          label: "Gitea",
+          colorClass: "text-[#609926]",
+          path: "M4.209 4.603c-.247 0-.525.02-.84.088-.333.07-1.28.283-2.054 1.027C-.403 7.25.035 9.685.089 10.052c.065.446.263 1.687 1.21 2.768 1.749 2.141 5.513 2.092 5.513 2.092s.462 1.103 1.168 2.119c.955 1.263 1.936 2.248 2.89 2.367 2.406 0 7.212-.004 7.212-.004s.458.004 1.08-.394c.535-.324 1.013-.893 1.013-.893s.492-.527 1.18-1.73c.21-.37.385-.729.538-1.068 0 0 2.107-4.471 2.107-8.823-.042-1.318-.367-1.55-.443-1.627-.156-.156-.366-.153-.366-.153s-4.475.252-6.792.306c-.508.011-1.012.023-1.512.027v4.474l-.634-.301c0-1.39-.004-4.17-.004-4.17-1.107.016-3.405-.084-3.405-.084s-5.399-.27-5.987-.324c-.187-.011-.401-.032-.648-.032zm.354 1.832h.111s.271 2.269.6 3.597C5.549 11.147 6.22 13 6.22 13s-.996-.119-1.641-.348c-.99-.324-1.409-.714-1.409-.714s-.73-.511-1.096-1.52C1.444 8.73 2.021 7.7 2.021 7.7s.32-.859 1.47-1.145c.395-.106.863-.12 1.072-.12zm8.33 2.554c.26.003.509.127.509.127l.868.422-.529 1.075a.686.686 0 0 0-.614.359.685.685 0 0 0 .072.756l-.939 1.924a.69.69 0 0 0-.66.527.687.687 0 0 0 .347.763.686.686 0 0 0 .867-.206.688.688 0 0 0-.069-.882l.916-1.874a.667.667 0 0 0 .237-.02.657.657 0 0 0 .271-.137 8.826 8.826 0 0 1 1.016.512.761.761 0 0 1 .286.282c.073.21-.073.569-.073.569-.087.29-.702 1.55-.702 1.55a.692.692 0 0 0-.676.477.681.681 0 1 0 1.157-.252c.073-.141.141-.282.214-.431.19-.397.515-1.16.515-1.16.035-.066.218-.394.103-.814-.095-.435-.48-.638-.48-.638-.467-.301-1.116-.58-1.116-.58s0-.156-.042-.27a.688.688 0 0 0-.148-.241l.516-1.062 2.89 1.401s.48.218.583.619c.073.282-.019.534-.069.657-.24.587-2.1 4.317-2.1 4.317s-.232.554-.748.588a1.065 1.065 0 0 1-.393-.045l-.202-.08-4.31-2.1s-.417-.218-.49-.596c-.083-.31.104-.691.104-.691l2.073-4.272s.183-.37.466-.497a.855.855 0 0 1 .35-.077z",
+        },
+        forgejo: {
+          label: "Forgejo",
+          colorClass: "text-[#FB923C]",
+          path: "M16.7773 0c1.6018 0 2.9004 1.2986 2.9004 2.9005s-1.2986 2.9004-2.9004 2.9004c-1.0854 0-2.0315-.596-2.5288-1.4787H12.91c-2.3322 0-4.2272 1.8718-4.2649 4.195l-.0007 2.1175a7.0759 7.0759 0 0 1 4.148-1.4205l.1176-.001 1.3385.0002c.4973-.8827 1.4434-1.4788 2.5288-1.4788 1.6018 0 2.9004 1.2986 2.9004 2.9005s-1.2986 2.9004-2.9004 2.9004c-1.0854 0-2.0315-.596-2.5288-1.4787H12.91c-2.3322 0-4.2272 1.8718-4.2649 4.195l-.0007 2.319c.8827.4973 1.4788 1.4434 1.4788 2.5287 0 1.602-1.2986 2.9005-2.9005 2.9005-1.6018 0-2.9004-1.2986-2.9004-2.9005 0-1.0853.596-2.0314 1.4788-2.5287l-.0002-9.9831c0-3.887 3.1195-7.0453 6.9915-7.108l.1176-.001h1.3385C14.7458.5962 15.692 0 16.7773 0ZM7.2227 19.9052c-.6596 0-1.1943.5347-1.1943 1.1943s.5347 1.1943 1.1943 1.1943 1.1944-.5347 1.1944-1.1943-.5348-1.1943-1.1944-1.1943Zm9.5546-10.4644c-.6596 0-1.1944.5347-1.1944 1.1943s.5348 1.1943 1.1944 1.1943c.6596 0 1.1943-.5347 1.1943-1.1943s-.5347-1.1943-1.1943-1.1943Zm0-7.7346c-.6596 0-1.1944.5347-1.1944 1.1943s.5348 1.1943 1.1944 1.1943c.6596 0 1.1943-.5347 1.1943-1.1943s-.5347-1.1943-1.1943-1.1943Z",
+        },
+        bitbucket: {
+          label: "Bitbucket",
+          colorClass: "text-[#2684FF]",
+          path: "M.778 1.213a.768.768 0 00-.768.892l3.263 19.81c.084.5.515.868 1.022.873H19.95a.772.772 0 00.77-.646l3.27-20.03a.768.768 0 00-.768-.891zM14.52 15.53H9.522L8.17 8.466h7.561z",
+        },
+      };
+
+      // Bitbucket Data Center shares Bitbucket's mark; only the label differs,
+      // so the tooltip is what tells the two apart.
+      PROVIDER_LOGOS["bitbucket-server"] = {
+        ...PROVIDER_LOGOS.bitbucket,
+        label: "Bitbucket Server",
+      };
+
+      // provider.name reaches the UI verbatim from the CRD, so tolerate casing
+      // and separator variants of the platform values Renovate documents.
+      const PROVIDER_ALIASES = {
+        bitbucketserver: "bitbucket-server",
+        bitbucket_server: "bitbucket-server",
+        "bitbucket-datacenter": "bitbucket-server",
+      };
+
+      function ProviderLogo({ platform }) {
+        const raw = typeof platform === "string" ? platform.trim() : "";
+        if (!raw) {
+          return null;
+        }
+        const key = raw.toLowerCase();
+        const logo = PROVIDER_LOGOS[PROVIDER_ALIASES[key] || key];
+
+        // Platforms we ship no mark for (azure, gerrit, codecommit, local, or
+        // anything Renovate adds later) get a monogram instead of a blank.
+        if (!logo) {
+          return (
+            <Tooltip content={raw}>
+              <span
+                className="w-4 h-4 flex-shrink-0 inline-flex items-center justify-center rounded-sm bg-gray-200 dark:bg-slate-700 text-gray-600 dark:text-slate-300 text-[0.625rem] font-bold leading-none uppercase"
+                role="img"
+                aria-label={raw}
+              >
+                {raw.charAt(0)}
+              </span>
+            </Tooltip>
+          );
+        }
+
+        return (
+          <svg
+            className={`w-4 h-4 flex-shrink-0 ${logo.colorClass || ""}`}
+            viewBox="0 0 24 24"
+            fill="currentColor"
+            role="img"
+            aria-label={logo.label}
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            <title>{logo.label}</title>
+            <path d={logo.path} />
+          </svg>
+        );
+      }
+
+      const getBadgeClass = (status) => {
+        const base =
+          "inline-flex items-center rounded-full px-3 py-1 text-sm font-medium whitespace-nowrap";
+        switch (status) {
+          case "scheduled":
+            return `${base} bg-warning/10 text-warning`;
+          case "running":
+            return `${base} bg-primary/10 text-primary`;
+          case "completed":
+            return `${base} bg-success/10 text-success`;
+          case "failed":
+            return `${base} bg-error/10 text-error`;
+          case "cancelled":
+            return `${base} bg-gray-200 text-gray-600 dark:bg-slate-700 dark:text-slate-300`;
+          default:
+            return `${base} bg-primary/10 text-primary`;
+        }
+      };
+
+      // A running project spins in its own status cell, so a long run reads as
+      // work in flight instead of a row stuck on "running". Every other state
+      // is static, so the badge stays a plain label there.
+      function StatusBadge({ status, className = "" }) {
+        const isRunning = (status || "").toLowerCase() === "running";
+        return (
+          <span className={`${getBadgeClass(status)} ${className}`.trim()}>
+            {isRunning && <Spinner className="w-3 h-3 mr-1.5" />}
+            {status || "-"}
+          </span>
+        );
+      }
+
+      const projectLogsHref = (jobName, jobNamespace, projectName) =>
+        `${BASE}/logs?renovate=${encodeURIComponent(jobName)}&namespace=${encodeURIComponent(jobNamespace)}&project=${encodeURIComponent(projectName)}`;
+
+      // A renovateResultStatus other than "done" (onboarding, disabled, ...)
+      // greys the project out and labels it.
+      const hasPendingResult = (project) =>
+        !!project.renovateResultStatus && project.renovateResultStatus !== "done";
+
+      // ProjectRow and ProjectCard are declared here, at the top level, and
+      // memoized. Declared inside JobCard's render they were a new component
+      // type on every render, so React tore down and rebuilt every row each
+      // time the card re-rendered: on every refresh, menu toggle or sort. Their
+      // callbacks take the project as an argument so JobCard can hand the same
+      // functions to every row, which is what lets memo skip unchanged rows.
+      const ProjectRow = React.memo(function ProjectRow({
+        project,
+        platform,
+        platformEndpoint,
+        jobName,
+        jobNamespace,
+        jobAccepted,
+        focused,
+        prExpanded,
+        issuesExpanded,
+        onTogglePRs,
+        onToggleIssues,
+        onTrigger,
+        onOpenDebugRun,
+        onCancel,
+        canTrigger,
+        canCancel,
+        canViewLogs,
+        actionHint,
+      }) {
+        const pending = hasPendingResult(project);
+        const dashboardUrl = buildDashboardUrl(platform, platformEndpoint, project.name);
+        const prUrl = buildPRUrl(platform, platformEndpoint, project.name);
+        return (
+          <>
+            <tr
+              data-project-row={project.name}
+              className={`hover:bg-gray-50 dark:hover:bg-slate-700/50 transition-colors ${focused ? 'ring-2 ring-inset ring-primary/40 bg-primary/5 dark:bg-primary/10' : ''} ${pending ? "bg-amber-50/60 dark:bg-amber-900/10 shadow-[inset_4px_0_0_0_rgb(251_191_36)] dark:shadow-[inset_4px_0_0_0_rgb(245_158_11)]" : ""}`}
+            >
+              <td className="px-3 xl:px-6 py-3">
+                <div className="flex items-center gap-2 w-full justify-between">
+                  <span
+                    data-testid="project-name"
+                    className={`font-medium min-w-0 [overflow-wrap:anywhere] ${pending ? "text-gray-500 dark:text-slate-400" : "text-gray-900 dark:text-slate-100"}`}
+                  >
+                    {project.name}
+                  </span>
+                  {pending && (
+                    <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap shrink-0 bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-400 ring-1 ring-amber-300 dark:ring-amber-700">
+                      {project.renovateResultStatus}
+                    </span>
+                  )}
+                </div>
+              </td>
+              <td className="px-3 xl:px-6 py-3">
+                <StatusBadge status={project.status} />
+              </td>
+              <td className="px-3 xl:px-6 py-3" data-no-tooltip="true">
+                <PRActivityBadges
+                  prActivity={project.prActivity}
+                  expanded={prExpanded}
+                  onToggle={() => onTogglePRs(project.name)}
+                  projectName={project.name}
+                />
+              </td>
+              <td className="px-3 xl:px-6 py-3" data-no-tooltip="true">
+                <IssuesBadges
+                  logIssues={project.logIssues}
+                  expanded={issuesExpanded}
+                  onToggle={() => onToggleIssues(project.name)}
+                  projectName={project.name}
+                />
+              </td>
+              <td className="px-3 xl:px-6 py-3">
+                <span className="text-sm text-gray-600 dark:text-slate-300">
+                  {project.lastTransition ? formatTimeAgo(project.lastTransition) : ""}
+                </span>
+              </td>
+              <td className="px-3 xl:px-6 py-3" data-no-tooltip="true">
+                <div className="flex items-center gap-2">
+                  {dashboardUrl && (
+                    <Tooltip content={`Dependency Dashboard for ${project.name}`}>
+                      <a
+                        href={dashboardUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-sm text-primary hover:text-primary-hover font-medium"
+                        aria-label={`View Dependency Dashboard for ${project.name}`}
+                      >
+                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01" />
+                        </svg>
+                      </a>
+                    </Tooltip>
+                  )}
+                  {prUrl && (
+                    <Tooltip content={`Open PRs/MRs for ${project.name}`}>
+                      <a
+                        href={prUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-sm text-primary hover:text-primary-hover font-medium"
+                        aria-label={`View open PRs/MRs for ${project.name}`}
+                      >
+                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                        </svg>
+                      </a>
+                    </Tooltip>
+                  )}
+                  {!prUrl && !dashboardUrl && (
+                    <span className="text-gray-400 dark:text-slate-500 text-sm">-</span>
+                  )}
+                </div>
+              </td>
+              <td className="px-3 xl:px-6 py-3 text-right" data-no-tooltip="true">
+                <div className="flex items-center justify-end gap-2">
+                  <ActionButton
+                    project={project}
+                    onTrigger={() => onTrigger(project)}
+                    onOpenDebugRun={() => onOpenDebugRun(project)}
+                    onCancel={() => onCancel(project)}
+                    width="w-[130px]"
+                    jobAccepted={jobAccepted}
+                    canTrigger={canTrigger}
+                    canCancel={canCancel}
+                    hint={actionHint}
+                  />
+                  <Tooltip content={canViewLogs ? undefined : "Log access requires a group with read access"}>
+                    <a
+                      href={canViewLogs ? projectLogsHref(jobName, jobNamespace, project.name) : undefined}
+                      target="_blank"
+                      aria-disabled={canViewLogs ? undefined : "true"}
+                      className={`bg-gray-600 text-white px-3 py-1.5 rounded-lg font-semibold text-[0.813rem] shadow-sm transition-all inline-block min-w-[60px] text-center ${canViewLogs ? "hover:bg-gray-700 hover:shadow-md" : "opacity-60 cursor-not-allowed"}`}
+                      aria-label={`View logs for ${project.name}`}
+                    >
+                      Logs
+                    </a>
+                  </Tooltip>
+                </div>
+              </td>
+            </tr>
+            {prExpanded && project.prActivity && (
+              <PRDetailRow prActivity={project.prActivity} projectName={project.name} platform={platform} platformEndpoint={platformEndpoint} />
+            )}
+            {issuesExpanded && project.logIssues && (
+              <IssueDetailRow logIssues={project.logIssues} projectName={project.name} jobName={jobName} jobNamespace={jobNamespace} />
+            )}
+          </>
+        );
+      });
+
+      // The narrow-screen counterpart of ProjectRow; same props.
+      const ProjectCard = React.memo(function ProjectCard({
+        project,
+        platform,
+        platformEndpoint,
+        jobName,
+        jobNamespace,
+        jobAccepted,
+        prExpanded,
+        issuesExpanded,
+        onTogglePRs,
+        onToggleIssues,
+        onTrigger,
+        onOpenDebugRun,
+        onCancel,
+        canTrigger,
+        canCancel,
+        canViewLogs,
+        actionHint,
+      }) {
+        const pending = hasPendingResult(project);
+        const dashboardUrl = buildDashboardUrl(platform, platformEndpoint, project.name);
+        const prUrl = buildPRUrl(platform, platformEndpoint, project.name);
+        return (
+          <div
+            data-project-row={project.name}
+            className={`p-4 space-y-3 ${pending ? "bg-amber-50/60 dark:bg-amber-900/10 border-l-4 border-amber-400 dark:border-amber-500" : ""}`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <p className={`font-medium min-w-0 [overflow-wrap:anywhere] ${pending ? "text-gray-500 dark:text-slate-400" : "text-gray-900 dark:text-slate-100"}`}>
+                    {project.name}
+                  </p>
+                  {pending && (
+                    <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap shrink-0 bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-400 ring-1 ring-amber-300 dark:ring-amber-700">
+                      {project.renovateResultStatus}
+                    </span>
+                  )}
+                </div>
+                {project.lastTransition && (
+                  <p className="text-xs text-gray-500 dark:text-slate-400 mt-1">
+                    {formatTimeAgo(project.lastTransition)}
+                  </p>
+                )}
+              </div>
+              <StatusBadge status={project.status} className="shrink-0" />
+            </div>
+            {/* PR Activity section */}
+            {project.prActivity?.prs?.length > 0 && (
+              <div className="flex items-start gap-2 flex-wrap" data-no-tooltip="true">
+                <span className="text-xs text-gray-500 dark:text-slate-400 font-medium shrink-0 pt-0.5">Activity:</span>
+                <PRActivityBadges
+                  prActivity={project.prActivity}
+                  expanded={prExpanded}
+                  onToggle={() => onTogglePRs(project.name)}
+                  projectName={project.name}
+                />
+              </div>
+            )}
+            {prExpanded && project.prActivity?.prs?.length > 0 && (
+              <div id={`pr-details-${safeId(project.name)}`} className="pl-2 border-l-2 border-gray-200 dark:border-slate-600 max-h-48 overflow-y-auto">
+                <div className="space-y-1.5">
+                  {project.prActivity.prs.map((pr, idx) => (
+                    <PRRowItem key={idx} pr={pr} projectName={project.name} platform={platform} platformEndpoint={platformEndpoint} />
+                  ))}
+                  {project.prActivity.truncated && (
+                    <div className="text-xs text-gray-400 dark:text-slate-500 italic mt-1">Some PRs omitted (list truncated)</div>
+                  )}
+                </div>
+              </div>
+            )}
+            {/* Issues section */}
+            {(project.logIssues?.warnCount > 0 || project.logIssues?.errorCount > 0 || project.logIssues?.abandonedCount > 0) && (
+              <div className="flex items-start gap-2 flex-wrap" data-no-tooltip="true">
+                <span className="text-xs text-gray-500 dark:text-slate-400 font-medium shrink-0 pt-0.5">Issues:</span>
+                <IssuesBadges
+                  logIssues={project.logIssues}
+                  expanded={issuesExpanded}
+                  onToggle={() => onToggleIssues(project.name)}
+                  projectName={project.name}
+                />
+              </div>
+            )}
+            {issuesExpanded && project.logIssues?.issues?.length > 0 && (
+              <div id={`issue-details-${safeId(project.name)}`} className="pl-2 border-l-2 border-amber-300 dark:border-amber-600 max-h-48 overflow-y-auto">
+                <div className="space-y-1.5">
+                  {project.logIssues.issues.map((issue, idx) => (
+                    <IssueRowItem key={idx} issue={issue} projectName={project.name} jobName={jobName} jobNamespace={jobNamespace} />
+                  ))}
+                  {project.logIssues.truncated && (
+                    <div className="text-xs text-gray-400 dark:text-slate-500 italic mt-1">Some issues omitted (list truncated)</div>
+                  )}
+                </div>
+              </div>
+            )}
+            <div className="flex gap-2 flex-wrap" data-no-tooltip="true">
+              <ActionButton
+                project={project}
+                onTrigger={() => onTrigger(project)}
+                onOpenDebugRun={() => onOpenDebugRun(project)}
+                onCancel={() => onCancel(project)}
+                width="w-[140px]"
+                jobAccepted={jobAccepted}
+                canTrigger={canTrigger}
+                canCancel={canCancel}
+                hint={actionHint}
+              />
+              <Tooltip content={canViewLogs ? undefined : "Log access requires a group with read access"}>
+                <a
+                  href={canViewLogs ? projectLogsHref(jobName, jobNamespace, project.name) : undefined}
+                  target="_blank"
+                  aria-disabled={canViewLogs ? undefined : "true"}
+                  className={`bg-gray-600 text-white px-3 py-1.5 rounded-lg font-semibold text-[0.813rem] shadow-sm transition-all inline-block w-[70px] text-center ${canViewLogs ? "hover:bg-gray-700 hover:shadow-md" : "opacity-60 cursor-not-allowed"}`}
+                  aria-label={`View logs for ${project.name}`}
+                >
+                  Logs
+                </a>
+              </Tooltip>
+              {dashboardUrl && (
+                <Tooltip content={`Dependency Dashboard for ${project.name}`}>
+                  <a
+                    href={dashboardUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 bg-gray-100 dark:bg-slate-700 hover:bg-gray-200 dark:hover:bg-slate-600 text-gray-700 dark:text-slate-200 px-3 py-1.5 rounded-lg font-semibold text-[0.813rem] shadow-sm hover:shadow-md transition-all"
+                    aria-label={`View Dependency Dashboard for ${project.name}`}
+                  >
+                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01" />
+                    </svg>
+                  </a>
+                </Tooltip>
+              )}
+              {prUrl && (
+                <Tooltip content={`Open PRs/MRs for ${project.name}`}>
+                  <a
+                    href={prUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 bg-gray-100 dark:bg-slate-700 hover:bg-gray-200 dark:hover:bg-slate-600 text-gray-700 dark:text-slate-200 px-3 py-1.5 rounded-lg font-semibold text-[0.813rem] shadow-sm hover:shadow-md transition-all"
+                    aria-label={`View open PRs/MRs for ${project.name}`}
+                  >
+                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                    </svg>
+                  </a>
+                </Tooltip>
+              )}
+            </div>
+          </div>
+        );
+      });
+
+      function JobCard({ job, expanded, focused, innerRef, focusedProjectName, onSortedProjectsChange, onToggleExpanded, onRunDiscovery, onToggleSuspend, onTriggerRenovate, onOpenDebugRun, onTriggerAllRenovate, onCancelRenovate, projectListIsFiltered, authInfo }) {
+        const [sortConfig, setSortConfig] = useState({
+          key: "status",
+          direction: "asc",
+        });
+        const actionHint = permissionHint(authInfo);
+        const canTrigger = can(job, "trigger");
+        const canTriggerAll = can(job, "triggerAll");
+        const canCancel = can(job, "cancel");
+        const canDiscovery = can(job, "discovery");
+        const canSuspend = can(job, "suspend");
+        const canViewLogs = can(job, "logs");
+        const readOnly = job.role === "reader";
+        // A policy halt outranks a missing permission: it blocks everyone, so
+        // reporting the permission first would send the user down a dead end.
+        const haltedHint = job.accepted === false ? "Halted by the operator's policy" : undefined;
+        // Suspended only blocks discovery: triggering still queues projects for
+        // when the job is resumed.
+        const suspendedHint = job.suspended ? "Suspended: resume the job to run a discovery" : undefined;
+        const discoveryBlocked = haltedHint || suspendedHint || (canDiscovery ? undefined : actionHint);
+        // Not blocked by a policy halt: pausing a refused job is harmless, and
+        // resuming it runs nothing while the policy still refuses it.
+        const suspendBlocked = canSuspend ? undefined : actionHint;
+        const triggerAllBlocked = haltedHint || (canTriggerAll ? undefined : actionHint);
+        const STATUS_FILTERS = ["Onboarding Closed", "Disabled", "No Config"];
+        const jobKey = jobStorageKey(job);
+        // Expansion is owned by App so the expand/collapse-all controls can drive it.
+        const toggleOpen = () => onToggleExpanded(jobKey);
+        const [hiddenStatuses, setHiddenStatuses] = useState(() => {
+          try {
+            const stored = JSON.parse(localStorage.getItem(`hiddenStatuses:${jobKey}`) || '[]');
+            return Array.isArray(stored) ? stored : [];
+          } catch {
+            return [];
+          }
+        });
+        const toggleStatusFilter = (status) => {
+          setHiddenStatuses((prev) => {
+            const next = prev.includes(status) ? prev.filter((s) => s !== status) : [...prev, status];
+            try { localStorage.setItem(`hiddenStatuses:${jobKey}`, JSON.stringify(next)); } catch {}
+            return next;
+          });
+        };
+        const [hideNoPRs, setHideNoPRs] = useState(() => {
+          try { return localStorage.getItem(`hideNoPRs:${jobKey}`) === 'true'; } catch { return false; }
+        });
+        const toggleHideNoPRs = () => setHideNoPRs(prev => {
+          const next = !prev;
+          try { localStorage.setItem(`hideNoPRs:${jobKey}`, String(next)); } catch {}
+          return next;
+        });
+        const [hideNoIssues, setHideNoIssues] = useState(() => {
+          try { return localStorage.getItem(`hideNoIssues:${jobKey}`) === 'true'; } catch { return false; }
+        });
+        const toggleHideNoIssues = () => setHideNoIssues(prev => {
+          const next = !prev;
+          try { localStorage.setItem(`hideNoIssues:${jobKey}`, String(next)); } catch {}
+          return next;
+        });
+        const sortedProjects = useMemo(() => {
+          let sorted = getSortedProjects(job.projects, sortConfig);
+          if (hiddenStatuses.length > 0) {
+            sorted = sorted.filter((p) => !hiddenStatuses.includes(p.renovateResultStatus));
+          }
+          if (hideNoPRs) {
+            sorted = sorted.filter((p) => {
+              const pa = p.prActivity;
+              return pa && ((pa.created || 0) + (pa.updated || 0) + (pa.unchanged || 0) + (pa.automerged || 0)) > 0;
+            });
+          }
+          if (hideNoIssues) {
+            sorted = sorted.filter((p) => p.logIssues && (p.logIssues.warnCount > 0 || p.logIssues.errorCount > 0));
+          }
+          return sorted;
+        }, [job.projects, sortConfig, hiddenStatuses, hideNoPRs, hideNoIssues]);
+        const hasActiveFilters = hiddenStatuses.length > 0 || hideNoPRs || hideNoIssues;
+        // The bulk trigger acts on the rows this card shows and on nothing else:
+        // queued runs cannot be taken back, so triggering repositories a filter hid
+        // is not recoverable (issue #626). Only an unfiltered list is sent as "all",
+        // leaving it to the operator to include whatever it has discovered since.
+        // A long list only renders the rows near the viewport, but the rest are
+        // still on the list, not filtered out, so they are in scope.
+        const triggerScopeIsFiltered = projectListIsFiltered || hasActiveFilters;
+        const projectsToTrigger = useMemo(
+          () => sortedProjects.map((project) => project.name),
+          [sortedProjects]
+        );
+        const triggerScopeLabel = triggerScopeIsFiltered
+          ? `Trigger ${projectsToTrigger.length}`
+          : "Trigger All";
+        const triggerScopeDescription = triggerScopeIsFiltered
+          ? `Trigger ${projectsToTrigger.length} filtered ${projectsToTrigger.length === 1 ? "project" : "projects"} for ${job.name}`
+          : `Trigger all projects for ${job.name}`;
+        const open = expanded;
+        useEffect(() => {
+          if (hasActiveFilters && sortedProjects.length === 0 && expanded) {
+            onToggleExpanded(jobKey);
+          }
+        }, [hasActiveFilters, sortedProjects.length]); // eslint-disable-line react-hooks/exhaustive-deps
+        const statusCounts = useMemo(() => {
+          const counts = {};
+          for (const s of STATUS_FILTERS) counts[s] = 0;
+          for (const p of (job.projects || [])) {
+            if (STATUS_FILTERS.includes(p.renovateResultStatus)) counts[p.renovateResultStatus]++;
+          }
+          return counts;
+        }, [job.projects]);
+        const [expandedProjects, setExpandedProjects] = useState(() => new Set());
+        const toggleProjectExpanded = useCallback((name) => {
+          setExpandedProjects((prev) => {
+            const next = new Set(prev);
+            if (next.has(name)) {
+              next.delete(name);
+            } else {
+              next.add(name);
+            }
+            return next;
+          });
+        }, []);
+        const [expandedIssues, setExpandedIssues] = useState(() => new Set());
+        const toggleIssueExpanded = useCallback((name) => {
+          setExpandedIssues((prev) => {
+            const next = new Set(prev);
+            if (next.has(name)) {
+              next.delete(name);
+            } else {
+              next.add(name);
+            }
+            return next;
+          });
+        }, []);
+
+        // App re-creates its handlers on every render. The rows get these
+        // wrappers instead, which never change, so a memoized row only
+        // re-renders when its own project does.
+        const latestHandlersRef = useRef(null);
+        useLayoutEffect(() => {
+          latestHandlersRef.current = { job, onTriggerRenovate, onOpenDebugRun, onCancelRenovate };
+        });
+        const triggerProject = useCallback((project, executionOptions) => {
+          const { job, onTriggerRenovate } = latestHandlersRef.current;
+          onTriggerRenovate(job, project, executionOptions);
+        }, []);
+        const openDebugRunForProject = useCallback((project) => {
+          const { job, onOpenDebugRun } = latestHandlersRef.current;
+          onOpenDebugRun(job, project);
+        }, []);
+        const cancelProject = useCallback((project) => {
+          const { job, onCancelRenovate } = latestHandlersRef.current;
+          onCancelRenovate(job, project);
+        }, []);
+
+        // One layout at a time: the table and the narrow-screen cards used to be
+        // rendered side by side, with CSS hiding one of them.
+        const isLargeScreen = useMediaQuery(LARGE_SCREEN_MEDIA_QUERY);
+
+        // A long list only renders the projects near the viewport (see
+        // VIRTUALIZE_ABOVE). The container is the table body, or the stack of
+        // project cards on a narrow screen.
+        const projectRowsRef = useRef(null);
+        const projectNames = useMemo(() => sortedProjects.map((project) => project.name), [sortedProjects]);
+        const virtualRows = useWindowVirtualizer({
+          keys: projectNames,
+          enabled: sortedProjects.length > VIRTUALIZE_ABOVE,
+          containerRef: projectRowsRef,
+          estimatedHeight: isLargeScreen ? 57 : 150,
+        });
+        const renderedProjects = useMemo(
+          () => sortedProjects.slice(virtualRows.start, virtualRows.end),
+          [sortedProjects, virtualRows.start, virtualRows.end]
+        );
+        const { tooltipHandlers, tooltip } = useProjectDurationTooltip(renderedProjects);
+
+        useEffect(() => {
+          if (onSortedProjectsChange) onSortedProjectsChange(sortedProjects);
+        }, [sortedProjects, onSortedProjectsChange]);
+
+        // Keyboard navigation walks every project, rendered or not. A focused
+        // project that is not rendered is scrolled to first, and brought fully
+        // into view once that scroll has rendered its row.
+        const pendingFocusScrollRef = useRef(null);
+        const findRenderedRow = (name) =>
+          projectRowsRef.current?.querySelector(`:scope > [data-project-row="${CSS.escape(name)}"]`);
+        useEffect(() => {
+          if (!focusedProjectName) return;
+          const row = findRenderedRow(focusedProjectName);
+          if (row) {
+            if (!row.matches(':hover')) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            return;
+          }
+          const index = projectNames.indexOf(focusedProjectName);
+          if (index < 0) return;
+          pendingFocusScrollRef.current = focusedProjectName;
+          virtualRows.scrollToIndex(index);
+        }, [focusedProjectName]); // eslint-disable-line react-hooks/exhaustive-deps
+        useLayoutEffect(() => {
+          const name = pendingFocusScrollRef.current;
+          if (!name) return;
+          const row = findRenderedRow(name);
+          if (row) {
+            pendingFocusScrollRef.current = null;
+            row.scrollIntoView({ block: 'nearest' });
+          }
+        });
+        const [showOptions, setShowOptions] = useState(false);
+        const [optionsPos, setOptionsPos] = useState({ top: 0, right: 0 });
+        const optionsBtnRef = useRef(null);
+
+        const handleSort = (key) => {
+          let direction = "asc";
+          if (sortConfig.key === key && sortConfig.direction === "asc") {
+            direction = "desc";
+          }
+          setSortConfig({ key, direction });
+        };
+
+        const SortIcon = ({ columnKey }) => {
+          if (sortConfig.key !== columnKey) {
+            return (
+              <svg
+                className="w-4 h-4 text-gray-400"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={2}
+                  d="M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4"
+                />
+              </svg>
+            );
+          }
+
+          return sortConfig.direction === "asc" ? (
+            <svg
+              className="w-4 h-4 text-primary"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth={2}
+                d="M5 15l7-7 7 7"
+              />
+            </svg>
+          ) : (
+            <svg
+              className="w-4 h-4 text-primary"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth={2}
+                d="M19 9l-7 7-7-7"
+              />
+            </svg>
+          );
+        };
+
+        return (
+          <div ref={innerRef} className={`relative bg-white dark:bg-slate-800 rounded-lg overflow-hidden border shadow-sm hover:shadow-md transition-all duration-200 ${focused ? 'border-primary ring-2 ring-primary/30' : 'border-gray-200 dark:border-slate-700'}`}>
+            <div
+              className="flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-2.5 cursor-pointer hover:bg-gray-50 dark:hover:bg-slate-700/50 transition-colors"
+              onClick={toggleOpen}
+            >
+              {/* Chevron */}
+              <button
+                className={`transform transition-transform duration-200 flex-shrink-0 ${
+                  open ? "rotate-90" : ""
+                }`}
+                aria-label={
+                  open ? "Collapse job details" : "Expand job details"
+                }
+                aria-hidden="true"
+              >
+                <svg
+                  className="w-4 h-4 text-gray-500 dark:text-slate-400"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth="2"
+                    d="M9 5l7 7-7 7"
+                  />
+                </svg>
+              </button>
+
+              {/* Title: name + namespace */}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 min-w-0">
+                  <ProviderLogo platform={job.platform} />
+                  <h2 className="text-sm sm:text-base font-bold text-gray-900 dark:text-slate-100 truncate leading-tight">
+                    {job.name}
+                  </h2>
+                  {readOnly && (
+                    <Tooltip content={actionHint}>
+                      <span className="flex-shrink-0 px-2 py-0.5 rounded-full border border-gray-300 dark:border-slate-600 text-[0.688rem] font-semibold uppercase tracking-wide text-gray-500 dark:text-slate-400">
+                        Read-only
+                      </span>
+                    </Tooltip>
+                  )}
+                </div>
+                <p className="text-xs text-gray-500 dark:text-slate-400 leading-tight font-mono">
+                  {job.namespace}
+                </p>
+              </div>
+
+              {/* Schedule info — hidden on small screens */}
+              <div className="hidden lg:flex items-center gap-1.5 flex-shrink-0 w-[15rem]">
+                <svg
+                  className="w-3.5 h-3.5 text-primary flex-shrink-0"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
+                  />
+                </svg>
+                <span className="text-xs text-gray-600 dark:text-slate-300 font-medium">
+                  Schedule:
+                </span>
+                <span className="font-mono text-xs font-semibold text-gray-900 dark:text-slate-100 truncate">
+                  {job.cronExpression || "Not set"}
+                </span>
+              </div>
+
+              {/* Next Run countdown — hidden on small screens */}
+              <div className="hidden lg:flex items-center gap-1.5 flex-shrink-0 w-[14rem]">
+                <svg
+                  className="w-3.5 h-3.5 text-primary flex-shrink-0"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M13 10V3L4 14h7v7l9-11h-7z"
+                  />
+                </svg>
+                <span className="text-xs text-gray-600 dark:text-slate-300 font-medium">
+                  Next Run:
+                </span>
+                {job.suspended ? (
+                  <span className="text-xs font-semibold text-warning">Suspended</span>
+                ) : job.nextSchedule ? (
+                  <Countdown nextSchedule={job.nextSchedule} />
+                ) : (
+                  <span className="text-xs text-gray-500 dark:text-slate-400">N/A</span>
+                )}
+              </div>
+
+              {/* Config info icon */}
+              {(job.discoveryFilters?.length > 0 || job.discoverTopics?.length > 0) && (
+                <div className="flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+                  <Tooltip
+                    variant="light"
+                    content={
+                      <>
+                        <div className="absolute -top-1.5 left-1/2 -translate-x-1/2 w-3 h-3 bg-white dark:bg-slate-800 border-l border-t border-gray-200 dark:border-slate-600 rotate-45" />
+                        {job.discoveryFilters?.length > 0 && (
+                          <div className="mb-2">
+                            <p className="text-[0.688rem] font-semibold uppercase tracking-wide text-gray-500 dark:text-slate-400 mb-1">Discovery Filters</p>
+                            <ul className="space-y-0.5">
+                              {job.discoveryFilters.map((f, i) => (
+                                <li key={i} className="font-mono text-xs text-gray-800 dark:text-slate-200 break-all">{f}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {job.discoverTopics?.length > 0 && (
+                          <div>
+                            <p className="text-[0.688rem] font-semibold uppercase tracking-wide text-gray-500 dark:text-slate-400 mb-1">Discover Topics</p>
+                            <ul className="space-y-0.5">
+                              {job.discoverTopics.map((t, i) => (
+                                <li key={i} className="font-mono text-xs text-gray-800 dark:text-slate-200 break-all">{t}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </>
+                    }
+                  >
+                    <svg
+                      className="w-4 h-4 cursor-default text-gray-400 dark:text-slate-500"
+                      fill="currentColor"
+                      viewBox="0 0 20 20"
+                      aria-label="Job configuration info"
+                    >
+                      <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clipRule="evenodd" />
+                    </svg>
+                  </Tooltip>
+                </div>
+              )}
+
+              {/* Action buttons */}
+              <div className="flex items-center gap-2 ml-auto flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+                {/* Only where the operator offers it (authorization.suspendFromUI).
+                    Resume is the way out of the banner below, so it takes the
+                    primary style; Suspend stays secondary next to the run buttons. */}
+                {job.suspendFromUI && (
+                  <Tooltip
+                    content={
+                      suspendBlocked ||
+                      (job.suspended ? "Let this job start new runs again" : "Stop new runs for this job until it is resumed")
+                    }
+                  >
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleSuspend(job);
+                      }}
+                      data-testid="suspend-toggle"
+                      disabled={job.suspendToggling || !!suspendBlocked}
+                      className={`${
+                        job.suspended
+                          ? "bg-primary hover:bg-primary-hover text-white"
+                          : "bg-white dark:bg-slate-700 border border-gray-300 dark:border-slate-600 text-gray-700 dark:text-slate-200 hover:bg-gray-50 dark:hover:bg-slate-600"
+                      } disabled:opacity-60 disabled:cursor-not-allowed px-2 sm:px-3 py-1.5 rounded-lg font-semibold text-[0.813rem] shadow-sm hover:shadow-md active:scale-98 transition-all flex items-center justify-center gap-1.5`}
+                      aria-label={
+                        suspendBlocked
+                          ? suspendBlocked
+                          : job.suspendToggling
+                            ? job.suspended ? "Resuming" : "Suspending"
+                            : job.suspended ? `Resume ${job.name}` : `Suspend ${job.name}`
+                      }
+                    >
+                      {job.suspendToggling ? (
+                        <Spinner />
+                      ) : (
+                        <svg
+                          className="w-3.5 h-3.5 flex-shrink-0"
+                          fill="currentColor"
+                          viewBox="0 0 20 20"
+                          aria-hidden="true"
+                        >
+                          <path
+                            fillRule="evenodd"
+                            d={
+                              job.suspended
+                                ? "M10 18a8 8 0 100-16 8 8 0 000 16zM9.555 7.168A1 1 0 008 8v4a1 1 0 001.555.832l3-2a1 1 0 000-1.664l-3-2z"
+                                : "M18 10a8 8 0 11-16 0 8 8 0 0116 0zM7 8a1 1 0 012 0v4a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v4a1 1 0 102 0V8a1 1 0 00-1-1z"
+                            }
+                            clipRule="evenodd"
+                          />
+                        </svg>
+                      )}
+                      <span className="hidden sm:inline">
+                        {job.suspendToggling
+                          ? job.suspended ? "Resuming..." : "Suspending..."
+                          : job.suspended ? "Resume" : "Suspend"}
+                      </span>
+                    </button>
+                  </Tooltip>
+                )}
+
+                <Tooltip content={discoveryBlocked}>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRunDiscovery(job);
+                    }}
+                    disabled={job.discoveryRunning || !!discoveryBlocked}
+                    className="bg-primary hover:bg-primary-hover disabled:opacity-60 disabled:cursor-not-allowed text-white px-2 sm:px-3 py-1.5 rounded-lg font-semibold text-[0.813rem] shadow-sm hover:shadow-md active:scale-98 transition-all flex items-center justify-center gap-1.5"
+                    aria-label={
+                      discoveryBlocked
+                        ? discoveryBlocked
+                        : job.discoveryRunning
+                          ? "Discovery running"
+                          : `Run discovery for ${job.name}`
+                    }
+                  >
+                    {job.discoveryRunning ? (
+                      <Spinner />
+                    ) : (
+                      <svg
+                        className="w-3.5 h-3.5 flex-shrink-0"
+                        fill="currentColor"
+                        viewBox="0 0 20 20"
+                      >
+                        <path
+                          fillRule="evenodd"
+                          d="M4 2a1 1 0 011 1v2.101a7.002 7.002 0 0111.601 2.566 1 1 0 11-1.885.666A5.002 5.002 0 005.999 7H9a1 1 0 010 2H4a1 1 0 01-1-1V3a1 1 0 011-1zm.008 9.057a1 1 0 011.276.61A5.002 5.002 0 0014.001 13H11a1 1 0 110-2h5a1 1 0 011 1v5a1 1 0 11-2 0v-2.101a7.002 7.002 0 01-11.601-2.566 1 1 0 01.61-1.276z"
+                          clipRule="evenodd"
+                        />
+                      </svg>
+                    )}
+                    <span className="hidden sm:inline">
+                      {job.discoveryRunning ? "Running..." : "Run Discovery"}
+                    </span>
+                  </button>
+                </Tooltip>
+
+                <div className="flex items-stretch shadow-sm rounded-lg overflow-hidden">
+                  <Tooltip content={triggerAllBlocked || triggerScopeDescription}>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTriggerAllRenovate(
+                          job,
+                          {},
+                          triggerScopeIsFiltered ? projectsToTrigger : null
+                        );
+                      }}
+                      data-testid="trigger-all"
+                      disabled={job.triggeringAll || projectsToTrigger.length === 0 || !!triggerAllBlocked}
+                      className="bg-primary hover:bg-primary-hover disabled:opacity-60 disabled:cursor-not-allowed text-white px-2 sm:px-3 py-1.5 font-semibold text-[0.813rem] hover:shadow-md active:scale-98 transition-all flex items-center justify-center gap-1.5"
+                      aria-label={
+                        triggerAllBlocked
+                          ? triggerAllBlocked
+                          : job.triggeringAll
+                            ? "Triggering all projects"
+                            : triggerScopeDescription
+                      }
+                    >
+                      {job.triggeringAll ? (
+                        <Spinner />
+                      ) : (
+                        <svg
+                          className="w-3.5 h-3.5 flex-shrink-0"
+                          fill="currentColor"
+                          viewBox="0 0 20 20"
+                        >
+                          <path
+                            fillRule="evenodd"
+                            d="M10 18a8 8 0 100-16 8 8 0 000 16zM9.555 7.168A1 1 0 008 8v4a1 1 0 001.555.832l3-2a1 1 0 000-1.664l-3-2z"
+                            clipRule="evenodd"
+                          />
+                        </svg>
+                      )}
+                      <span className="hidden sm:inline">
+                        {job.triggeringAll ? "Triggering..." : triggerScopeLabel}
+                      </span>
+                    </button>
+                  </Tooltip>
+                  <Tooltip content={triggerAllBlocked || `${triggerScopeDescription} in debug mode`}>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTriggerAllRenovate(
+                          job,
+                          { debug: true },
+                          triggerScopeIsFiltered ? projectsToTrigger : null
+                        );
+                      }}
+                      data-testid="trigger-all-debug"
+                      disabled={job.triggeringAll || projectsToTrigger.length === 0 || !!triggerAllBlocked}
+                      className="bg-gray-600 hover:bg-amber-600 disabled:opacity-60 disabled:cursor-not-allowed text-amber-400 hover:text-white px-2 py-1.5 text-[0.813rem] transition-all border-l border-white/10 flex items-center"
+                      aria-label={triggerAllBlocked || `${triggerScopeDescription} in debug mode`}
+                    >
+                      <BugIcon className="w-3.5 h-3.5" />
+                    </button>
+                  </Tooltip>
+                </div>
+              </div>
+
+              {/* Gear / options */}
+              <div className="relative flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+                <button
+                  ref={optionsBtnRef}
+                  onClick={() => {
+                    if (!showOptions && optionsBtnRef.current) {
+                      const rect = optionsBtnRef.current.getBoundingClientRect();
+                      setOptionsPos({ top: rect.bottom + 4, right: window.innerWidth - rect.right });
+                    }
+                    setShowOptions(!showOptions);
+                  }}
+                  className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-700 transition-colors"
+                  aria-label="Execution options"
+                >
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                  </svg>
+                </button>
+                {showOptions && (
+                  <>
+                    {/* z-40 keeps the dismiss overlay above the sticky toolbar (z-30)
+                        and below this menu (z-50) — see StickyToolbar.js. Below the
+                        toolbar, a click on a filter badge would filter the list and
+                        leave this popover hanging over cards it no longer belongs to. */}
+                    <div className="fixed inset-0 z-40" onClick={() => setShowOptions(false)} />
+                    <div style={{ top: optionsPos.top, right: optionsPos.right }} className="fixed z-50 w-60 bg-white dark:bg-slate-800 rounded-lg shadow-lg border border-gray-200 dark:border-slate-700 p-4">
+                      <h3 className="text-sm font-semibold text-gray-900 dark:text-slate-100 mb-2">Hide Projects</h3>
+                        {STATUS_FILTERS.map((status) => (
+                          <label key={status} className="flex items-center gap-2 mb-1.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={hiddenStatuses.includes(status)}
+                              onChange={() => toggleStatusFilter(status)}
+                              className="w-4 h-4 rounded border-gray-300 accent-primary"
+                            />
+                            <span className="text-sm text-gray-700 dark:text-slate-300">
+                              {status}{statusCounts[status] > 0 ? ` (${statusCounts[status]})` : ""}
+                            </span>
+                          </label>
+                        ))}
+                        <label className="flex items-center gap-2 mb-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={hideNoPRs}
+                            onChange={toggleHideNoPRs}
+                            className="w-4 h-4 rounded border-gray-300 accent-primary"
+                          />
+                          <span className="text-sm text-gray-700 dark:text-slate-300">Without PRs</span>
+                        </label>
+                        <label className="flex items-center gap-2 mb-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={hideNoIssues}
+                            onChange={toggleHideNoIssues}
+                            className="w-4 h-4 rounded border-gray-300 accent-primary"
+                          />
+                          <span className="text-sm text-gray-700 dark:text-slate-300">Without Issues</span>
+                        </label>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {job.accepted === false && (
+              <div
+                role="alert"
+                className="mx-3 sm:mx-4 mt-2 mb-2 rounded-lg bg-warning/10 border border-warning/30 px-3 py-2"
+              >
+                <div className="flex items-start gap-2">
+                  <svg
+                    className="w-4 h-4 text-warning flex-shrink-0 mt-0.5"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
+                    />
+                  </svg>
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-semibold text-warning">
+                      Halted by the operator's policy: nothing will run for this job
+                    </p>
+                    {job.acceptedMessage && (
+                      <p className="mt-1 text-xs sm:text-sm text-gray-700 dark:text-slate-300 break-words">
+                        {job.acceptedMessage}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {job.suspended && (
+              <div
+                role="status"
+                className="mx-3 sm:mx-4 mt-2 mb-2 rounded-lg bg-warning/10 border border-warning/30 px-3 py-2"
+              >
+                <div className="flex items-start gap-2">
+                  <svg
+                    className="w-4 h-4 text-warning flex-shrink-0 mt-0.5"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M10 9v6m4-6v6m7-3a9 9 0 11-18 0 9 9 0 0118 0z"
+                    />
+                  </svg>
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-semibold text-warning">
+                      Suspended: no new run starts for this job
+                    </p>
+                    <p className="mt-1 text-xs sm:text-sm text-gray-700 dark:text-slate-300 break-words">
+                      Runs in progress finish, and projects triggered meanwhile stay queued until the job is resumed.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {open && (
+              <div className="border-t border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-900/50">
+                {isLargeScreen ? (
+                  <div className="overflow-x-auto">
+                    <table className="w-full table-fixed">
+                      {/* Fixed column widths: a long list only holds the rows near
+                          the viewport, and automatic table layout would resize the
+                          columns to fit whichever rows are rendered as it scrolls.
+                          Project takes whatever the others leave. */}
+                      <colgroup>
+                        <col />
+                        <col className="w-[7.5rem] xl:w-[9rem]" />
+                        <col className="w-[18%]" />
+                        <col className="w-[12%]" />
+                        <col className="w-[5.5rem] xl:w-[7rem]" />
+                        <col className="w-[4rem] xl:w-[5.5rem]" />
+                        <col className="w-[14rem] xl:w-[15.75rem]" />
+                      </colgroup>
+                      <thead className="bg-white dark:bg-slate-700 border-b border-gray-200 dark:border-slate-600">
+                        <tr>
+                          <th
+                            className="px-3 xl:px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-slate-300 uppercase tracking-wider cursor-pointer hover:bg-gray-50 dark:hover:bg-slate-600 select-none"
+                            onClick={() => handleSort("name")}
+                          >
+                            <div className="flex items-center gap-2">
+                              <span>Project</span>
+                              <SortIcon columnKey="name" />
+                            </div>
+                          </th>
+                          <th
+                            className="px-3 xl:px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-slate-300 uppercase tracking-wider cursor-pointer hover:bg-gray-50 dark:hover:bg-slate-600 select-none"
+                            onClick={() => handleSort("status")}
+                          >
+                            <div className="flex items-center gap-2">
+                              <span>Status</span>
+                              <SortIcon columnKey="status" />
+                            </div>
+                          </th>
+                          <th className="px-3 xl:px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-slate-300 uppercase tracking-wider select-none">
+                            Activity
+                          </th>
+                          <th className="px-3 xl:px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-slate-300 uppercase tracking-wider select-none">
+                            Issues
+                          </th>
+                          <th
+                            className="px-3 xl:px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-slate-300 uppercase tracking-wider cursor-pointer hover:bg-gray-50 dark:hover:bg-slate-600 select-none"
+                            onClick={() => handleSort("lastTransition")}
+                          >
+                            <div className="flex items-center gap-2">
+                              <span>Since</span>
+                              <SortIcon columnKey="lastTransition" />
+                            </div>
+                          </th>
+                          <th className="px-3 xl:px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-slate-300 uppercase tracking-wider">
+                            Links
+                          </th>
+                          <th className="px-3 xl:px-6 py-3 text-right text-xs font-medium text-gray-500 dark:text-slate-300 uppercase tracking-wider">
+                            Actions
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody ref={projectRowsRef} className="bg-white dark:bg-slate-800 divide-y divide-gray-200 dark:divide-slate-700" {...tooltipHandlers}>
+                        {sortedProjects.length > 0 ? (
+                          <>
+                            {virtualRows.topPad > 0 && (
+                              <tr aria-hidden="true" className="!border-0" style={{ height: `${virtualRows.topPad}px` }}>
+                                <td colSpan="7" className="p-0" />
+                              </tr>
+                            )}
+                            {renderedProjects.map((project) => (
+                              <ProjectRow
+                                key={project.name}
+                                project={project}
+                                platform={job.platform}
+                                platformEndpoint={job.platformEndpoint}
+                                jobName={job.name}
+                                jobNamespace={job.namespace}
+                                jobAccepted={job.accepted !== false}
+                                focused={focusedProjectName === project.name}
+                                prExpanded={expandedProjects.has(project.name)}
+                                issuesExpanded={expandedIssues.has(project.name)}
+                                onTogglePRs={toggleProjectExpanded}
+                                onToggleIssues={toggleIssueExpanded}
+                                onTrigger={triggerProject}
+                                onOpenDebugRun={openDebugRunForProject}
+                                onCancel={cancelProject}
+                                canTrigger={canTrigger}
+                                canCancel={canCancel}
+                                canViewLogs={canViewLogs}
+                                actionHint={actionHint}
+                              />
+                            ))}
+                            {virtualRows.enabled && (
+                              <tr aria-hidden="true" data-virtual-end="" className="!border-0" style={{ height: `${virtualRows.bottomPad}px` }}>
+                                <td colSpan="7" className="p-0" />
+                              </tr>
+                            )}
+                          </>
+                        ) : (
+                          <tr>
+                            <td
+                              colSpan="7"
+                              className="px-6 py-8 text-center text-gray-500 dark:text-slate-400"
+                            >
+                              {hasActiveFilters
+                                ? `0 of ${(job.projects || []).length} projects matched your filters`
+                                : "No projects found. Run discovery to find projects."}
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div ref={projectRowsRef} className="bg-white dark:bg-slate-800 divide-y divide-gray-200 dark:divide-slate-700" {...tooltipHandlers}>
+                    {sortedProjects.length > 0 ? (
+                      <>
+                        {virtualRows.topPad > 0 && (
+                          <div aria-hidden="true" className="!border-0" style={{ height: `${virtualRows.topPad}px` }} />
+                        )}
+                        {renderedProjects.map((project) => (
+                          <ProjectCard
+                            key={project.name}
+                            project={project}
+                            platform={job.platform}
+                            platformEndpoint={job.platformEndpoint}
+                            jobName={job.name}
+                            jobNamespace={job.namespace}
+                            jobAccepted={job.accepted !== false}
+                            prExpanded={expandedProjects.has(project.name)}
+                            issuesExpanded={expandedIssues.has(project.name)}
+                            onTogglePRs={toggleProjectExpanded}
+                            onToggleIssues={toggleIssueExpanded}
+                            onTrigger={triggerProject}
+                            onOpenDebugRun={openDebugRunForProject}
+                            onCancel={cancelProject}
+                            canTrigger={canTrigger}
+                            canCancel={canCancel}
+                            canViewLogs={canViewLogs}
+                            actionHint={actionHint}
+                          />
+                        ))}
+                        {virtualRows.enabled && (
+                          <div aria-hidden="true" data-virtual-end="" className="!border-0" style={{ height: `${virtualRows.bottomPad}px` }} />
+                        )}
+                      </>
+                    ) : (
+                      <div className="p-8 text-center text-gray-500 dark:text-slate-400">
+                        {hasActiveFilters
+                          ? `0 of ${(job.projects || []).length} projects matched your filters`
+                          : "No projects found. Run discovery to find projects."}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {tooltip}
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      window.createRoot(document.getElementById("root")).render(<App />);
+    </script>
+  </body>
+</html>

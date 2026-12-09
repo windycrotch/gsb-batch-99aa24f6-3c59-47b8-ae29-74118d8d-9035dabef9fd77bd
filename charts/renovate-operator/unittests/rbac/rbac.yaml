@@ -1,0 +1,172 @@
+chart:
+  appVersion: 0.1.0
+  version: 0.1.0
+suite: RBAC secret verbs
+release:
+  name: renovate-operator-unittest
+  namespace: testing
+tests:
+- it: ClusterRole grants only get/create/update/delete on secrets
+  templates:
+  - templates/clusterrole/clusterrole.yaml
+  asserts:
+  - contains:
+      path: rules
+      content:
+        apiGroups: [""]
+        resources: ["secrets"]
+        verbs: ["get", "create", "update", "delete"]
+
+- it: ClusterRole never grants list or watch on secrets
+  templates:
+  - templates/clusterrole/clusterrole.yaml
+  asserts:
+  - notContains:
+      path: rules
+      content:
+        apiGroups: [""]
+        resources: ["secrets"]
+        verbs: ["get", "create", "update", "delete", "list", "watch"]
+
+- it: Role grants only get/create/update/delete on secrets
+  set:
+    rbac.ownNamespaceOnly: true
+  templates:
+  - templates/role/role.yaml
+  asserts:
+  - contains:
+      path: rules
+      content:
+        apiGroups: [""]
+        resources: ["secrets"]
+        verbs: ["get", "create", "update", "delete"]
+
+- it: Role never grants list or watch on secrets
+  set:
+    rbac.ownNamespaceOnly: true
+  templates:
+  - templates/role/role.yaml
+  asserts:
+  - notContains:
+      path: rules
+      content:
+        apiGroups: [""]
+        resources: ["secrets"]
+        verbs: ["get", "create", "update", "delete", "list", "watch"]
+
+- it: ClusterRole grants get/create/update/delete/list/watch on configmaps
+  templates:
+  - templates/clusterrole/clusterrole.yaml
+  asserts:
+  - contains:
+      path: rules
+      content:
+        apiGroups: [""]
+        resources: ["configmaps"]
+        verbs: ["get", "create", "update", "delete", "list", "watch"]
+
+- it: Role grants get/create/update/delete/list/watch on configmaps
+  set:
+    rbac.ownNamespaceOnly: true
+  templates:
+  - templates/role/role.yaml
+  asserts:
+  - contains:
+      path: rules
+      content:
+        apiGroups: [""]
+        resources: ["configmaps"]
+        verbs: ["get", "create", "update", "delete", "list", "watch"]
+
+- it: Pods and jobs keep list and watch, which the informer cache still needs
+  templates:
+  - templates/clusterrole/clusterrole.yaml
+  asserts:
+  - contains:
+      path: rules
+      content:
+        apiGroups: [""]
+        resources: ["pods"]
+        verbs: ["create", "get", "list", "watch", "update", "delete"]
+  - contains:
+      path: rules
+      content:
+        apiGroups: ["batch"]
+        resources: ["jobs"]
+        verbs: ["create", "get", "list", "watch", "update", "delete", "patch"]
+
+- it: ClusterRole is not rendered when scoped to its own namespace
+  set:
+    rbac.ownNamespaceOnly: true
+  templates:
+  - templates/clusterrole/clusterrole.yaml
+  asserts:
+  - hasDocuments:
+      count: 0
+
+- it: Role is not rendered when running cluster-wide
+  templates:
+  - templates/role/role.yaml
+  asserts:
+  - hasDocuments:
+      count: 0
+
+- it: ClusterRole lets GitHubAppInstallationSets manage RenovateJobs
+  templates:
+  - templates/clusterrole/clusterrole.yaml
+  asserts:
+  - contains:
+      path: rules
+      content:
+        apiGroups: ["renovate-operator.mogenius.com"]
+        resources: ["githubappinstallationsets", "githubappinstallationsets/status", "githubappinstallationsets/finalizers"]
+        verbs: ["get", "list", "watch", "update", "patch"]
+  - contains:
+      path: rules
+      content:
+        apiGroups: ["renovate-operator.mogenius.com"]
+        resources: ["renovatejobs", "renovatejobs/status", "renovatejobs/finalizers"]
+        verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
+
+- it: Role lets GitHubAppInstallationSets manage RenovateJobs
+  set:
+    rbac.ownNamespaceOnly: true
+  templates:
+  - templates/role/role.yaml
+  asserts:
+  - contains:
+      path: rules
+      content:
+        apiGroups: ["renovate-operator.mogenius.com"]
+        resources: ["githubappinstallationsets", "githubappinstallationsets/status", "githubappinstallationsets/finalizers"]
+        verbs: ["get", "list", "watch", "update", "patch"]
+  - contains:
+      path: rules
+      content:
+        apiGroups: ["renovate-operator.mogenius.com"]
+        resources: ["renovatejobs", "renovatejobs/status", "renovatejobs/finalizers"]
+        verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
+
+- it: ClusterRole grants leader election leases with a single replica
+  templates:
+  - templates/clusterrole/clusterrole.yaml
+  asserts:
+  - contains:
+      path: rules
+      content:
+        apiGroups: ["coordination.k8s.io"]
+        resources: ["leases"]
+        verbs: ["create", "get", "update"]
+
+- it: Role grants leader election leases with a single replica
+  set:
+    rbac.ownNamespaceOnly: true
+  templates:
+  - templates/role/role.yaml
+  asserts:
+  - contains:
+      path: rules
+      content:
+        apiGroups: ["coordination.k8s.io"]
+        resources: ["leases"]
+        verbs: ["create", "get", "update"]

@@ -1,0 +1,446 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "renovate-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  {{- with .Values.deployment.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.deployment.labels }}
+  labels:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  revisionHistoryLimit: {{ .Values.deployment.revisionHistoryLimit }}
+  selector:
+    matchLabels:
+      app: {{ include "renovate-operator.fullname" . }}
+  template:
+    metadata:
+      labels:
+        app: {{ include "renovate-operator.fullname" . }}
+        {{- with .Values.deployment.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.deployment.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "renovate-operator.serviceAccountName" . }}
+      {{- with include "renovate-operator.securityContext" (dict "context" .Values.securityContext.pod "openshift" .Values.openshift) }}
+      securityContext:
+        {{- . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.image.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: renovate-operator
+          image: {{ .Values.image.registry }}/{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--zap-log-level={{ .Values.logging.level }}"
+            - "--zap-encoder={{ .Values.logging.format }}"
+          {{- with include "renovate-operator.securityContext" (dict "context" .Values.securityContext.container "openshift" .Values.openshift) }}
+          securityContext:
+            {{- . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: JOB_TIMEOUT_SECONDS
+              value: {{ .Values.config.defaultJobActiveDeadlineSeconds | quote }}
+            - name: JOB_BACKOFF_LIMIT
+              value: {{ .Values.config.defaultJobBackoffLimit | quote }}
+            - name: DELETE_SUCCESSFUL_JOBS
+              value: {{ .Values.config.deleteSuccessfulJobs | quote }}
+            - name: JOB_TTL_SECONDS_AFTER_FINISHED
+              value: {{ .Values.config.jobTTLSecondsAfterFinished | quote }}
+            - name: OPENSHIFT
+              value: {{ .Values.openshift | default false | quote }}
+            - name: IMAGE_PULL_SECRETS
+              value: {{ .Values.image.imagePullSecrets | toJson | quote }}
+            - name: SERVER_PORT
+              value: "8081"
+            - name: HEALTH_PROBE_PORT
+              value: {{ .Values.probes.port | quote }}
+            {{- $basePath := include "renovate-operator.basePath" . }}
+            {{- if $basePath }}
+            - name: BASE_PATH
+              value: {{ $basePath | quote }}
+            {{- end }}
+            {{- if .Values.rbac.ownNamespaceOnly }}
+            - name: CLUSTER_TEMPLATES_ENABLED
+              value: "false"
+            {{- end }}
+            {{- if or .Values.rbac.ownNamespaceOnly .Values.rbac.watchNamespace }}
+            - name: WATCH_NAMESPACE
+              {{- if .Values.rbac.watchNamespace }}
+              value: {{ .Values.rbac.watchNamespace | quote }}
+              {{- else }}
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+              {{- end }}
+            {{- end }}
+            {{- if .Values.webhook.enabled }}
+            - name: WEBHOOK_SERVER_PORT
+              value: {{ .Values.webhook.port | quote }}
+            - name: WEBHOOK_SERVER_ENABLED
+              value: "true"
+            - name: WEBHOOK_SERVER_UNIFIED_HOST
+              value: {{ .Values.webhook.unifiedWebhookHost | quote }}
+            {{- if not (kindIs "invalid" .Values.webhook.triggerOnEvent) }}
+            - name: WEBHOOK_TRIGGER_ON_EVENT
+              value: {{ toJson .Values.webhook.triggerOnEvent | quote }}
+            {{- end }}
+            {{- $webhookBaseUrl := include "renovate-operator.webhookBaseUrl" . }}
+            {{- if $webhookBaseUrl }}
+            - name: WEBHOOK_BASE_URL
+              value: {{ $webhookBaseUrl | quote }}
+            {{- end }}
+            {{- end }}
+            - name: LEADER_ELECTION_ID
+              value: "{{ include "renovate-operator.fullname" . }}-leader"
+            {{- if .Values.auth.oidc.enabled }}
+            - name: OIDC_ISSUER_URL
+              value: {{ .Values.auth.oidc.issuerUrl | quote }}
+            - name: OIDC_CLIENT_ID
+              value: {{ .Values.auth.oidc.clientId | quote }}
+            {{- if .Values.auth.oidc.existingSecret }}
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.oidc.existingSecret }}
+                  key: {{ .Values.auth.oidc.secretKey | default "client-secret" }}
+            {{- else if not .Values.auth.oidc.pkceEnabled }}
+            {{- fail "auth.oidc.existingSecret is required when auth.oidc.pkceEnabled is false (a public client without a secret needs PKCE)" }}
+            {{- end }}
+            {{- if .Values.auth.oidc.sessionSecretKey }}
+            {{- if not .Values.auth.oidc.existingSecret }}
+            {{- fail "auth.oidc.sessionSecretKey requires auth.oidc.existingSecret" }}
+            {{- end }}
+            - name: OIDC_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.oidc.existingSecret }}
+                  key: {{ .Values.auth.oidc.sessionSecretKey }}
+            {{- end }}
+            {{- $oidcRedirectUrl := include "renovate-operator.authRedirectUrl" (dict "redirectUrl" .Values.auth.oidc.redirectUrl "redirectScheme" .Values.auth.oidc.redirectScheme "Values" .Values) }}
+            {{- if $oidcRedirectUrl }}
+            - name: OIDC_REDIRECT_URL
+              value: {{ $oidcRedirectUrl | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidc.insecureSkipVerify }}
+            - name: OIDC_INSECURE_SKIP_VERIFY
+              value: "true"
+            {{- end }}
+            {{- if .Values.auth.oidc.caCert.existingSecret }}
+            - name: OIDC_CA_CERT_PATH
+              value: {{ .Values.auth.oidc.caCert.mountPath | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidc.logoutUrl }}
+            - name: OIDC_LOGOUT_URL
+              value: {{ .Values.auth.oidc.logoutUrl | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidc.allowedGroupPrefix }}
+            - name: OIDC_ALLOWED_GROUP_PREFIX
+              value: {{ .Values.auth.oidc.allowedGroupPrefix | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidc.allowedGroupPattern }}
+            - name: OIDC_ALLOWED_GROUP_PATTERN
+              value: {{ .Values.auth.oidc.allowedGroupPattern | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidc.additionalScopes }}
+            - name: OIDC_ADDITIONAL_SCOPES
+              value: {{ .Values.auth.oidc.additionalScopes | join "," | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidc.fetchUserInfoGroups }}
+            - name: OIDC_FETCH_USERINFO_GROUPS
+              value: "true"
+            {{- end }}
+            {{- if .Values.auth.oidc.groupsClaim }}
+            - name: OIDC_GROUPS_CLAIM
+              value: {{ .Values.auth.oidc.groupsClaim | quote }}
+            {{- end }}
+            - name: OIDC_PKCE_ENABLED
+              value: {{ .Values.auth.oidc.pkceEnabled | toString | quote }}
+            {{- else if .Values.auth.github.enabled }}
+            - name: GITHUB_CLIENT_ID
+              value: {{ .Values.auth.github.clientId | quote }}
+            - name: GITHUB_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.github.existingSecret }}
+                  key: {{ .Values.auth.github.secretKey | default "client-secret" }}
+            {{- if .Values.auth.github.sessionSecretKey }}
+            - name: GITHUB_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.github.existingSecret }}
+                  key: {{ .Values.auth.github.sessionSecretKey }}
+            {{- end }}
+            {{- $githubRedirectUrl := include "renovate-operator.authRedirectUrl" (dict "redirectUrl" .Values.auth.github.redirectUrl "redirectScheme" .Values.auth.github.redirectScheme "Values" .Values) }}
+            {{- if $githubRedirectUrl }}
+            - name: GITHUB_REDIRECT_URL
+              value: {{ $githubRedirectUrl | quote }}
+            {{- end }}
+            - name: GITHUB_ORG_GROUPS
+              value: {{ .Values.auth.github.orgGroups | default false | quote }}
+            {{- end }}
+            {{- $ekv := .Values.externalKeyValueStore }}
+            {{- if or $ekv.host $ekv.existingSecret.name }}
+            {{- if and $ekv.existingSecret.name $ekv.existingSecret.urlKey }}
+            - name: VALKEY_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ekv.existingSecret.name }}
+                  key: {{ $ekv.existingSecret.urlKey }}
+            {{- else }}
+            {{- if and $ekv.existingSecret.name $ekv.existingSecret.hostKey }}
+            - name: VALKEY_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ekv.existingSecret.name }}
+                  key: {{ $ekv.existingSecret.hostKey }}
+            {{- else if $ekv.host }}
+            - name: VALKEY_HOST
+              value: {{ $ekv.host | quote }}
+            {{- end }}
+            {{- if and $ekv.existingSecret.name $ekv.existingSecret.portKey }}
+            - name: VALKEY_PORT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ekv.existingSecret.name }}
+                  key: {{ $ekv.existingSecret.portKey }}
+            {{- else if $ekv.port }}
+            - name: VALKEY_PORT
+              value: {{ $ekv.port | quote }}
+            {{- end }}
+            {{- if and $ekv.existingSecret.name $ekv.existingSecret.usernameKey }}
+            - name: VALKEY_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ekv.existingSecret.name }}
+                  key: {{ $ekv.existingSecret.usernameKey }}
+            {{- else if $ekv.username }}
+            - name: VALKEY_USERNAME
+              value: {{ $ekv.username | quote }}
+            {{- end }}
+            {{- if and $ekv.existingSecret.name $ekv.existingSecret.passwordKey }}
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ekv.existingSecret.name }}
+                  key: {{ $ekv.existingSecret.passwordKey }}
+            {{- end }}
+            {{- if $ekv.useTls }}
+            - name: VALKEY_TLS
+              value: "true"
+            {{- end }}
+            {{- if $ekv.cluster }}
+            - name: VALKEY_CLUSTER
+              value: "true"
+            {{- end }}
+            {{- end }}
+            {{- else if .Values.valkey.enabled }}
+            - name: VALKEY_HOST
+              value: "{{ .Release.Name }}-valkey"
+            - name: VALKEY_PORT
+              value: "6379"
+            {{- if .Values.valkey.auth.enabled }}
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.valkey.auth.usersExistingSecret | default (printf "%s-valkey-auth" .Release.Name) }}
+                  key: {{ .Values.valkey.auth.aclUsers.default.passwordKey | default "default-password" }}
+            {{- end }}
+            {{- end }}
+            {{- $valkeyConfigured := or $ekv.host $ekv.existingSecret.name .Values.valkey.enabled }}
+            {{- if and (eq .Values.auth.sessionStore "memory") (not $valkeyConfigured) (gt (int .Values.replicaCount) 1) }}
+            {{- fail "auth.sessionStore=memory does not share sessions across replicas; set replicaCount to 1 or configure Valkey" }}
+            {{- end }}
+            - name: SESSION_STORE
+              value: {{ .Values.auth.sessionStore | quote }}
+            - name: SESSION_DURATION
+              value: {{ .Values.auth.sessionDuration | quote }}
+            - name: VALKEY_FORWARD_CACHE_TO_JOBS
+              value: {{ .Values.config.forwardCacheToJobs | quote }}
+            - name: POLICY_ENABLED
+              value: {{ .Values.policy.enabled | quote }}
+            - name: POLICY_ALLOWED_HOSTS
+              value: {{ include "renovate-operator.policyAllowedHosts" . | quote }}
+            - name: POLICY_REQUIRE_SECRET_REF_OPT_IN
+              value: {{ .Values.policy.requireSecretRefOptIn | quote }}
+            - name: POLICY_ALLOWED_SERVICE_ACCOUNTS
+              value: {{ join "," .Values.policy.allowedServiceAccounts | quote }}
+            - name: POLICY_ALLOW_ROOT_USER
+              value: {{ .Values.policy.allowRootUser | quote }}
+            - name: POLICY_ALLOWED_IMAGES
+              value: {{ join "," .Values.policy.allowedImages | quote }}
+            - name: AUTHORIZATION_ENABLED
+              value: {{ dig "enabled" true .Values.authorization | quote }}
+            - name: AUTHORIZATION_SUSPEND_FROM_UI
+              value: {{ dig "suspendFromUI" false .Values.authorization | quote }}
+            {{- with .Values.authorization.defaults }}
+            {{- with .readerGroups }}
+            - name: AUTHORIZATION_DEFAULT_READER_GROUPS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .adminGroups }}
+            - name: AUTHORIZATION_DEFAULT_ADMIN_GROUPS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .readerUsers }}
+            - name: AUTHORIZATION_DEFAULT_READER_USERS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .adminUsers }}
+            - name: AUTHORIZATION_DEFAULT_ADMIN_USERS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            - name: AUTHORIZATION_DEFAULT_ANONYMOUS_READ
+              value: {{ .anonymousRead | default false | quote }}
+            - name: AUTHORIZATION_DEFAULT_ANONYMOUS_READ_LOGS
+              value: {{ .anonymousReadLogs | default false | quote }}
+            {{- end }}
+            - name: GLOBAL_PARALLELISM_LIMIT
+              value: {{ .Values.config.globalParallelismLimit | quote }}
+            - name: POD_LABEL_TEMPLATES
+              value: {{ .Values.config.podLabelTemplates | toJson | quote }}
+            - name: LOG_STORE_MODE
+              value: {{ .Values.config.logStorage.mode | quote }}
+            {{- if .Values.s3.bucket }}
+            - name: S3_BUCKET
+              value: {{ .Values.s3.bucket | quote }}
+            - name: S3_REGION
+              value: {{ .Values.s3.region | quote }}
+            - name: S3_ENDPOINT
+              value: {{ .Values.s3.endpoint | quote }}
+            - name: S3_FORCE_PATH_STYLE
+              value: {{ .Values.s3.forcePathStyle | quote }}
+            - name: S3_LOG_PREFIX
+              value: {{ .Values.s3.logPrefix | quote }}
+            - name: S3_LOG_OBJECT_TAGS
+              value: {{ .Values.s3.logObjectTags | default dict | toJson | quote }}
+            - name: S3_CACHE_PREFIX
+              value: {{ .Values.s3.cachePrefix | quote }}
+            - name: S3_FORWARD_CACHE_TO_JOBS
+              value: {{ .Values.config.forwardS3CacheToJobs | quote }}
+            {{- if .Values.s3.existingSecret }}
+            - name: S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.s3.existingSecret | quote }}
+                  key: {{ .Values.s3.accessKeyIdKey | default "access-key-id" | quote }}
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.s3.existingSecret | quote }}
+                  key: {{ .Values.s3.secretAccessKeyKey | default "secret-access-key" | quote }}
+            - name: S3_CREDENTIALS_SECRET_NAME
+              value: {{ .Values.s3.existingSecret | quote }}
+            - name: S3_ACCESS_KEY_ID_SECRET_KEY
+              value: {{ .Values.s3.accessKeyIdKey | default "access-key-id" | quote }}
+            - name: S3_SECRET_ACCESS_KEY_SECRET_KEY
+              value: {{ .Values.s3.secretAccessKeyKey | default "secret-access-key" | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.telemetry.enabled }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ required "telemetry.endpoint must be set when telemetry.enabled is true" .Values.telemetry.endpoint | quote }}
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: {{ .Values.telemetry.protocol | quote }}
+            {{- end }}
+            {{- if .Values.telemetry.forwardToJobs }}
+            - name: RENOVATE_FORWARD_OTEL
+              value: "true"
+            - name: RENOVATE_JOB_OTEL_ENDPOINT
+              value: {{ required "telemetry.forwardToJobs requires telemetry.jobEndpoint or telemetry.endpoint to be set" (default .Values.telemetry.endpoint .Values.telemetry.jobEndpoint) | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - containerPort: 8081
+              name: http
+              protocol: TCP
+            - containerPort: 8080
+              name: metrics
+              protocol: TCP
+            - containerPort: {{ .Values.probes.port }}
+              name: probes
+              protocol: TCP
+            {{- if .Values.webhook.enabled }}
+            - containerPort: {{ .Values.webhook.port }}
+              name: webhook
+              protocol: TCP
+            {{- end }}
+          {{- if .Values.probes.enabled }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probes
+            {{- with .Values.probes.liveness }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probes
+            {{- with .Values.probes.readiness }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- if or .Values.extraVolumeMounts (and .Values.auth.oidc.enabled .Values.auth.oidc.caCert.existingSecret) }}
+          volumeMounts:
+            {{- if and .Values.auth.oidc.enabled .Values.auth.oidc.caCert.existingSecret }}
+            - name: oidc-ca-cert
+              mountPath: {{ .Values.auth.oidc.caCert.mountPath | quote }}
+              subPath: {{ .Values.auth.oidc.caCert.key | default "ca.crt" | quote }}
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+      {{- if or .Values.extraVolumes (and .Values.auth.oidc.enabled .Values.auth.oidc.caCert.existingSecret) }}
+      volumes:
+        {{- if and .Values.auth.oidc.enabled .Values.auth.oidc.caCert.existingSecret }}
+        - name: oidc-ca-cert
+          secret:
+            secretName: {{ .Values.auth.oidc.caCert.existingSecret }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}

@@ -1,0 +1,23 @@
+apiVersion: v2
+name: renovate-operator
+description: Chart to deploy the renovate operator to your cluster
+type: application
+version: 7.1.0
+appVersion: 7.1.0
+# The CRD carries CEL validation rules (x-kubernetes-validations), which are GA from 1.29.
+kubeVersion: ">=1.29.0-0"
+home: https://mogenius.com
+icon: https://avatars.githubusercontent.com/u/92862356
+sources:
+  - https://github.com/mogenius/renovate-operator
+  - https://helm.mogenius.com/public
+  - oci://ghcr.io/mogenius/helm-charts/renovate-operator
+maintainers:
+  - email: lukas@mogenius.com
+    name: Lukas Hankeln @mogenius
+    url: https://mogenius.com
+dependencies:
+  - name: valkey
+    version: "1.1.0"
+    repository: https://valkey.io/valkey-helm/
+    condition: valkey.enabled
