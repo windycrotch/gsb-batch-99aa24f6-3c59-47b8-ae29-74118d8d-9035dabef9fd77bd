@@ -22,7 +22,9 @@ type Server interface {
 	Start() error
 
 	/**
-	 * Stop server and wait until it stop
+	 * Stop accepting new connections and gracefully drain
+	 * established ones. Returns immediately, shutdown
+	 * completes in background.
 	 */
 	Stop()
 

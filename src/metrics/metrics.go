@@ -19,7 +19,9 @@ const (
 )
 
 var (
-	metricsDisabled bool = false
+	// metrics are disabled until Start() is called with enabled config,
+	// so report functions are safe no-ops before initialization
+	metricsDisabled bool = true
 	log                  = logging.For("metrics")
 
 	buildInfo *prometheus.GaugeVec
@@ -162,6 +164,8 @@ func Start(cfg config.MetricsConfig) {
 		metricsDisabled = true
 		return
 	}
+
+	metricsDisabled = false
 
 	log.Info("Starting up Metrics server ", cfg.Bind)
 	defineMetrics()

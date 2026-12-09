@@ -119,11 +119,18 @@ func (cp *connPool) close() {
 func New(name string, cfg config.Server) (*Server, error) {
 
 	statsHandler := stats.NewHandler(name)
+
+	drainTimeout := scheduler.DEFAULT_DRAIN_TIMEOUT
+	if cfg.DrainTimeout != nil {
+		drainTimeout = utils.ParseDurationOrDefault(*cfg.DrainTimeout, scheduler.DEFAULT_DRAIN_TIMEOUT)
+	}
+
 	scheduler := &scheduler.Scheduler{
 		Balancer:     balance.New(nil, cfg.Balance),
 		Discovery:    discovery.New(cfg.Discovery.Kind, *cfg.Discovery),
 		Healthcheck:  healthcheck.New(cfg.Healthcheck.Kind, *cfg.Healthcheck),
 		StatsHandler: statsHandler,
+		DrainTimeout: drainTimeout,
 	}
 
 	server := &Server{
@@ -133,6 +140,10 @@ func New(name string, cfg config.Server) (*Server, error) {
 		stop:      make(chan bool),
 		sessions:  make(map[string]*session.Session),
 	}
+
+	// scheduler uses this callback to force-close sessions
+	// of backends whose drain timeout has exceeded
+	scheduler.OnBackendForceClose = server.forceCloseBackendSessions
 
 	/* Add access if needed */
 	if cfg.Access != nil {
@@ -185,8 +196,10 @@ func (this *Server) Start() error {
 
 				this.serverConn.Close()
 
-				this.scheduler.StatsHandler.Stop()
+				// gracefully drain all backend sessions first,
+				// then stop the stats handler
 				this.scheduler.Stop()
+				this.scheduler.StatsHandler.Stop()
 
 				this.mu.Lock()
 				for k, s := range this.sessions {
@@ -295,8 +308,29 @@ func (this *Server) cleanup() {
 		}
 
 	}
+}
 
-	this.scheduler.StatsHandler.Connections <- uint(len(this.sessions))
+/**
+ * Force-close all sessions to a backend target.
+ * Called by the scheduler when backend's drain timeout exceeds.
+ */
+func (this *Server) forceCloseBackendSessions(target core.Target) {
+
+	this.mu.Lock()
+	sessions := make([]*session.Session, 0)
+	for _, s := range this.sessions {
+		backend := s.Backend()
+		if backend.Target.EqualTo(target) {
+			sessions = append(sessions, s)
+		}
+	}
+	this.mu.Unlock()
+
+	log.Info("Force-closing ", len(sessions), " session(s) to drained backend ", target.Address())
+
+	for _, s := range sessions {
+		s.Close()
+	}
 }
 
 /**
@@ -375,8 +409,6 @@ func (this *Server) getOrCreateSession(cfg session.Config, clientAddr *net.UDPAd
 	}
 
 	this.sessions[key] = s
-
-	this.scheduler.StatsHandler.Connections <- uint(len(this.sessions))
 
 	return s, nil
 }

@@ -93,6 +93,11 @@ func initDefaults() {
 		defaults.BackendConnectionTimeout = new(string)
 		*defaults.BackendConnectionTimeout = "0"
 	}
+
+	if defaults.DrainTimeout == nil {
+		defaults.DrainTimeout = new(string)
+		*defaults.DrainTimeout = "30s"
+	}
 }
 
 func initConfigGlobals(cfg *config.Config) {
@@ -579,6 +584,15 @@ func prepareConfig(name string, server config.Server, defaults config.Connection
 	if server.BackendConnectionTimeout == nil {
 		server.BackendConnectionTimeout = new(string)
 		*server.BackendConnectionTimeout = *defaults.BackendConnectionTimeout
+	}
+
+	if server.DrainTimeout == nil {
+		server.DrainTimeout = new(string)
+		*server.DrainTimeout = *defaults.DrainTimeout
+	}
+
+	if _, err := time.ParseDuration(*server.DrainTimeout); err != nil {
+		return config.Server{}, errors.New("drain_timeout parsing error: " + err.Error())
 	}
 
 	return server, nil

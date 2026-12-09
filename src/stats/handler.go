@@ -8,6 +8,7 @@ package stats
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/core"
@@ -19,6 +20,19 @@ const (
 	/* Stats update interval */
 	INTERVAL = 2 * time.Second
 )
+
+/**
+ * ConnectionsCount is a snapshot of server's
+ * active and total (cumulative) proxied connections
+ */
+type ConnectionsCount struct {
+
+	/* Current active (alive) proxied connections */
+	Active uint
+
+	/* Cumulative count of successfully established backend connections */
+	Total uint64
+}
 
 /**
  * Handler processess data from server
@@ -35,14 +49,15 @@ type Handler struct {
 
 	/* Current stats */
 	latestStats Stats
+	mu          sync.RWMutex
 
 	/* ----- channels ----- */
 
 	/* Server traffic data */
 	Traffic chan core.ReadWriteCount
 
-	/* Server current connections count */
-	Connections chan uint
+	/* Server connections count updates */
+	Connections chan ConnectionsCount
 
 	/* Current backends pool */
 	Backends chan []core.Backend
@@ -64,7 +79,7 @@ func NewHandler(name string) *Handler {
 		Name:        name,
 		ServerStats: make(chan counters.BandwidthStats, 1),
 		Traffic:     make(chan core.ReadWriteCount),
-		Connections: make(chan uint),
+		Connections: make(chan ConnectionsCount),
 		Backends:    make(chan []core.Backend),
 		stopChan:    make(chan bool),
 		latestStats: Stats{
@@ -84,6 +99,15 @@ func NewHandler(name string) *Handler {
 	Store.Unlock()
 
 	return handler
+}
+
+/**
+ * Returns latest snapshot of server stats
+ */
+func (this *Handler) GetStats() Stats {
+	this.mu.RLock()
+	defer this.mu.RUnlock()
+	return this.latestStats
 }
 
 /**
@@ -117,22 +141,29 @@ func (this *Handler) Start() {
 
 			/* New server stats available */
 			case b := <-this.ServerStats:
+				this.mu.Lock()
 				this.latestStats.RxTotal = b.RxTotal
 				this.latestStats.TxTotal = b.TxTotal
 				this.latestStats.RxSecond = b.RxSecond
 				this.latestStats.TxSecond = b.TxSecond
+				this.mu.Unlock()
 
 				metrics.ReportHandleStatsChange(fmt.Sprintf("%s", this.Name), b)
 
 			/* New server backends with stats available */
 			case backends := <-this.Backends:
+				this.mu.Lock()
 				this.latestStats.Backends = backends
+				this.mu.Unlock()
 
 			/* New sever connections count available */
 			case connections := <-this.Connections:
-				this.latestStats.ActiveConnections = connections
+				this.mu.Lock()
+				this.latestStats.ActiveConnections = connections.Active
+				this.latestStats.TotalConnections = connections.Total
+				this.mu.Unlock()
 
-				metrics.ReportHandleConnectionsChange(fmt.Sprintf("%s", this.Name), connections)
+				metrics.ReportHandleConnectionsChange(fmt.Sprintf("%s", this.Name), connections.Active)
 
 			/* New traffic stats available */
 			case rwc := <-this.Traffic:

@@ -9,6 +9,7 @@ package tcp
 import (
 	"crypto/tls"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/balance"
@@ -47,8 +48,15 @@ type Server struct {
 	/* Current clients connection */
 	clients map[string]net.Conn
 
+	/* Alive client connections grouped by backend target */
+	backendConns   map[core.Target]map[net.Conn]struct{}
+	backendConnsMu sync.Mutex
+
 	/* Stats handler */
 	statsHandler *stats.Handler
+
+	/* Indicates server is stopping and no new connections are accepted */
+	stopping bool
 
 	/* ----- channels ----- */
 
@@ -60,6 +68,12 @@ type Server struct {
 
 	/* Stop channel */
 	stop chan bool
+
+	/* Channel indicating graceful shutdown has finished */
+	finishStop chan bool
+
+	/* Closed when server loop has fully stopped */
+	done chan struct{}
 
 	/* Tls config used to connect to backends */
 	backendsTlsConfg *tls.Config
@@ -86,22 +100,35 @@ func New(name string, cfg config.Server) (*Server, error) {
 	var err error = nil
 	statsHandler := stats.NewHandler(name)
 
+	drainTimeout := scheduler.DEFAULT_DRAIN_TIMEOUT
+	if cfg.DrainTimeout != nil {
+		drainTimeout = utils.ParseDurationOrDefault(*cfg.DrainTimeout, scheduler.DEFAULT_DRAIN_TIMEOUT)
+	}
+
 	// Create server
 	server := &Server{
 		name:         name,
 		cfg:          cfg,
-		stop:         make(chan bool),
+		stop:         make(chan bool, 1),
+		finishStop:   make(chan bool, 1),
+		done:         make(chan struct{}),
 		disconnect:   make(chan net.Conn),
 		connect:      make(chan *core.TcpContext),
 		clients:      make(map[string]net.Conn),
+		backendConns: make(map[core.Target]map[net.Conn]struct{}),
 		statsHandler: statsHandler,
 		scheduler: scheduler.Scheduler{
 			Balancer:     balance.New(cfg.Sni, cfg.Balance),
 			Discovery:    discovery.New(cfg.Discovery.Kind, *cfg.Discovery),
 			Healthcheck:  healthcheck.New(cfg.Healthcheck.Kind, *cfg.Healthcheck),
 			StatsHandler: statsHandler,
+			DrainTimeout: drainTimeout,
 		},
 	}
+
+	// scheduler uses this callback to force-close connections
+	// of backends whose drain timeout has exceeded
+	server.scheduler.OnBackendForceClose = server.forceCloseBackendConnections
 
 	/* Add access if needed */
 	if cfg.Access != nil {
@@ -152,15 +179,28 @@ func (this *Server) Start() error {
 				this.HandleClientConnect(ctx)
 
 			case <-this.stop:
-				this.scheduler.Stop()
-				this.statsHandler.Stop()
+				if this.stopping {
+					continue
+				}
+				// Stop accepting new connections and let the
+				// scheduler gracefully drain established ones
+				this.stopping = true
 				if this.listener != nil {
 					this.listener.Close()
-					for _, conn := range this.clients {
-						conn.Close()
-					}
+				}
+				go func() {
+					this.scheduler.Stop()
+					this.statsHandler.Stop()
+					this.finishStop <- true
+				}()
+
+			case <-this.finishStop:
+				// graceful shutdown finished, drop anything left
+				for _, conn := range this.clients {
+					conn.Close()
 				}
 				this.clients = make(map[string]net.Conn)
+				close(this.done)
 				return
 			}
 		}
@@ -187,7 +227,6 @@ func (this *Server) Start() error {
 func (this *Server) HandleClientDisconnect(client net.Conn) {
 	client.Close()
 	delete(this.clients, client.RemoteAddr().String())
-	this.statsHandler.Connections <- uint(len(this.clients))
 }
 
 /**
@@ -197,6 +236,12 @@ func (this *Server) HandleClientConnect(ctx *core.TcpContext) {
 	client := ctx.Conn
 	log := logging.For("server")
 
+	// server is stopping, reject new connections fast
+	if this.stopping {
+		client.Close()
+		return
+	}
+
 	if *this.cfg.MaxConnections != 0 && len(this.clients) >= *this.cfg.MaxConnections {
 		log.Warn("Too many connections to ", this.cfg.Bind)
 		client.Close()
@@ -204,22 +249,81 @@ func (this *Server) HandleClientConnect(ctx *core.TcpContext) {
 	}
 
 	this.clients[client.RemoteAddr().String()] = client
-	this.statsHandler.Connections <- uint(len(this.clients))
 	go func() {
 		this.handle(ctx)
-		this.disconnect <- client
+		select {
+		case this.disconnect <- client:
+		case <-this.done:
+			client.Close()
+		}
 	}()
 }
 
 /**
- * Stop, dropping all connections
+ * Stop accepting new connections and gracefully drain
+ * established ones. Returns immediately, shutdown completes
+ * in background.
  */
 func (this *Server) Stop() {
 
 	log := logging.For("server.Listen")
 	log.Info("Stopping ", this.name)
 
-	this.stop <- true
+	select {
+	case this.stop <- true:
+	default:
+	}
+}
+
+/**
+ * Track alive connection to a backend target
+ */
+func (this *Server) trackBackendConn(target core.Target, conn net.Conn) {
+	this.backendConnsMu.Lock()
+	defer this.backendConnsMu.Unlock()
+
+	if this.backendConns[target] == nil {
+		this.backendConns[target] = make(map[net.Conn]struct{})
+	}
+	this.backendConns[target][conn] = struct{}{}
+}
+
+/**
+ * Untrack connection to a backend target
+ */
+func (this *Server) untrackBackendConn(target core.Target, conn net.Conn) {
+	this.backendConnsMu.Lock()
+	defer this.backendConnsMu.Unlock()
+
+	conns, ok := this.backendConns[target]
+	if !ok {
+		return
+	}
+
+	delete(conns, conn)
+	if len(conns) == 0 {
+		delete(this.backendConns, target)
+	}
+}
+
+/**
+ * Force-close all alive connections to a backend target.
+ * Called by the scheduler when backend's drain timeout exceeds.
+ */
+func (this *Server) forceCloseBackendConnections(target core.Target) {
+
+	this.backendConnsMu.Lock()
+	conns := make([]net.Conn, 0, len(this.backendConns[target]))
+	for conn := range this.backendConns[target] {
+		conns = append(conns, conn)
+	}
+	this.backendConnsMu.Unlock()
+
+	logging.For("server").Info("Force-closing ", len(conns), " connection(s) to drained backend ", target.Address())
+
+	for _, conn := range conns {
+		conn.Close()
+	}
 }
 
 func (this *Server) wrap(conn net.Conn, sniEnabled bool) {
@@ -245,9 +349,13 @@ func (this *Server) wrap(conn net.Conn, sniEnabled bool) {
 		conn = tls.Server(conn, this.tlsConfig)
 	}
 
-	this.connect <- &core.TcpContext{
-		hostname,
-		conn,
+	select {
+	case this.connect <- &core.TcpContext{
+		Hostname: hostname,
+		Conn:     conn,
+	}:
+	case <-this.done:
+		conn.Close()
 	}
 
 }
@@ -329,7 +437,11 @@ func (this *Server) handle(ctx *core.TcpContext) {
 		return
 	}
 	this.scheduler.IncrementConnection(*backend)
-	defer this.scheduler.DecrementConnection(*backend)
+	this.trackBackendConn(backend.Target, clientConn)
+	defer func() {
+		this.untrackBackendConn(backend.Target, clientConn)
+		this.scheduler.DecrementConnection(*backend)
+	}()
 
 	/* Send proxy protocol header if configured */
 	if this.cfg.ProxyProtocol != nil {

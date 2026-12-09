@@ -55,6 +55,7 @@ max_connections = 0              # Maximum simultaneous connections to the serve
 client_idle_timeout = "0"        # Client inactivity duration before forced connection drop
 backend_idle_timeout = "0"       # Backend inactivity duration before forced connection drop
 backend_connection_timeout = "0" # Backend connection timeout (ignored in udp)
+drain_timeout = "30s"            # Max time to wait for connections of a removed backend to finish before force-closing them
 
 #
 ## Acme (letsencrypt) configuration.

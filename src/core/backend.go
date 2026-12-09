@@ -29,6 +29,7 @@ type Backend struct {
 type BackendStats struct {
 	Live               bool   `json:"live"`
 	Discovered         bool   `json:"discovered"`
+	Draining           bool   `json:"draining"`
 	TotalConnections   int64  `json:"total_connections"`
 	ActiveConnections  uint   `json:"active_connections"`
 	RefusedConnections uint64 `json:"refused_connections"`

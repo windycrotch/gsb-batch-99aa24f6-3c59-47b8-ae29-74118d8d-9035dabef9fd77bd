@@ -18,6 +18,9 @@ type Stats struct {
 	/* Current active client connections */
 	ActiveConnections uint `json:"active_connections"`
 
+	/* Total successfully established backend connections (cumulative, monotonic) */
+	TotalConnections uint64 `json:"total_connections"`
+
 	/* Total received bytes from backend */
 	RxTotal uint64 `json:"rx_total"`
 

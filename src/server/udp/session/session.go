@@ -225,6 +225,13 @@ func (s *Session) IsDone() bool {
 	return atomic.LoadUint32(&s.stopped) == 1
 }
 
+/**
+ * Returns backend this session is connected to
+ */
+func (s *Session) Backend() core.Backend {
+	return s.backend
+}
+
 func (s *Session) Close() {
 	select {
 	case s.stopC <- struct{}{}:
