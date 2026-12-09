@@ -1,0 +1,26 @@
+# -*- coding: utf-8 -*-
+
+[package]
+name = "letmein-fwproto"
+description = "Authenticated port knocking - Firewall backend communication protocol"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+readme = "README.md"
+categories = { workspace = true }
+keywords = { workspace = true }
+
+[dependencies]
+anyhow = { workspace = true }
+letmein-conf = { workspace = true }
+letmein-proto = { workspace = true }
+tokio = { workspace = true, features = [ "net" ] }
+
+[lints]
+workspace = true
+
+# vim: ts=4 sw=4 expandtab

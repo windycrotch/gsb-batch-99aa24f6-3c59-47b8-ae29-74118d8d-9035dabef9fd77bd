@@ -1,0 +1,91 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env: 
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  MIRIFLAGS: -Zmiri-disable-isolation
+
+jobs:
+  main:
+    name: Main
+    strategy:
+      matrix:
+        toolchain:
+          - name: msrv
+            version: 1.88
+          - name: stable
+            version: stable
+          - name: nightly
+            version: nightly
+        os:
+          - name: linux
+            version: ubuntu-latest
+          - name: windows
+            version: windows-latest
+          - name: macos
+            version: macos-latest
+    runs-on: ${{ matrix.os.version }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache Rust
+        uses: actions/cache@v6
+        with:
+          path: ~/.rustup
+          key: rustup-${{ matrix.os.version }}-${{ matrix.toolchain.version }}
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo
+          key: cargo-${{ matrix.os.version }}-${{ matrix.toolchain.version }}
+
+      # Install toolchain
+      - run: rustup update ${{ matrix.toolchain.version }}
+      - run: rustup default ${{ matrix.toolchain.version }}
+      - if: matrix.os.name == 'linux' && matrix.toolchain.name == 'stable'
+        run: rustup component add clippy
+      - if: matrix.os.name == 'linux' && matrix.toolchain.name == 'nightly'
+        run: rustup component add rust-src miri
+
+      # Build
+      - if: matrix.os.name == 'linux'
+        run: |
+          ./build.sh --debug
+          cargo build
+          cargo build --package letmein-systemd --no-default-features
+          cargo build --package letmein-systemd --no-default-features --features udp
+          cargo build --package letmein-systemd --no-default-features --features tcp
+          cargo build --package letmein-systemd --no-default-features --features unix
+      - if: matrix.os.name != 'linux'
+        run: |
+          cargo build --package letmein --no-default-features --features cli,libc-resolver
+          cargo build --package letmein
+
+      # Check source code formatting
+      - name: Check source code formatting
+        if: matrix.toolchain.name == 'stable'
+        run: cargo fmt --all --check
+
+      # Run tests on Linux
+      - if: matrix.os.name == 'linux' && matrix.toolchain.name == 'stable'
+        run: sh ./tests/run-tests.sh
+      - if: matrix.os.name == 'linux' && matrix.toolchain.name != 'stable'
+        run: sh ./tests/run-tests.sh --no-clippy
+      - if: matrix.os.name == 'linux' && matrix.toolchain.name == 'nightly'
+        run: cargo miri test
+
+      # Run tests on non-Linux
+      - if: matrix.os.name != 'linux'
+        run: cargo test --package letmein
+      - if: matrix.os.name != 'linux'
+        run: cargo test --package letmein-conf
+      - if: matrix.os.name != 'linux'
+        run: cargo test --package letmein-proto
+
+# vim: ts=2 sw=2 expandtab
