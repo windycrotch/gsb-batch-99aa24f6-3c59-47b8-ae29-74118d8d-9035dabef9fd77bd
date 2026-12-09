@@ -1,0 +1,263 @@
+schema_version: 3
+profiles:
+  none:
+    options: []
+    reasoning_history: omit
+  minicpm5_2b:
+    reasoning_history: preserve
+    options:
+      - id: 'off'
+        label: 'Off'
+        mode: 'off'
+      - id: 'on'
+        label: 'On'
+        mode: 'on'
+    template_parameters:
+      thinking_toggle: enable_thinking
+  qwen3_5:
+    reasoning_history: latest
+    options:
+      - id: 'off'
+        label: 'Off'
+        mode: 'off'
+      - id: 'on'
+        label: 'On'
+        mode: 'on'
+    template_parameters:
+      thinking_toggle: enable_thinking
+  qwen3_6:
+    reasoning_history: latest
+    options:
+      - id: 'off'
+        label: 'Off'
+        mode: 'off'
+      - id: 'on'
+        label: 'On'
+        mode: 'on'
+    template_parameters:
+      thinking_toggle: enable_thinking
+  qwen3_8:
+    reasoning_history: preserve
+    options:
+      - id: 'off'
+        label: 'Off'
+        mode: 'off'
+      - id: low
+        label: Low
+        mode: effort
+        effort: low
+      - id: medium
+        label: Medium
+        mode: effort
+        effort: medium
+      - id: high
+        label: High
+        mode: effort
+        effort: xhigh
+    template_parameters:
+      thinking_toggle: enable_thinking
+  qwen3_8_thinking_only:
+    reasoning_history: preserve
+    options:
+      - id: low
+        label: Low
+        mode: effort
+        effort: low
+      - id: medium
+        label: Medium
+        mode: effort
+        effort: medium
+      - id: high
+        label: High
+        mode: effort
+        effort: xhigh
+    template_parameters:
+      thinking_toggle: enable_thinking
+  qwen4:
+    reasoning_history: preserve
+    options:
+      - id: 'off'
+        label: 'Off'
+        mode: 'off'
+      - id: low
+        label: Low
+        mode: effort
+        effort: low
+      - id: medium
+        label: Medium
+        mode: effort
+        effort: high
+      - id: high
+        label: High
+        mode: effort
+        effort: xhigh
+    template_parameters:
+      thinking_toggle: enable_thinking
+  gpt_oss:
+    reasoning_history: latest
+    options:
+      - id: low
+        label: Low
+        mode: effort
+        effort: low
+      - id: medium
+        label: Medium
+        mode: effort
+        effort: medium
+      - id: high
+        label: High
+        mode: effort
+        effort: high
+  gemma4:
+    reasoning_history: latest
+    options:
+      - id: 'off'
+        label: 'Off'
+        mode: 'off'
+      - id: 'on'
+        label: 'On'
+        mode: 'on'
+  deepseek_v4:
+    reasoning_history: preserve
+    options:
+      - id: 'off'
+        label: 'Off'
+        mode: 'off'
+      - id: high
+        label: High
+        mode: effort
+        effort: high
+      - id: max
+        label: Max
+        mode: effort
+        effort: max
+  deepseek_v4_1:
+    reasoning_history: preserve
+    options:
+      - id: 'off'
+        label: 'Off'
+        mode: 'off'
+      - id: low
+        label: Low
+        mode: effort
+        effort: low
+      - id: high
+        label: High
+        mode: effort
+        effort: high
+      - id: max
+        label: Max
+        mode: effort
+        effort: max
+  glm5_3:
+    reasoning_history: preserve
+    options:
+      - id: low
+        label: Low
+        mode: effort
+        effort: low
+      - id: high
+        label: High
+        mode: effort
+        effort: high
+      - id: max
+        label: Max
+        mode: effort
+        effort: max
+  kimi_k2_6:
+    reasoning_history: latest
+    template_parameters:
+      thinking_toggle: thinking
+    options:
+      - id: 'off'
+        label: 'Off'
+        mode: 'off'
+      - id: 'on'
+        label: 'On'
+        mode: 'on'
+  kimi_k2_7_code:
+    reasoning_history: preserve
+    template_parameters:
+      thinking_toggle: null
+    options: []
+  kimi_k3:
+    reasoning_history: preserve
+    template_parameters:
+      thinking_toggle: null
+    options:
+      - id: low
+        label: Low
+        mode: effort
+        effort: low
+      - id: high
+        label: High
+        mode: effort
+        effort: high
+      - id: max
+        label: Max
+        mode: effort
+        effort: max
+  minimax_m2_7:
+    reasoning_history: latest
+    template_parameters:
+      thinking_toggle: null
+    options: []
+  minimax_m3_1_flash:
+    reasoning_history: preserve
+    template_parameters:
+      thinking_toggle: null
+    options:
+      - id: low
+        label: Low
+        mode: effort
+        effort: low
+      - id: medium
+        label: Medium
+        mode: effort
+        effort: medium
+      - id: high
+        label: High
+        mode: effort
+        effort: high
+      - id: xhigh
+        label: Extra high
+        mode: effort
+        effort: xhigh
+      - id: max
+        label: Max
+        mode: effort
+        effort: max
+  step3_7_flash:
+    reasoning_history: latest
+    template_parameters:
+      thinking_toggle: null
+    options:
+      - id: low
+        label: Low
+        mode: effort
+        effort: low
+      - id: medium
+        label: Medium
+        mode: effort
+        effort: medium
+      - id: high
+        label: High
+        mode: effort
+        effort: high
+  step5_preview:
+    reasoning_history: preserve
+    template_parameters:
+      thinking_toggle: null
+    options:
+      - id: low
+        label: Low
+        mode: effort
+        effort: low
+      - id: medium
+        label: Medium
+        mode: effort
+        effort: medium
+      - id: high
+        label: High
+        mode: effort
+        effort: high

@@ -1,0 +1,62 @@
+{
+  "events": [
+    "start",
+    "tool_start",
+    "tool_end",
+    "round",
+    "token",
+    "token",
+    "done"
+  ],
+  "frames": "event: start\ndata: {\"generation_id\":\"06GTMNSKBBXTZZ0X0TKBEW1RQR\",\"message_id\":\"06GTMNSKBBXTZZ0X0TKBEW1RR0\",\"conversation_id\":\"06GTMNSKAHF97YCC41NBT69GTW\",\"round\":0}\n\nevent: tool_start\ndata: {\"call_id\":\"06GTMNSKBXRXSJHGDCVNG2NQ74\",\"message_id\":\"06GTMNSKBBXTZZ0X0TKBEW1RR0\",\"tool\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"kyoto\\\"}\",\"status_only\":true}\n\nevent: tool_end\ndata: {\"call_id\":\"06GTMNSKBXRXSJHGDCVNG2NQ74\",\"message_id\":\"06GTMNSKBBXTZZ0X0TKBEW1RR0\",\"tool\":\"web_search\",\"status\":\"ok\",\"summary\":\"Searched — 3 result(s)\",\"data\":[\"https://example.com/a\"]}\n\nevent: round\ndata: {\"generation_id\":\"06GTMNSKBBXTZZ0X0TKBEW1RQR\",\"message_id\":\"06GTMNSKF0GDEKV4BBFXE4EHYM\",\"round\":2}\n\nevent: token\ndata: {\"t\":\"Kyoto \"}\n\nevent: token\ndata: {\"t\":\"in autumn.\"}\n\nevent: done\ndata: {\"generation_id\":\"06GTMNSKBBXTZZ0X0TKBEW1RQR\",\"status\":\"complete\",\"rounds\":[{\"message_id\":\"06GTMNSKBBXTZZ0X0TKBEW1RR0\",\"status\":\"complete\"},{\"message_id\":\"06GTMNSKF0GDEKV4BBFXE4EHYM\",\"status\":\"complete\",\"completion_tokens\":4}],\"usage_tokens\":4}\n\n",
+  "messages": {
+    "items": [
+      {
+        "id": "06GTMNSKBBXTZZ0X0TKBEW1RQW",
+        "role": "user",
+        "content": "search kyoto",
+        "status": "complete",
+        "status_note": "",
+        "generation_id": "",
+        "tool_calls": null
+      },
+      {
+        "id": "06GTMNSKBBXTZZ0X0TKBEW1RR0",
+        "role": "assistant",
+        "content": "",
+        "status": "complete",
+        "status_note": "",
+        "generation_id": "06GTMNSKBBXTZZ0X0TKBEW1RQR",
+        "tool_calls": [
+          {
+            "id": "06GTMNSKBXRXSJHGDCVNG2NQ74",
+            "tool": "web_search",
+            "status": "ok",
+            "display": "{\"summary\":\"Searched — 3 result(s)\",\"data\":[\"https://example.com/a\"]}"
+          }
+        ]
+      },
+      {
+        "id": "06GTMNSKF0GDEKV4BBFXE4EHYM",
+        "role": "assistant",
+        "content": "Kyoto in autumn.",
+        "status": "complete",
+        "status_note": "",
+        "generation_id": "06GTMNSKBBXTZZ0X0TKBEW1RQR",
+        "tool_calls": null
+      }
+    ]
+  },
+  "generation_id": "06GTMNSKBBXTZZ0X0TKBEW1RQR",
+  "rounds": [
+    {
+      "message_id": "06GTMNSKBBXTZZ0X0TKBEW1RR0",
+      "status": "complete"
+    },
+    {
+      "completion_tokens": 4,
+      "message_id": "06GTMNSKF0GDEKV4BBFXE4EHYM",
+      "status": "complete"
+    }
+  ]
+}

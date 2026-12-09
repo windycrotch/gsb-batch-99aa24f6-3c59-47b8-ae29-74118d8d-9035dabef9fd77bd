@@ -1,0 +1,43 @@
+# §9.15 release gates, run automatically on every push (spec NFR:
+# "govulncheck + gosec clean as release gates"). The bubblewrap jail tests
+# t.Skip on runners without bwrap/user namespaces; full jail coverage
+# remains on the operator box.
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 26.14.0
+      - run: go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+      # v1.10.0 fails package loading for Go 1.27 standard-library syntax.
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+      - run: make check
+
+  # C7 Stage 6: the real-browser equivalence suite in its own job — the only
+  # step that needs a browser. Dev-only Playwright (web/test/browser), never
+  # a runtime dependency (spec §10).
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 26.14.0
+      - name: Install Playwright + Chromium (dev-only test toolchain)
+        working-directory: web/test/browser
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - run: make test-browser

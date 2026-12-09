@@ -1,0 +1,18 @@
+# Build output
+/bin/
+/dist/
+
+# Browser test dependencies
+node_modules/
+
+# Personal local files (dev + scan configs, secrets, dev runtime data) —
+# never tracked
+/local-only/
+
+# Runtime logs (server logging.file), editor/OS noise
+*.log
+*.swp
+.DS_Store
+
+# curl cookie jars
+*.cookiejar

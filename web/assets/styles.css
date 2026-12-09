@@ -1,0 +1,1495 @@
+/* Mullsmith — mobile-first responsive styles (spec §10.1).
+   Bands: phone <640 implicit, drawer <1024, desktop grid ≥1024,
+   readability cap ~72ch always, app max 1800px. */
+
+:root {
+  --bg: #f7f8fa;
+  --bg-raised: #ffffff;
+  --bg-sunken: #eceef2;
+  --bg-sidebar: #f0f2f6;
+  --fg: #1a1d23;
+  --fg-muted: #656d7b;
+  --accent: #3b6cf5;
+  --accent-press: #2f57c4;
+  --accent-ink: #ffffff;
+  --danger: #c62f2f;
+  --border: #dfe3eb;
+  --bubble-user: #eaf0ff;
+  --bubble-assistant: #ffffff;
+  --shadow: 0 2px 8px rgba(15, 20, 30, 0.05);
+  --radius: 12px;
+  --thread-max: 72ch;
+  --tap: 44px;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg: #14161b;
+  --bg-raised: #1e2128;
+  --bg-sunken: #0e1013;
+  --bg-sidebar: #191c23;
+  --fg: #e7eaf0;
+  --fg-muted: #99a1af;
+  --accent: #6c8cff;
+  --accent-press: #6180f0;
+  --accent-ink: #10182d;
+  --danger: #e06060;
+  --border: #333843;
+  --bubble-user: #26324b;
+  --bubble-assistant: #1e2128;
+  --shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #14161b;
+    --bg-raised: #1e2128;
+    --bg-sunken: #0e1013;
+    --bg-sidebar: #191c23;
+    --fg: #e7eaf0;
+    --fg-muted: #99a1af;
+    --accent: #6c8cff;
+    --accent-press: #6180f0;
+    --accent-ink: #10182d;
+    --danger: #e06060;
+    --border: #333843;
+    --bubble-user: #26324b;
+    --bubble-assistant: #1e2128;
+    --shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+    color-scheme: dark;
+  }
+}
+
+* { box-sizing: border-box; }
+
+/* The `hidden` attribute must beat every display rule above it (the auth and
+   chat views set display via higher-specificity selectors). */
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+}
+
+body {
+  font: clamp(15px, 0.6vw + 13px, 17px)/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.muted { color: var(--fg-muted); }
+
+/* ---------- shared controls ---------- */
+
+.btn {
+  min-height: var(--tap);
+  padding: 0.4rem 1rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--fg);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+}
+.btn:active { transform: translateY(1px); }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.btn.primary:active:not(:disabled) { background: var(--accent-press); }
+.btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.btn.ghost { background: transparent; }
+@media (hover: hover) {
+  .btn:not(:disabled):hover { background: var(--bg-sunken); }
+  .btn.primary:not(:disabled):hover { background: var(--accent-press); border-color: var(--accent-press); }
+  .btn.danger:not(:disabled):hover { background: color-mix(in srgb, var(--danger) 88%, black); }
+}
+.btn.wide { width: 100%; }
+.btn svg { width: 1.1em; height: 1.1em; }
+
+.icon-btn {
+  min-width: var(--tap);
+  min-height: var(--tap);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.icon-btn:hover, .icon-btn:focus-visible { background: var(--bg-sunken); }
+.icon-btn svg { width: 22px; height: 22px; }
+.icon-btn.tiny { min-width: 36px; min-height: 36px; }
+.icon-btn.tiny svg { width: 17px; height: 17px; }
+
+input, textarea, select {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.55rem 0.7rem;
+  width: 100%;
+}
+input:focus, textarea:focus, select:focus { border-color: var(--accent); outline: none; }
+input:focus-visible, textarea:focus-visible, select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+textarea::placeholder, input::placeholder { color: var(--fg-muted); opacity: 1; }
+
+label { display: block; margin: 0.8rem 0 0.25rem; font-weight: 600; }
+
+/* ---------- views ---------- */
+
+.view[hidden] { display: none; }
+
+/* ---------- auth ---------- */
+
+#view-auth {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+}
+
+.auth-card {
+  width: min(400px, 100%);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 1.6);
+  box-shadow: var(--shadow);
+  padding: clamp(1.2rem, 4vw, 2rem);
+}
+
+.auth-card .brand { margin: 0 0 0.2rem; font-size: 1.6rem; }
+.auth-mode { color: var(--fg-muted); margin: 0.2rem 0 0.6rem; }
+.auth-card h2 { margin: 0.8rem 0 0.2rem; font-size: 1.15rem; }
+.form-error {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+  border-radius: var(--radius);
+  padding: 0.5rem 0.7rem;
+}
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 400;
+  margin-top: 1rem;
+}
+.checkbox-row input { width: auto; }
+.auth-card .btn.primary { margin-top: 1.2rem; width: 100%; }
+.switch-line { margin: 1rem 0 0; color: var(--fg-muted); }
+.switch-line a { color: var(--accent); }
+
+/* ---------- chat shell ---------- */
+
+#view-chat {
+  height: 100dvh;
+  display: grid;
+  grid-template-columns: 1fr;
+  grid-template-rows: auto 1fr;
+  grid-template-areas: "topbar" "main";
+}
+
+.topbar {
+  grid-area: topbar;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.6rem clamp(0.75rem, 2vw, 1.25rem);
+  padding-top: calc(0.6rem + env(safe-area-inset-top));
+  background: var(--bg);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  min-width: 0; /* grid items default to min-width:auto: the nowrap topbar
+                   children used to stretch the whole app past 320 px (§10.1) */
+}
+.topbar .icon-btn { color: var(--fg-muted); }
+.topbar .icon-btn svg { width: 20px; height: 20px; }
+#btn-menu svg { width: 26px; height: 26px; }
+.topbar .icon-btn:hover, .topbar .icon-btn:focus-visible { color: var(--fg); }
+.topbar-title { display: none; }
+.model-picker {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  width: auto;
+  min-width: 0;
+  min-height: var(--tap);
+  max-width: 34vw;
+  padding: 0.35rem 0.6rem;
+  font-size: 0.88em;
+  background: var(--bg-raised);
+  border-color: color-mix(in srgb, var(--border) 75%, transparent);
+}
+.model-picker:focus { border-color: var(--accent); }
+
+/* sidebar: slide-over drawer on phone/tablet (<1024) */
+
+#sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  /* Narrower than the 280px desktop column: on a phone the list only
+     needs its text, and the wider the drawer the less page is left to
+     tap shut; vw-capped so that strip always survives. */
+  width: min(262px, 74vw);
+  background: var(--bg-sidebar);
+  border-right: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  transform: translateX(-105%);
+  transition: transform 180ms ease-out;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  padding: 1rem 0.75rem;
+  padding-top: calc(1rem + env(safe-area-inset-top));
+  padding-bottom: calc(0.75rem + env(safe-area-inset-bottom));
+}
+body.drawer-open #sidebar { transform: translateX(0); }
+
+#backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(10, 12, 16, 0.45);
+  z-index: 20;
+}
+
+.sidebar-head { display: flex; gap: 0.3rem; }
+.sidebar-head .btn { width: auto; padding-inline: 0.65rem; font-size: 0.88em; font-weight: 600; }
+#btn-new-chat { flex: 1.2 1 0; }
+#btn-files {
+  flex: 1 1 0;
+  padding-inline: 0.65rem;
+  border-color: var(--border);
+  color: var(--fg);
+  font-weight: 500;
+}
+.sidebar-search { margin: 1rem 0 0.75rem; }
+.sidebar-search input {
+  min-height: var(--tap);
+  background: color-mix(in srgb, var(--bg-raised) 55%, var(--bg-sidebar));
+  border-color: color-mix(in srgb, var(--border) 70%, transparent);
+  font-size: 0.9em;
+}
+.sidebar-search input:focus { border-color: var(--accent); }
+
+/* Pagination follows the last conversation inside the same scroll window. */
+.btn.load-older {
+  flex: none;
+  width: 100%;
+  margin-top: 0.35rem;
+  padding: 0.5rem 0.75rem;
+  border-color: transparent;
+  font-size: 0.85em;
+  color: var(--fg-muted);
+  /* Appending rows above a focused button must not pull the reader past
+     the conversations they just loaded. */
+  overflow-anchor: none;
+}
+.btn.load-older:hover, .btn.load-older:focus-visible { color: var(--fg); background: var(--bg-sunken); }
+.btn.load-older:focus-visible { outline-offset: -3px; }
+
+/* "Delete older than…" command row, docked under the conversation list
+   and above the settings foot. Muted on purpose: housekeeping should not
+   compete with the chats (app.js: the select resets to its prompt after
+   every choice). */
+.conv-prune {
+  display: flex;
+  margin: 0.6rem 0 0;
+  padding: 0;
+  color: var(--fg-muted);
+  font-size: 0.85em;
+}
+.conv-prune select {
+  width: 100%;
+  font: inherit;
+  /* Opaque theme tokens, not transparent: the native popup paints its
+     list from the control's colours, and transparency there means the
+     OS default (white) with muted grey text on top. */
+  color: var(--fg-muted);
+  background: var(--bg-sidebar);
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  padding: 0.4rem 0.65rem;
+  min-height: var(--tap);
+}
+.conv-prune select:hover { color: var(--fg); }
+.conv-prune select:focus { border-color: var(--accent); }
+.conv-prune option { color: var(--fg); background: var(--bg-raised); }
+
+/* Conversations and pagination scroll together; housekeeping stays docked. */
+.conv-window {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  /* Keep overlay scrollbars out of conversation titles and row actions,
+     with a little breathing room before the track. */
+  scrollbar-gutter: stable;
+  padding-inline-end: 0.8rem;
+}
+
+.conv-list {
+  list-style: none;
+  margin: 0;
+  padding: 0.15rem 0;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.conv-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius);
+  min-height: var(--tap);
+  /* The row's own long-press menu (app.js) replaces the OS selection /
+     copy bubble, which would otherwise swallow the gesture on iOS. */
+  -webkit-touch-callout: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+/* the inline rename box still needs selecting and pasting */
+.conv-item input {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+.conv-item:hover { background: color-mix(in srgb, var(--accent) 8%, var(--bg-sidebar)); }
+.conv-item.active {
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-sidebar));
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.conv-item.active .conv-title { font-weight: 600; }
+/* The row's actions hide behind "…": revealed on hover where hover exists;
+   on touch devices the button yields to the long press entirely (below).
+   It overlays the title instead of reserving a permanent empty column. */
+.conv-pin {
+  display: none;
+  position: absolute;
+  inset-inline-end: 0.65rem;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 1rem;
+  height: 1rem;
+  color: var(--muted);
+  pointer-events: none;
+}
+.conv-pin svg { width: 100%; height: 100%; }
+.conv-item.pinned .conv-pin { display: block; }
+.conv-item.pinned .conv-open { padding-inline-end: 2.4rem; }
+.conv-item:has(.conv-rename:not([hidden])) .conv-pin { display: none; }
+@media (hover: hover) {
+  .conv-item.pinned:hover .conv-pin,
+  .conv-item.pinned:focus-within .conv-pin { opacity: 0; }
+  .conv-item:focus-within .conv-menu-btn { opacity: 0.75; }
+}
+.conv-menu-btn {
+  position: absolute;
+  z-index: 1;
+  inset-inline-end: 0.25rem;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0;
+  background: var(--bg-sidebar);
+}
+.conv-item:hover .conv-menu-btn,
+.conv-menu-btn:focus-visible {
+  opacity: 0.75;
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-sidebar));
+}
+.conv-item.active .conv-menu-btn {
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-sidebar));
+}
+.conv-menu-btn:hover,
+.conv-item.active .conv-menu-btn:hover {
+  opacity: 1 !important;
+}
+@media (hover: hover) {
+  .conv-item:hover .conv-title {
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 5rem), rgba(0, 0, 0, 0.28) calc(100% - 2.75rem), transparent calc(100% - 1.25rem));
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 5rem), rgba(0, 0, 0, 0.28) calc(100% - 2.75rem), transparent calc(100% - 1.25rem));
+  }
+}
+@media (hover: none) {
+  /* Phones and tablets summon the same menu by long press, so the button
+     hides here — pointer-events keeps the invisible target inert, and the
+     :hover selector cancels the sticky hover the touch browser applies to
+     the pressed row. */
+  .conv-menu-btn,
+  .conv-item:hover .conv-menu-btn { opacity: 0; pointer-events: none; }
+}
+.conv-open {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  padding: 0.7rem 0.75rem;
+  font-size: 0.88em;
+  cursor: pointer;
+}
+.conv-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conv-rename { flex: 1; min-width: 0; }
+.conv-rename input { padding: 0.4rem 0.5rem; }
+
+/* The row's Rename/Delete menu (the "…" button or a right-click /
+   long press). Fixed so it floats above the scrolling sidebar. */
+.row-menu {
+  position: fixed;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  min-width: 9rem;
+  padding: 0.35rem;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 1.4);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3);
+}
+.row-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.6rem;
+  border: none;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.row-menu-item svg { flex: none; width: 1.05em; height: 1.05em; fill: currentColor; }
+.row-menu-item:hover, .row-menu-item:focus-visible { background: var(--bg-sunken); }
+
+/* ---------- thread & composer ---------- */
+
+.chat-main {
+  grid-area: main;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0; /* same grid auto-min-size trap as .topbar (§10.1) */
+}
+
+.thread {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1.5rem clamp(0.75rem, 3vw, 1.75rem);
+  /* Measured from the floating stack, including attachments and the meter. */
+  padding-bottom: calc(var(--composer-clearance, 8rem) + 1rem);
+  scroll-padding-bottom: calc(var(--composer-clearance, 8rem) + 1rem);
+  display: flex;
+  flex-direction: column;
+  gap: 1.35rem;
+  scrollbar-gutter: stable;
+}
+
+.msg {
+  width: 100%;
+  max-width: var(--thread-max);
+  margin-inline: auto;
+}
+.msg-body {
+  background: var(--bubble-assistant);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.85rem 1rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-shadow: var(--shadow);
+}
+.msg.from-user .msg-body { background: var(--bubble-user); }
+.msg-meta {
+  display: flex;
+  gap: 0.6rem;
+  align-items: baseline;
+  margin-bottom: 0.4rem;
+  color: var(--fg-muted);
+  font-size: 0.82em;
+}
+.msg-role { font-weight: 600; color: var(--fg); }
+.msg-meta time { font-size: 0.92em; font-variant-numeric: tabular-nums; }
+/* Footnote row under the answer, right-aligned: the round's performance and,
+   furthest right, the regenerate button — both belong to the last
+   assistant reply only, so older messages show neither. Hidden until it
+   has something to show — performance figures (app.js adds .on) or the
+   regenerate button. Both live on one line: they are footnotes on the
+   same answer, and the figures keep their place when the button comes and goes. */
+.msg-foot {
+  display: none;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.15rem;
+  color: var(--fg-muted);
+  font-size: 0.78em;
+}
+.msg-foot.on, .msg.last-assistant .msg-foot { display: flex; }
+.msg-performance { display: none; font-variant-numeric: tabular-nums; }
+.msg.last-assistant .msg-performance { display: inline; }
+.msg-status { margin: 0.3rem 0 0; font-size: 0.82em; }
+.load-earlier { max-width: var(--thread-max); margin: 0 auto; }
+
+.empty-state {
+  margin: auto;
+  text-align: center;
+  color: var(--fg-muted);
+  max-width: 40ch;
+}
+.empty-state h2 { color: var(--fg); margin-bottom: 0.35rem; font-size: 1.65rem; font-weight: 600; letter-spacing: -0.035em; }
+.empty-state p { margin-top: 0; font-size: 0.95em; }
+
+/* The transparent stack overlays the thread; gaps still pass pointer
+   gestures through to the conversation underneath. */
+.composer-stack {
+  position: absolute;
+  inset: auto 0 var(--composer-bottom, 0px);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  width: 100%;
+  max-width: calc(var(--thread-max) + 9.5rem);
+  margin-inline: auto;
+  padding: 0.3rem clamp(0.75rem, 3vw, 1.75rem);
+  padding-bottom: calc(0.85rem + env(safe-area-inset-bottom));
+  pointer-events: none;
+}
+.composer-stack > * { pointer-events: auto; }
+.ctx-meter {
+  align-self: flex-end;
+  max-width: 100%;
+  margin: 0;
+  padding: 0 0.5rem;
+  background: var(--bg);
+  border-radius: 0.25rem;
+  color: var(--fg-muted);
+  font-size: 0.74em;
+  line-height: 1.3;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.ctx-meter-high { color: var(--fg); font-weight: 500; }
+/* The pinned "conversation is full" refusal — same line, louder colour. */
+.ctx-meter-full { color: var(--danger); }
+.composer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  width: 100%;
+  max-width: calc(var(--thread-max) + 6rem);
+  margin-inline: auto;
+  padding: 0.45rem;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: var(--shadow);
+}
+.composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+  width: 100%;
+}
+.pending-quotes {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  width: 100%;
+  max-height: 25vh;
+  overflow-y: auto;
+  padding: 0.2rem;
+}
+.quote-chip {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+  width: 15rem;
+  padding: 0.5rem 2.5rem 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.quote-preview {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.85rem;
+}
+.quote-label { display: block; color: var(--fg-muted); font-size: 0.75rem; margin-top: 0.25rem; }
+.quote-remove { position: absolute; top: 0; right: 0; }
+.quote-selection { position: fixed; z-index: 30; box-shadow: var(--shadow); background: var(--bg-raised); }
+.composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.composer textarea {
+  flex: 1;
+  /* Keep iOS from zooming the page when the message box gains focus. */
+  font-size: max(16px, 1em);
+  min-width: 0; /* allow shrinking below the placeholder's intrinsic width */
+  resize: none;
+  max-height: 30vh;
+  min-height: var(--tap);
+  padding: 0.6rem 0.35rem;
+  border: none;
+  background: transparent;
+}
+.composer textarea:focus-visible { outline: none; } /* the composer provides the focus ring */
+.composer .btn { flex: none; }
+
+/* Composer "+" add-menu: a short vertical list (thinking level, attach
+   files) opening up-left from the button, in place of the old paperclip
+   + row-under-the-composer. Opaque theme tokens, not transparent: the
+   native select popup paints its list from the control's colours, and
+   transparency there means the OS default with muted grey text on top. */
+.add-wrap { position: relative; flex: none; }
+.add-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  min-width: 13.5rem;
+  padding: 0.5rem;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 1.4);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3);
+  color: var(--fg-muted);
+  font-size: 0.85em;
+}
+.add-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.25rem; /* both rows share one height, so the Thinking label
+                          sits level with the Attach files text */
+  padding: 0.4rem 0.5rem;
+  border: none;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+button.add-item:hover, button.add-item:focus-visible { background: var(--bg-sunken); }
+.add-item svg { width: 18px; height: 18px; flex: none; }
+/* Label inherits the menu row's colour — same as the Attach files text —
+   and sheds the global label styling (block, semibold) so the two rows
+   match. */
+.add-item-select { gap: 0.3rem; padding-right: 0.2rem; }
+.add-item-select label { display: inline; font-weight: 400; margin: 0; }
+.add-item-select select {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.15rem 0.4rem;
+  max-width: 60%;
+}
+.add-item-select option { color: var(--fg); background: var(--bg-raised); }
+
+/* ---------- dialog ---------- */
+
+dialog {
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 1.4);
+  background: var(--bg-raised);
+  color: var(--fg);
+  padding: 1.1rem;
+  width: min(380px, calc(100vw - 2rem));
+}
+dialog::backdrop { background: rgba(10, 12, 16, 0.45); }
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+dialog.image-viewer-dialog {
+  box-sizing: border-box;
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  padding: max(3.5rem, env(safe-area-inset-top)) max(0.75rem, env(safe-area-inset-right)) max(1rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: hidden;
+}
+dialog.image-viewer-dialog[open] {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  place-items: center;
+  gap: 0.65rem;
+}
+dialog.image-viewer-dialog::backdrop { background: rgba(7, 9, 12, 0.92); }
+.image-viewer-dialog form { position: absolute; inset: 0; pointer-events: none; }
+.image-viewer-close {
+  position: absolute;
+  top: max(0.65rem, env(safe-area-inset-top));
+  right: max(0.65rem, env(safe-area-inset-right));
+  z-index: 1;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  border-radius: 50%;
+  color: #fff;
+  background: rgba(15, 18, 24, 0.82);
+  font: 400 2rem/1 sans-serif;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.image-viewer-close:hover { background: rgba(45, 50, 60, 0.95); }
+.image-viewer-image {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  min-height: 0;
+  object-fit: contain;
+  border-radius: var(--radius);
+}
+.image-viewer-caption {
+  max-width: min(90vw, 70rem);
+  margin: 0;
+  color: #fff;
+  line-height: 1.35;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+/* modals become bottom sheets on short viewports */
+@media (max-height: 500px) {
+  dialog {
+    margin: auto auto 0 auto;
+    width: 100vw;
+    border-radius: var(--radius) var(--radius) 0 0;
+  }
+  dialog.image-viewer-dialog {
+    width: 100vw;
+    height: 100dvh;
+    margin: 0;
+    border-radius: 0;
+  }
+}
+
+/* ---------- toast ---------- */
+
+#toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(84px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  color: var(--fg);
+  border-radius: var(--radius);
+  padding: 0.5rem 0.9rem;
+  box-shadow: var(--shadow);
+  z-index: 50;
+  max-width: min(90vw, 60ch);
+}
+#toast.toast-error { border-color: var(--danger); color: var(--danger); }
+
+/* ---------- tablet & desktop ≥640: topbar tidier ---------- */
+
+@media (min-width: 640px) {
+  .model-picker { max-width: 24vw; }
+}
+
+@media (max-width: 639px) {
+  .model-picker { max-width: none; flex-shrink: 1; }
+}
+
+/* ---------- tablet ≥740: compact conversation title ---------- */
+
+@media (min-width: 740px) {
+  .topbar-title {
+    display: block;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    margin: 0;
+    color: var(--fg);
+    font-size: 1.1em;
+    font-weight: 600;
+    line-height: 1.25;
+  }
+}
+
+/* On tablets the first grid track grows from the burger's touch target to
+   the conversation inset. The title therefore follows whichever edge is
+   farther right without JavaScript or another breakpoint. */
+@media (min-width: 740px) and (max-width: 1023px) {
+  .topbar {
+    display: grid;
+    grid-template-columns:
+      max(var(--tap), calc((100% - var(--thread-max)) / 2 - 0.95rem))
+      minmax(0, 1fr) auto auto auto;
+  }
+  .topbar-title { text-align: left; }
+}
+
+/* ---------- desktop ≥1024: persistent sidebar grid ---------- */
+
+@media (min-width: 1024px) {
+  #view-chat {
+    grid-template-columns: 310px minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-areas:
+      "sidebar topbar"
+      "sidebar main";
+    max-width: 1800px;
+    margin-inline: auto;
+  }
+  .topbar {
+    justify-content: flex-end;
+    border-bottom: none;
+    /* Align the title with the centred message column. Keep this calculation
+       on the base-sized bar: resolving the ch-based thread width on the
+       larger title itself would shift the title to the left. */
+    padding-inline-start: max(1.75rem, calc((100% - var(--thread-max)) / 2 - 0.5rem));
+  }
+  #btn-menu { display: none; }
+  #sidebar {
+    grid-area: sidebar;
+    position: static;
+    width: auto;
+    transform: none;
+    transition: none;
+    z-index: auto;
+    min-height: 0;
+    /* A long list must not contribute intrinsic height to the auto-sized
+       header row merely because the sidebar spans both grid rows. */
+    contain: size;
+    padding-top: calc(1rem + env(safe-area-inset-top));
+  }
+  body.drawer-open #backdrop { display: none; }
+}
+
+/* ---------- wide desktop ≥1400: roomier conversation and sidebar ---------- */
+
+@media (min-width: 1400px) {
+  :root { --thread-max: 88ch; }
+  #sidebar { padding-inline: 1rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+
+/* ---------- markdown in message bodies (spec §9.4) ---------- */
+
+.stream-text.md { white-space: normal; }
+.stream-text.md > :first-child { margin-top: 0; }
+.stream-text.md > :last-child { margin-bottom: 0; }
+.stream-text.md p { margin: 0.45em 0; overflow-wrap: anywhere; }
+.stream-text.md .md-math-display {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin: 0.75em 0;
+  padding: 0.15em 0;
+}
+.stream-text.md .md-math-display .katex-display { margin: 0; }
+.stream-text.md .katex { overflow-wrap: normal; }
+.stream-text.md .md-math-fallback { white-space: pre-wrap; }
+.stream-text.md .md-h { margin: 0.9em 0 0.4em; line-height: 1.3; }
+.stream-text.md ul,
+.stream-text.md ol { margin: 0.4em 0; padding-inline-start: 1.5em; }
+.stream-text.md li { margin: 0.15em 0; }
+.stream-text.md li > ul,
+.stream-text.md li > ol { margin: 0.2em 0; }
+.stream-text.md .task-list { list-style: none; }
+.stream-text.md .task-list-item > input[type="checkbox"] {
+  width: 1em;
+  height: 1em;
+  margin: 0 0.45em 0 -1.4em;
+  vertical-align: -0.1em;
+  accent-color: var(--accent);
+}
+.stream-text.md blockquote {
+  margin: 0.5em 0;
+  padding: 0.15em 0.9em;
+  border-inline-start: 3px solid var(--border);
+  color: var(--fg-muted);
+}
+.stream-text.md code {
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 0.08em 0.35em;
+  font: 0.9em/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.stream-text.md a { color: var(--accent); text-underline-offset: 2px; }
+.stream-text.md del { color: var(--fg-muted); }
+.stream-text.md hr {
+  margin: 0.8em 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+.stream-text.md .md-table-wrap {
+  max-width: 100%;
+  margin: 0.65em 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.stream-text.md table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 0.94em;
+}
+.stream-text.md th,
+.stream-text.md td {
+  max-width: 32rem;
+  padding: 0.45em 0.65em;
+  border-inline-end: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.stream-text.md th:last-child,
+.stream-text.md td:last-child { border-inline-end: 0; }
+.stream-text.md tbody tr:last-child td { border-bottom: 0; }
+.stream-text.md th {
+  background: var(--bg-sunken);
+  font-weight: 650;
+}
+.stream-text.md tbody tr:nth-child(even) { background: var(--bg-sunken); }
+.stream-text.md .md-align-left { text-align: left; }
+.stream-text.md .md-align-center { text-align: center; }
+.stream-text.md .md-align-right { text-align: right; }
+
+/* fenced code block with language tag + copy button */
+
+.codeblock {
+  margin: 0.6em 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--bg-sunken);
+}
+.codebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.25rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+.codelang { color: var(--fg-muted); font-size: 0.8em; }
+.copy-btn {
+  min-height: 30px;
+  padding: 0.15rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-raised);
+  color: var(--fg);
+  font: 0.8em/1.4 inherit;
+  cursor: pointer;
+}
+.copy-btn:hover { background: var(--bg-sunken); }
+.codeblock pre { margin: 0; padding: 0.7rem; overflow-x: auto; }
+.codeblock pre code {
+  background: none;
+  border: none;
+  padding: 0;
+  font: 0.88em/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre;
+}
+
+/* ---------- streaming & thinking affordances ---------- */
+
+/* Busy spinner: three dots animated entirely in CSS (app.js builds the
+   node; removing the node stops the animation — no JS timers). Under
+   reduced motion the dots fade gently instead of freezing: a dead-still
+   "waiting" icon reads as broken (the iPad report). The old braille
+   glyph version needed exotic fonts and drew a FROZEN character when
+   prefers-reduced-motion matched, which iOS enables for several
+   accessibility features. */
+.msg-body .spinner {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 0.4em;
+  vertical-align: middle;
+  color: var(--accent);
+}
+.msg-body .spinner i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: spinner-bounce 1s ease-in-out infinite;
+}
+.msg-body .spinner i:nth-child(2) { animation-delay: 0.15s; }
+.msg-body .spinner i:nth-child(3) { animation-delay: 0.3s; }
+@keyframes spinner-bounce {
+  0%, 60%, 100% { opacity: 0.25; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-3px); }
+}
+@keyframes spinner-fade {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .msg-body .spinner i {
+    animation-name: spinner-fade;
+    animation-duration: 1.6s;
+    transform: none;
+  }
+}
+
+details.thinking {
+  margin: 0 0 0.5rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  padding: 0.35rem 0.7rem;
+  color: var(--fg-muted);
+  background: var(--bg-sunken);
+}
+details.thinking summary { cursor: pointer; font-size: 0.88em; }
+details.thinking pre {
+  margin: 0.4rem 0 0.1rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 0.85em/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* regenerate affordance: only on the newest assistant bubble */
+/* The regenerate control now lives inside .msg-foot, so it is just the
+   button itself — visibility still follows .last-assistant. */
+.msg-actions { display: none; gap: 0.2rem; }
+.msg.last-assistant .msg-actions { display: flex; }
+
+.stop-btn { color: var(--danger); }
+.stop-btn:disabled { opacity: 0.5; }
+
+/* --- tool cards (spec §7, §10.2) ------------------------------------------------
+   One card per tool call inside the assistant article: summary line, raw
+   arguments when expanded, result links, and live approval controls. */
+
+.tool-cards { display: flex; flex-direction: column; gap: 0.4rem; margin: 0 0 0.5rem; }
+.msg-body:not([hidden]) + .tool-cards { margin-top: 0.5rem; }
+
+details.tool-card {
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  padding: 0.35rem 0.7rem;
+  color: var(--fg-muted);
+}
+details.tool-card summary {
+  cursor: pointer;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.6rem;
+  font-size: 0.88em;
+  list-style: none;
+}
+details.tool-card summary::-webkit-details-marker { display: none; }
+.tool-card .tool-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--fg);
+}
+.tool-card .tool-state { white-space: nowrap; }
+.tool-card.st-running { border-left-color: var(--accent); }
+.tool-card.st-running .tool-state { color: var(--accent); }
+.tool-card.st-ok { border-left-color: #2e8b57; }
+.tool-card.st-awaiting { border-left-color: #b8860b; }
+.tool-card.st-awaiting .tool-state { color: #b8860b; font-weight: 600; }
+.tool-card.st-denied { border-left-color: var(--fg-muted); }
+.tool-card.st-lost { border-left-color: var(--fg-muted); } /* retired without an outcome */
+.tool-card.st-error { border-left-color: var(--danger); }
+.tool-card.st-error .tool-state { color: var(--danger); }
+
+.tool-card .tool-args {
+  margin: 0.4rem 0 0.1rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 0.85em/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--bg-sunken);
+  border-radius: 6px;
+  padding: 0.35rem 0.5rem;
+}
+.tool-card .tool-summary { margin: 0.35rem 0 0; font-size: 0.85em; }
+.tool-results { display: flex; flex-direction: column; gap: 0.15rem; }
+.tool-card a.tool-link {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-size: 0.85em;
+  color: var(--accent);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  padding: 0.15rem 0;
+}
+.tool-card a.tool-link:hover { text-decoration: underline; }
+.tool-link-host { color: var(--fg-muted); font-size: 0.85em; }
+
+/* approval: 44 px touch targets (§10.1) even inside a compact card */
+.approval-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  padding-top: 0.5rem;
+  border-top: 1px dashed var(--border);
+}
+.approval-label { flex: 1 1 10rem; font-size: 0.9em; color: var(--fg); }
+.btn.small { padding: 0.2rem 0.9rem; min-height: var(--tap); }
+.approval-row .btn:disabled { opacity: 0.5; }
+
+/* "always allow in this conversation" (§6.1, §9.9 layer 6): own line,
+   smaller than the primary question, 44 px hit area via the label */
+.approval-remember {
+  flex: 1 1 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: var(--tap);
+  font-size: 0.85em;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+.approval-remember input { width: 1rem; height: 1rem; }
+
+@media (max-width: 639px) {
+  .approval-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .approval-label,
+  .approval-remember { grid-column: 1 / -1; }
+  .approval-row .btn { width: 100%; }
+  .approval-row .btn.ghost { grid-column: 1; grid-row: 2; }
+  .approval-row .btn.primary { grid-column: 2; grid-row: 2; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tool-card summary { transition: none; }
+}
+
+/* ---------- M5: attachments, artifact cards, files view ---------- */
+
+.pending-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0 0.35rem;
+  max-height: min(20dvh, 10rem);
+  overflow-y: auto;
+}
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.25rem 0.7rem;
+  font-size: 0.85rem;
+  max-width: 100%;
+}
+.attach-chip.uploading { opacity: 0.65; }
+.attach-chip .chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: min(220px, 55vw);
+}
+.attach-chip .chip-size { color: var(--fg-muted); flex: none; }
+.attach-chip .chip-remove {
+  border: 0;
+  background: none;
+  color: var(--fg-muted);
+  font-size: 1.05rem;
+  line-height: 1;
+  padding: 0 0.1rem;
+  cursor: pointer;
+}
+.attach-chip .chip-remove:hover { color: var(--danger); }
+
+.msg-files { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.45rem; }
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.25rem 0.7rem;
+  font-size: 0.85rem;
+  color: inherit;
+  text-decoration: none;
+  max-width: 100%;
+}
+.file-chip:hover { border-color: var(--accent); }
+.file-chip .chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: min(240px, 55vw);
+}
+.file-chip .chip-size { color: var(--fg-muted); flex: none; }
+
+.artifact-card {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  border: 1px solid var(--accent);
+  background: var(--bg-raised);
+  border-radius: var(--radius);
+  padding: 0.55rem 0.75rem;
+  box-shadow: var(--shadow);
+  margin: 0.35rem 0;
+}
+.artifact-icon { font-size: 1.4rem; flex: none; }
+.artifact-meta { flex: 1; min-width: 0; }
+.artifact-name { font-weight: 600; overflow-wrap: anywhere; }
+.artifact-sub { font-size: 0.8rem; overflow-wrap: anywhere; }
+.artifact-dl { flex: none; }
+
+.display-image {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0.35rem 0;
+}
+.display-image-link {
+  display: block;
+  max-width: 100%;
+  line-height: 0;
+  cursor: zoom-in;
+}
+.display-image img {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.display-image figcaption {
+  margin-top: 0.4rem;
+  color: var(--fg-muted);
+  font-size: 0.85rem;
+  line-height: 1.35;
+}
+.display-image-unavailable {
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  padding: 0.65rem 0.8rem;
+  font-size: 0.85rem;
+}
+
+/* Files view swaps into the chat main column (routing keeps the chat state
+   alive underneath; body class avoids touching each element from JS).
+   The panel is a FULL-BLEED scroll container: centring/max-width belongs to
+   the inner .panel-body, not the scroller itself. When the scroller was the
+   centred 60rem box, its scrollbar floated mid-window on wide screens. */
+.files-panel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* only the notch inset here; the 1rem bottom spacing lives in .panel-body,
+     so the totals match the old single-box layout exactly */
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  width: 100%;
+  max-width: 60rem;
+  margin: 0 auto;
+  padding: 1rem clamp(0.6rem, 3vw, 1.5rem);
+}
+body.files-open .thread,
+body.files-open .composer-stack { display: none; }
+body.files-open .topbar-title,
+body.settings-open .topbar-title { display: none; }
+.files-head { display: flex; align-items: center; justify-content: space-between; }
+.files-head h2 { margin: 0; font-size: 1.25rem; }
+.quota-wrap { display: flex; align-items: center; gap: 0.7rem; }
+.quota-bar {
+  flex: 1;
+  height: 8px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.quota-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.25s; }
+#quota-text { flex: none; font-size: 0.85rem; }
+/* Wraps when the four filter pills and the purge select cannot share a
+   line (phones): the select drops below the pills, still right-aligned
+   by its own margin-left: auto. No media query needed — it kicks in
+   exactly when the content stops fitting. */
+.files-filters { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.files-filter {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: inherit;
+  border-radius: 999px;
+  padding: 0.3rem 0.9rem;
+  font: inherit;
+  cursor: pointer;
+}
+.files-filter.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+/* The bulk-delete command sits at the far end of the filter row. Its
+   colours are opaque tokens like .conv-prune select: the native popup
+   paints its list from the control's own colours. */
+.files-purge {
+  margin-left: auto;
+  /* Undo the global 100% select width: this one sizes to its
+     contents and sits at the end of the row — never stretched. */
+  width: auto;
+  flex: none;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.3rem 0.6rem;
+  cursor: pointer;
+}
+.files-purge option { color: var(--fg); background: var(--bg-raised); }
+
+/* ---------- settings view ---------- */
+
+/* ChatGPT-style home for the settings entry: pinned to the bottom of the
+   sidebar (the growing .conv-list pushes it there), so the sidebar head
+   never overflows. */
+.sidebar-foot {
+  display: flex;
+  margin-top: 0.35rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+.sidebar-foot .btn {
+  justify-content: flex-start;
+  padding-inline: 0.65rem;
+  border-color: transparent;
+  color: var(--fg-muted);
+  font-size: 0.9em;
+}
+.sidebar-foot .btn:hover, .sidebar-foot .btn:focus-visible { color: var(--fg); }
+.settings-panel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.settings-panel .panel-body { gap: 0.6rem; }
+.settings-tabs { justify-content: flex-start; margin-top: 0.2rem; }
+#settings-connections-page { max-width: 42rem; margin-top: 0.6rem; }
+.mcp-connection-row .btn { flex: none; }
+body.settings-open .thread,
+body.settings-open .composer-stack { display: none; }
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-top: 0.6rem;
+  /* readable measure for inputs inside the full-width panel (inputs are
+     globally width:100%, so the form's max-width governs them) */
+  max-width: 34rem;
+}
+.settings-form h3 { margin: 0.8rem 0 0.2rem; font-size: 1.02rem; }
+.settings-email-verification { display: contents; }
+.settings-form textarea { resize: vertical; }
+.settings-form .btn { align-self: flex-start; margin-top: 0.3rem; }
+.files-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  border-radius: var(--radius);
+  padding: 0.5rem 0.75rem;
+}
+.f-main { flex: 1; min-width: 0; }
+.f-name { font-weight: 600; overflow-wrap: anywhere; }
+.f-sub { color: var(--fg-muted); font-size: 0.8rem; margin-top: 0.1rem; overflow-wrap: anywhere; }
+.kind-badge {
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 0.35em;
+  margin-right: 0.4em;
+}
+.kind-badge.artifact { border-color: var(--accent); color: var(--accent); }
+.kind-badge.work { border-style: dashed; color: var(--fg-muted); }
+.kind-badge.dir { border-style: dashed; color: var(--fg-muted); }
+.f-path {
+  color: var(--fg-muted);
+  font-size: 0.72rem;
+  margin-top: 0.15rem;
+  overflow-wrap: anywhere;
+  opacity: 0.85;
+}
+.danger-text { color: var(--danger); }
+@media (max-width: 640px) {
+  /* Compact screens: stack the row — name/meta across the full width, buttons
+     on their own line sharing it evenly. flex-wrap alone never fired,
+     because .f-main's min-width:0 lets the info squash to nothing
+     instead of forcing the buttons onto a second line. */
+  .file-row { flex-wrap: wrap; }
+  .file-row .f-main { flex: 1 0 100%; }
+  .file-row .btn { flex: 1; }
+}

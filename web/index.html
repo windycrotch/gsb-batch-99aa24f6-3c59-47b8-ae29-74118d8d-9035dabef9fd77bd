@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Mullsmith</title>
+  <link rel="stylesheet" href="/assets/vendor/katex-0.19.1/katex.min.css">
+  <link rel="stylesheet" href="/assets/styles.css">
+  <link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+  <!-- Installable as a standalone app: no browser UI when launched from
+       the home screen (assets/manifest.webmanifest). Apple tags cover iOS
+       Safari, which reads them instead of the manifest. -->
+  <link rel="manifest" href="/assets/manifest-v4.webmanifest">
+  <meta name="theme-color" content="#f7f8fa">
+  <meta name="theme-color" content="#14161b" media="(prefers-color-scheme: dark)">
+  <link rel="apple-touch-icon" href="/assets/gk-apple-full-v4.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Mullsmith">
+</head>
+<body>
+  <!-- ============================ Auth view ============================ -->
+  <div id="view-auth" class="view" hidden>
+    <main class="auth-card">
+      <h1 class="brand">Mullsmith</h1>
+      <p class="auth-mode" id="auth-mode-note" hidden>Registrations are invite-only.</p>
+
+      <form id="form-login" novalidate>
+        <h2 id="login-heading">Sign in</h2>
+        <p class="auth-mode" id="auth-done-note" hidden></p>
+        <p class="form-error" id="login-error" role="alert" hidden></p>
+        <label for="login-email">Email</label>
+        <input id="login-email" name="email" type="email" autocomplete="username" required>
+        <label for="login-password">Password</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+        <label class="checkbox-row" id="login-remember-row">
+          <input id="login-remember" type="checkbox">
+          <span>Stay logged in on this computer</span>
+        </label>
+        <button type="submit" class="btn primary">Sign in</button>
+        <p class="switch-line" id="login-switch">No account yet?
+          <a href="#register" id="link-register">Create one</a>
+        </p>
+        <p class="switch-line" id="login-forgot" hidden>Lost your password?
+          <a href="#forgot" id="link-forgot">Reset it</a>
+        </p>
+      </form>
+
+      <form id="form-register" novalidate hidden>
+        <h2>Create account</h2>
+        <p class="form-error" id="register-error" role="alert" hidden></p>
+        <label for="register-name">Name</label>
+        <input id="register-name" name="name" type="text" autocomplete="name" required>
+        <label for="register-email">Email</label>
+        <input id="register-email" name="email" type="email" autocomplete="username" required>
+        <label for="register-password">Password</label>
+        <input id="register-password" name="password" type="password" autocomplete="new-password" required
+               minlength="10">
+        <div id="register-invite-wrap">
+          <label for="register-invite">Invite code</label>
+          <input id="register-invite" name="invite" type="text" autocomplete="off" required>
+        </div>
+        <label class="checkbox-row" id="register-remember-row">
+          <input id="register-remember" type="checkbox">
+          <span>Stay logged in on this computer</span>
+        </label>
+        <button type="submit" class="btn primary">Create account</button>
+        <p class="switch-line">Already registered?
+          <a href="#login" id="link-login">Sign in</a>
+        </p>
+      </form>
+
+      <!-- email_features forms (plan §6): shown only when meta.email_features;
+           #form-confirm auto-submits once with the token from #confirm?t=… -->
+      <form id="form-forgot" novalidate hidden>
+        <h2>Reset password</h2>
+        <p class="form-error" id="forgot-error" role="alert" hidden></p>
+        <p class="auth-mode" id="forgot-ok" hidden>
+          If an account exists for that address, a reset link is on its way — check your inbox.
+        </p>
+        <div id="forgot-input-wrap">
+          <label for="forgot-email">Email</label>
+          <input id="forgot-email" name="email" type="email" autocomplete="username" required>
+          <button type="submit" class="btn primary">Send reset link</button>
+        </div>
+        <p class="switch-line"><a href="#login" id="link-forgot-back">Back to sign in</a></p>
+      </form>
+
+      <form id="form-reset" novalidate hidden>
+        <h2>Choose a new password</h2>
+        <p class="form-error" id="reset-error" role="alert" hidden></p>
+        <label for="reset-password">New password</label>
+        <input id="reset-password" type="password" autocomplete="new-password" required minlength="10">
+        <label for="reset-confirm">Confirm new password</label>
+        <input id="reset-confirm" type="password" autocomplete="new-password" required minlength="10">
+        <button type="submit" class="btn primary">Set new password</button>
+      </form>
+
+      <form id="form-confirm" novalidate hidden>
+        <h2>Confirm email address</h2>
+        <p class="auth-mode" id="confirm-note">Checking your confirmation link…</p>
+        <p class="form-error" id="confirm-error" role="alert" hidden></p>
+      </form>
+
+      <div id="register-confirm-note" hidden>
+        <h2>Check your inbox</h2>
+        <p class="auth-mode">We sent a confirmation link to <strong id="confirm-note-email"></strong>.
+          It expires 24 hours after the original signup; resending does not extend that deadline.
+          After expiry you can sign up again. The pending account is deleted automatically.</p>
+        <p class="form-error" id="resend-error" role="alert" hidden></p>
+        <p class="auth-mode" id="resend-ok" role="status" hidden></p>
+        <button id="btn-resend-confirm" class="btn ghost" type="button">Resend confirmation mail</button>
+        <p class="switch-line"><a href="#login" id="link-confirm-back">Back to sign in</a></p>
+      </div>
+    </main>
+  </div>
+
+  <!-- ============================ Chat view ============================ -->
+  <div id="view-chat" class="view" hidden>
+    <header class="topbar">
+      <button id="btn-menu" class="icon-btn" aria-label="Open conversation list" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+      </button>
+      <h1 id="topbar-title" class="topbar-title" hidden></h1>
+      <select id="model-picker" class="model-picker" title="Model for this conversation" aria-label="Model" disabled></select>
+      <button id="btn-theme" class="icon-btn" aria-label="Toggle color theme">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v2m0 14v2m9-9h-2M5 12H3m14.5-6.5-1.4 1.4M7.9 16.1l-1.4 1.4m11 0-1.4-1.4M7.9 7.9 6.5 6.5M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0z" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+      </button>
+      <button id="btn-logout" class="icon-btn" aria-label="Sign out">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 12H4m0 0 4-4m-4 4 4 4M10 4h8a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+      </button>
+    </header>
+
+    <aside id="sidebar" aria-label="Conversations">
+      <div class="sidebar-head">
+        <button id="btn-new-chat" class="btn primary wide">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+          New chat
+        </button>
+        <button id="btn-files" class="btn ghost wide">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/></svg>
+          Files
+        </button>
+      </div>
+      <div class="sidebar-search">
+        <input id="conv-search" type="search" placeholder="Search chats" aria-label="Search conversations">
+      </div>
+      <div class="conv-window">
+        <ul id="conv-list" class="conv-list"></ul>
+        <button id="btn-more" class="btn ghost load-older" hidden>Load older chats</button>
+      </div>
+      <!-- Bulk housekeeping: pick an age, confirm, done — the select is a
+           command, so it resets to the prompt after every choice. -->
+      <div class="conv-prune">
+        <select id="conv-prune-select" aria-label="Delete older than">
+          <option value="" selected>Delete older than…</option>
+          <option value="1d">1 day</option>
+          <option value="1w">1 week</option>
+          <option value="1mo">1 month</option>
+          <option value="1y">1 year</option>
+          <option value="all">All</option>
+        </select>
+      </div>
+      <div class="sidebar-foot">
+        <button id="btn-settings" class="btn ghost wide">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" stroke="currentColor" stroke-width="2" fill="none"/></svg>
+          Settings
+        </button>
+      </div>
+    </aside>
+    <div id="backdrop" hidden></div>
+
+    <main class="chat-main">
+      <div id="thread" class="thread" aria-live="polite">
+        <div class="empty-state" id="empty-state">
+          <h2>Mullsmith</h2>
+          <p>Pick a conversation on the left or start a new one.</p>
+        </div>
+      </div>
+      <div class="composer-stack" id="composer-stack">
+        <!-- These controls float together over the scrolling conversation. -->
+        <div id="pending-files" class="pending-files" hidden></div>
+        <div class="composer">
+        <div id="pending-quotes" class="pending-quotes" aria-label="Quoted text" hidden></div>
+        <div class="composer-row">
+        <!-- "+" opens a vertical add-menu (thinking level + attach files)
+             instead of a paperclip and a row under the prompt box — one
+             icon fewer, one row fewer. -->
+        <div class="add-wrap" id="add-wrap">
+          <button id="btn-add" class="icon-btn" type="button" title="More options" aria-label="More options" aria-haspopup="true" aria-expanded="false" aria-controls="add-menu">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+          </button>
+          <div class="add-menu" id="add-menu" role="menu" hidden>
+            <!-- Thinking-level selector (thinking-control-specification.md §8):
+                 populated from /api/v1/client-config choices; hidden only when the
+                 deployment offers nothing anywhere, shown disabled (tooltip:
+                 switch model) when the current model has nothing to choose. -->
+            <div class="add-item add-item-select" id="thinking-row" hidden>
+              <label for="thinking-select">Thinking</label>
+              <select id="thinking-select" title="Thinking level for this conversation" disabled></select>
+            </div>
+            <button id="btn-attach" class="add-item" type="button" role="menuitem">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 11.5-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.8 1.8 0 0 1-2.6-2.6l8-8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+              <span>Attach files</span>
+            </button>
+          </div>
+        </div>
+        <input id="attach-input" type="file" multiple hidden>
+        <textarea id="composer-input" rows="1" placeholder="Start or pick a chat first" disabled></textarea>
+        <button id="btn-stop" class="icon-btn stop-btn" type="button" title="Stop generating" aria-label="Stop generating" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg>
+        </button>
+        <button id="btn-send" class="btn primary" disabled>Send</button>
+        </div><!-- /composer-row -->
+      </div>
+        <p id="ctx-meter" class="ctx-meter" hidden></p>
+      </div><!-- /composer-stack -->
+      <button id="btn-quote-selection" class="btn quote-selection" type="button" hidden>❝ Quote</button>
+
+      <!-- Files view (spec §10.2): swaps into the chat main area -->
+      <section id="files-panel" class="files-panel" hidden aria-label="Files">
+        <div class="panel-body">
+        <div class="files-head">
+          <h2>Files</h2>
+          <button id="btn-files-close" class="icon-btn" type="button" aria-label="Close files view" title="Close">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+          </button>
+        </div>
+        <div class="quota-wrap">
+          <div class="quota-bar" role="img" aria-label="Storage used"><div class="quota-fill" id="quota-fill"></div></div>
+          <span id="quota-text" class="muted"></span>
+        </div>
+        <div class="files-filters" role="group" aria-label="Filter files">
+          <button class="files-filter active" type="button" data-kind="">All</button>
+          <button class="files-filter" type="button" data-kind="uploads">Uploads</button>
+          <button class="files-filter" type="button" data-kind="artifacts">Artifacts</button>
+          <button class="files-filter" type="button" data-kind="work">Work</button>
+          <!-- Bulk housekeeping, scoped to the ACTIVE filter above: pick an
+               age, confirm, done. A command, not a setting — the select
+               resets to its prompt after every choice (like the sidebar's). -->
+          <select id="files-purge-select" class="files-purge" aria-label="Delete older than">
+            <option value="" selected>Delete older than…</option>
+            <option value="1d">1 day</option>
+            <option value="1w">1 week</option>
+            <option value="1mo">1 month</option>
+            <option value="1y">1 year</option>
+            <option value="all">All</option>
+          </select>
+        </div>
+        <ul id="files-list" class="files-list"></ul>
+        <button id="btn-files-more" class="btn ghost load-older" hidden>Load more files</button>
+        </div>
+      </section>
+
+      <!-- Settings view: account details, default system prompt, password.
+           Same swap-into-main-area mechanism as the files panel. -->
+      <section id="settings-panel" class="settings-panel" hidden aria-label="Settings">
+        <div class="panel-body">
+        <div class="files-head">
+          <h2>Settings</h2>
+          <button id="btn-settings-close" class="icon-btn" type="button" aria-label="Close settings" title="Close">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+          </button>
+        </div>
+        <div id="settings-tabs" class="files-filters settings-tabs" role="tablist" hidden>
+          <button id="settings-tab-account" class="files-filter active" type="button" role="tab" aria-selected="true" aria-controls="settings-account-page">Account</button>
+          <button id="settings-tab-connections" class="files-filter" type="button" role="tab" aria-selected="false" aria-controls="settings-connections-page">Connections</button>
+        </div>
+        <div id="settings-account-page" role="tabpanel" aria-labelledby="settings-tab-account">
+        <form id="form-profile" class="settings-form" novalidate>
+          <label for="settings-name">Name</label>
+          <input id="settings-name" type="text" autocomplete="name" maxlength="120" required>
+          <label for="settings-email">Email</label>
+          <input id="settings-email" type="email" autocomplete="email" required>
+          <div id="settings-email-verification" class="settings-email-verification" hidden>
+            <label for="settings-email-password">Current password</label>
+            <input id="settings-email-password" type="password" autocomplete="current-password" aria-describedby="settings-email-password-help" disabled>
+            <p id="settings-email-password-help" class="auth-mode">Confirm your password to change your email address.</p>
+          </div>
+          <!-- email_features: a changed address waits here for its confirm click -->
+          <p class="auth-mode" id="settings-email-pending" hidden>
+            Awaiting confirmation: <strong id="pending-email-addr"></strong> — the address
+            changes when you click the link.
+            <button id="btn-cancel-email" class="btn ghost" type="button">Cancel</button>
+          </p>
+          <label for="settings-prompt">Default system prompt</label>
+          <textarea id="settings-prompt" rows="5" placeholder="Optional instructions for every new chat — e.g. tone, format, language. Existing chats keep what they were created with."></textarea>
+          <button type="submit" class="btn primary">Save</button>
+        </form>
+        <form id="form-password" class="settings-form" novalidate>
+          <h3>Change password</h3>
+          <label for="pw-current">Current password</label>
+          <input id="pw-current" type="password" autocomplete="current-password" required>
+          <label for="pw-new">New password</label>
+          <input id="pw-new" type="password" autocomplete="new-password" required>
+          <label for="pw-confirm">Confirm new password</label>
+          <input id="pw-confirm" type="password" autocomplete="new-password" required>
+          <button type="submit" class="btn primary">Update password</button>
+        </form>
+        <!-- Danger zone: one button, a confirmation dialog between the click
+             and an irreversible delete (server: row + cascades + scratchpad). -->
+        <div class="settings-form">
+          <h3>Danger zone</h3>
+          <p class="auth-mode">Deleting your account erases your login, every chat and all
+            your files immediately. There is no undo.</p>
+          <button id="btn-delete-account" class="btn danger" type="button">Delete account</button>
+        </div>
+        </div>
+        <div id="settings-connections-page" role="tabpanel" aria-labelledby="settings-tab-connections" hidden>
+          <p class="auth-mode">Connect your own account to services configured by the Mullsmith administrator.</p>
+          <ul id="mcp-connections-list" class="files-list"></ul>
+        </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Shared confirm dialog -->
+  <dialog id="confirm-dialog">
+    <form method="dialog">
+      <p id="confirm-text"></p>
+      <div class="dialog-actions">
+        <button value="cancel" class="btn ghost">Cancel</button>
+        <button value="ok" id="confirm-ok" class="btn danger">Delete</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Inline pictures stay inside the installed web app. Native dialog
+       cancellation makes Escape and Android's Back action dismiss it. -->
+  <dialog id="image-viewer-dialog" class="image-viewer-dialog" aria-label="Image viewer">
+    <form method="dialog">
+      <button class="image-viewer-close" value="close" aria-label="Close image" title="Close">&times;</button>
+    </form>
+    <img class="image-viewer-image" alt="">
+    <p class="image-viewer-caption" hidden></p>
+  </dialog>
+
+  <!-- One conversation row in the sidebar list. The row's actions hide
+       behind a "…" that appears on hover; a right-click or mobile long
+       press opens the same menu via contextmenu. -->
+  <template id="tpl-conv-item">
+    <li class="conv-item">
+      <button class="conv-open" type="button"><span class="conv-title"></span></button>
+      <span class="conv-pin" role="img" aria-label="Pinned" title="Pinned">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 3 5 5-3 1-4 4v4l-2 2-3-4-5 5-1-1 5-5-4-3 2-2h4l4-4z" fill="currentColor"/></svg>
+      </span>
+      <form class="conv-rename" hidden>
+        <input type="text" maxlength="200" aria-label="New title">
+      </form>
+      <button class="icon-btn tiny conv-menu-btn" type="button" aria-label="Chat actions" title="Chat actions">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5.5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="18.5" cy="12" r="1.8" fill="currentColor"/></svg>
+      </button>
+    </li>
+  </template>
+
+  <!-- Sidebar row actions, summoned by the "…" button or a long press.
+       Lives outside the list; app.js points it at one row at a time. -->
+  <div class="row-menu" id="conv-row-menu" role="menu" hidden>
+    <button class="row-menu-item" type="button" role="menuitem" data-action="pin">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 3 5 5-3 1-4 4v4l-2 2-3-4-5 5-1-1 5-5-4-3 2-2h4l4-4z"/></svg>
+      <span class="pin-label">Pin</span>
+    </button>
+    <button class="row-menu-item" type="button" role="menuitem" data-action="rename">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>
+      Rename
+    </button>
+    <button class="row-menu-item" type="button" role="menuitem" data-action="delete">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
+      Delete
+    </button>
+  </div>
+
+  <!-- One message bubble -->
+  <template id="tpl-message">
+    <article class="msg">
+      <header class="msg-meta"><span class="msg-role"></span><time class="msg-time"></time></header>
+      <div class="msg-body"></div>
+      <p class="muted msg-status" hidden></p>
+      <!-- One footnote row, right-aligned: answer latency and generation rate, then the
+           reply's regenerate action furthest right (styles.css: .msg-foot).
+           On older replies the button hides and the figures sit alone at
+           the right edge. -->
+      <footer class="msg-foot">
+        <span class="msg-performance"></span>
+        <div class="msg-actions">
+          <button class="icon-btn tiny regen-btn" type="button" aria-label="Regenerate reply" title="Regenerate">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1M20.5 4v5h-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+          </button>
+        </div>
+      </footer>
+    </article>
+  </template>
+
+  <script type="module" src="/assets/app/app.js"></script>
+</body>
+</html>
