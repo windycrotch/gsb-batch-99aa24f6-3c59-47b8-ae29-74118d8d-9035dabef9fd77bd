@@ -58,7 +58,8 @@ func TestInbox(t *testing.T) {
 
 		t.Run("Waits for a message", func(t *testing.T) {
 			i := newInbox("password", 100)
-			ctx, _ := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			go func() {
 				from, msg := i.Get(&ctx)
 				if from != "Bob" {
@@ -81,7 +82,8 @@ func TestInbox(t *testing.T) {
 		wg.Add(2)
 
 		go func() {
-			ctx, _ := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			from, msg := i.Get(&ctx)
 			if from != "" {
 				t.Errorf("from = %s; want empty string", from)
@@ -96,7 +98,8 @@ func TestInbox(t *testing.T) {
 		time.Sleep(time.Millisecond)
 
 		go func() {
-			ctx, _ := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			from, msg := i.Get(&ctx)
 			if from != "Bob" {
 				t.Errorf("from = %s; want Bob", from)
