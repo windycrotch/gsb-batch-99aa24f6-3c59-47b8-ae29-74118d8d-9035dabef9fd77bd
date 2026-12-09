@@ -1,0 +1,18 @@
+dir: gops/mocks
+structname: Mock{{.InterfaceName}}
+pkgname: mocks
+filename: 'mock_{{.InterfaceName | snakecase}}.go'
+template: testify
+template-data:
+  unroll-variadic: true
+packages:
+  github.com/duxlabs-dev/dux-gop/gops:
+    interfaces:
+      CPUInfoProvider: {}
+      DiskInfoProvider: {}
+      FileSystem: {}
+      HostInfoProvider: {}
+      LoadInfoProvider: {}
+      MemoryInfoProvider: {}
+      NetworkInfoProvider: {}
+      ProcessInfoProvider: {}
