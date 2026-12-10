@@ -14,6 +14,7 @@ import (
 	"io"
 	"mime/multipart"
 	"os"
+	"sync"
 
 	"github.com/IceWhaleTech/CasaOS-Common/utils/jwt"
 	"github.com/IceWhaleTech/CasaOS-Common/utils/logger"
@@ -39,7 +40,44 @@ type UserService interface {
 	GetKeyPair() (*ecdsa.PrivateKey, *ecdsa.PublicKey)
 }
 
-var UserRegisterHash = make(map[string]string)
+// RegisterKeyStore is a concurrency-safe store of one-time registration keys
+// issued during the first-boot wizard. Every key issued while the system is
+// uninitialized can be used to complete exactly one registration.
+type RegisterKeyStore struct {
+	mu   sync.Mutex
+	keys map[string]struct{}
+}
+
+// UserRegisterKeys holds the registration keys handed out by the init check.
+var UserRegisterKeys = NewRegisterKeyStore()
+
+func NewRegisterKeyStore() *RegisterKeyStore {
+	return &RegisterKeyStore{keys: make(map[string]struct{})}
+}
+
+// Issue adds a new registration key.
+func (s *RegisterKeyStore) Issue(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keys[key] = struct{}{}
+}
+
+// Consume atomically checks a key and removes it, so the same key can never
+// be consumed twice, even under concurrent registration attempts.
+func (s *RegisterKeyStore) Consume(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.keys[key]; !ok {
+		return false
+	}
+	delete(s.keys, key)
+	return true
+}
+
+// Restore puts a key back after a failed registration so the device can retry.
+func (s *RegisterKeyStore) Restore(key string) {
+	s.Issue(key)
+}
 
 type userService struct {
 	privateKey *ecdsa.PrivateKey // keep this private - NEVER expose it!!!
@@ -67,7 +105,7 @@ func (u *userService) CreateUser(m model.UserDBModel) model.UserDBModel {
 }
 
 func (u *userService) GetUserCount() (userCount int64) {
-	u.db.Find(&model.UserDBModel{}).Count(&userCount)
+	u.db.Model(&model.UserDBModel{}).Count(&userCount)
 	return
 }
 

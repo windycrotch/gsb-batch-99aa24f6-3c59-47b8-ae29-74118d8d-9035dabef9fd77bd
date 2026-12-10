@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/IceWhaleTech/CasaOS-Common/external"
@@ -34,10 +35,14 @@ import (
 	uuid "github.com/satori/go.uuid"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
-	"golang.org/x/time/rate"
 
 	"github.com/IceWhaleTech/CasaOS-UserService/service"
 )
+
+// registerMu serializes the key-consumption + user-creation critical section
+// so that concurrent registrations competing for the same key result in
+// exactly one success and no duplicate users.
+var registerMu sync.Mutex
 
 // @Summary register user
 // @Router /user/register/ [post]
@@ -48,10 +53,6 @@ func PostUserRegister(ctx echo.Context) error {
 	username := json["username"]
 	pwd := json["password"]
 	key := json["key"]
-	if _, ok := service.UserRegisterHash[key]; !ok {
-		return ctx.JSON(common_err.CLIENT_ERROR,
-			model.Result{Success: common_err.KEY_NOT_EXIST, Message: common_err.GetMsg(common_err.KEY_NOT_EXIST)})
-	}
 
 	if len(username) == 0 || len(pwd) == 0 {
 		return ctx.JSON(common_err.CLIENT_ERROR,
@@ -61,8 +62,22 @@ func PostUserRegister(ctx echo.Context) error {
 		return ctx.JSON(common_err.CLIENT_ERROR,
 			model.Result{Success: common_err.PWD_IS_TOO_SIMPLE, Message: common_err.GetMsg(common_err.PWD_IS_TOO_SIMPLE)})
 	}
+
+	registerMu.Lock()
+	defer registerMu.Unlock()
+
+	// Atomically consume the one-time key: only the first request holding a
+	// valid key proceeds; all others fail with a clear error.
+	if !service.UserRegisterKeys.Consume(key) {
+		return ctx.JSON(common_err.CLIENT_ERROR,
+			model.Result{Success: common_err.KEY_NOT_EXIST, Message: common_err.GetMsg(common_err.KEY_NOT_EXIST)})
+	}
+
+	// From here on, any failure must restore the key and leave no partial
+	// user behind, so the device can retry registration cleanly.
 	oldUser := service.MyService.User().GetUserInfoByUserName(username)
 	if oldUser.Id > 0 {
+		service.UserRegisterKeys.Restore(key)
 		return ctx.JSON(common_err.CLIENT_ERROR,
 			model.Result{Success: common_err.USER_EXIST, Message: common_err.GetMsg(common_err.USER_EXIST)})
 	}
@@ -74,14 +89,78 @@ func PostUserRegister(ctx echo.Context) error {
 
 	user = service.MyService.User().CreateUser(user)
 	if user.Id == 0 {
+		service.UserRegisterKeys.Restore(key)
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR)})
 	}
-	file.MkDir(config.AppInfo.UserDataPath + "/" + strconv.Itoa(user.Id))
-	delete(service.UserRegisterHash, key)
+
+	if err := file.IsNotExistMkDir(config.AppInfo.UserDataPath + "/" + strconv.Itoa(user.Id)); err != nil {
+		// roll back the half-created user and restore the key
+		service.MyService.User().DeleteUserById(strconv.Itoa(user.Id))
+		service.UserRegisterKeys.Restore(key)
+		logger.Error("failed to create user data path, rolled back user creation", zap.Error(err))
+		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR)})
+	}
+
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS)})
 }
 
-var limiter = rate.NewLimiter(rate.Every(time.Minute), 5)
+// loginAttemptWindow tracks login attempts of a single source within a fixed
+// time window.
+type loginAttemptWindow struct {
+	start time.Time
+	count int
+}
+
+// sourceRateLimiter limits login attempts per source (client IP): each source
+// gets its own fixed window, so sources never affect each other and a limited
+// source recovers automatically once its window expires.
+type sourceRateLimiter struct {
+	mu       sync.Mutex
+	limit    int
+	window   time.Duration
+	attempts map[string]*loginAttemptWindow
+}
+
+func newSourceRateLimiter(limit int, window time.Duration) *sourceRateLimiter {
+	return &sourceRateLimiter{
+		limit:    limit,
+		window:   window,
+		attempts: make(map[string]*loginAttemptWindow),
+	}
+}
+
+// Allow reports whether a login attempt from the given source is permitted.
+func (l *sourceRateLimiter) Allow(source string) bool {
+	now := time.Now()
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// lazy cleanup of expired windows to avoid unbounded growth
+	if len(l.attempts) > 1024 {
+		for k, w := range l.attempts {
+			if now.Sub(w.start) >= l.window {
+				delete(l.attempts, k)
+			}
+		}
+	}
+
+	w, ok := l.attempts[source]
+	if !ok || now.Sub(w.start) >= l.window {
+		l.attempts[source] = &loginAttemptWindow{start: now, count: 1}
+		return true
+	}
+
+	if w.count >= l.limit {
+		return false
+	}
+
+	w.count++
+	return true
+}
+
+// loginLimiter allows at most 5 login attempts per minute per source.
+var loginLimiter = newSourceRateLimiter(5, time.Minute)
 
 // @Summary login
 // @Produce  application/json
@@ -92,7 +171,7 @@ var limiter = rate.NewLimiter(rate.Every(time.Minute), 5)
 // @Success 200 {string} string "ok"
 // @Router /user/login [post]
 func PostUserLogin(ctx echo.Context) error {
-	if !limiter.Allow() {
+	if !loginLimiter.Allow(ctx.RealIP()) {
 		return ctx.JSON(common_err.TOO_MANY_REQUEST,
 			model.Result{
 				Success: common_err.TOO_MANY_LOGIN_REQUESTS,
@@ -754,11 +833,14 @@ func GetUserStatus(ctx echo.Context) error {
 	data := make(map[string]interface{}, 2)
 
 	if service.MyService.User().GetUserCount() > 0 {
+		// already initialized: report it and never hand out new keys
 		data["initialized"] = true
 		data["key"] = ""
 	} else {
+		// not initialized: every device gets its own one-time key, so
+		// multiple devices can bootstrap in parallel
 		key := uuid.NewV4().String()
-		service.UserRegisterHash[key] = key
+		service.UserRegisterKeys.Issue(key)
 		data["key"] = key
 		data["initialized"] = false
 	}
