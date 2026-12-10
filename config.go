@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -59,10 +60,15 @@ const (
 	awsSesDefaultRegion      = "us-east-1"
 	defaultMaxAttachmentSize = 40 << 20 // 40 MiB, the largest message the API providers accept
 	defaultSendTimeout       = time.Minute
-	maxBccRecipients         = 50
-	maxCcRecipients          = 50
-	maxToRecipients          = 50
-	redactedValue            = "[REDACTED]"
+
+	// defaultMaxIdempotencyKeys bounds the idempotency store; 10000 small
+	// records keep its memory footprint far below 64 MiB
+	defaultMaxIdempotencyKeys = 10000
+
+	maxBccRecipients = 50
+	maxCcRecipients  = 50
+	maxToRecipients  = 50
+	redactedValue    = "[REDACTED]"
 
 	// Importance headers applied when an email is marked as important
 	headerXPriority       = "X-Priority"
@@ -83,6 +89,7 @@ type MailService struct { //nolint:recvcheck // value receivers on MarshalJSON/S
 	EmailCSS               []byte                       `json:"email_css" mapstructure:"email_css"`                     // default css pre-parsed into bytes
 	Logger                 *slog.Logger                 `json:"-" mapstructure:"-"`                                     // logger for warnings (default: slog.Default())
 	providers              map[ServiceProvider]Provider // registered providers
+	idem                   *idempotencyStore            // idempotency records, created on first idempotent send
 	AwsSesAccessID         string                       `json:"aws_ses_access_id" mapstructure:"aws_ses_access_id"`                 // aws iam access id for ses service
 	AwsSesConfigurationSet string                       `json:"aws_ses_configuration_set" mapstructure:"aws_ses_configuration_set"` // optional ses configuration set (ie: for open/click tracking events)
 	AwsSesEndpoint         string                       `json:"aws_ses_endpoint" mapstructure:"aws_ses_endpoint"`                   // ie: https://email.us-east-1.amazonaws.com
@@ -106,6 +113,7 @@ type MailService struct { //nolint:recvcheck // value receivers on MarshalJSON/S
 	MaxBccRecipients       int                          `json:"max_bcc_recipients" mapstructure:"max_bcc_recipients"`               // max amount for BCC
 	MaxCcRecipients        int                          `json:"max_cc_recipients" mapstructure:"max_cc_recipients"`                 // max amount for CC
 	MaxToRecipients        int                          `json:"max_to_recipients" mapstructure:"max_to_recipients"`                 // max amount for TO
+	MaxIdempotencyKeys     int                          `json:"max_idempotency_keys" mapstructure:"max_idempotency_keys"`           // max idempotency records kept in memory (0 or negative: 10000)
 	SMTPPort               int                          `json:"smtp_port" mapstructure:"smtp_port"`                                 // ie: 587 (default), 465 (implicit TLS) or 25
 	AutoText               bool                         `json:"auto_text" mapstructure:"auto_text"`                                 // whether to automatically generate a text part for messages that are not given text
 	Important              bool                         `json:"important" mapstructure:"important"`                                 // whether this message is important, and should be delivered ahead of non-important messages
@@ -348,6 +356,19 @@ func (m *MailService) logger() *slog.Logger {
 		return m.Logger
 	}
 	return slog.Default()
+}
+
+// idemStoreInit guards the lazy creation of per-service idempotency stores
+var idemStoreInit sync.Mutex
+
+// idemStore returns the service's idempotency store, creating it on first use
+func (m *MailService) idemStore() *idempotencyStore {
+	idemStoreInit.Lock()
+	defer idemStoreInit.Unlock()
+	if m.idem == nil {
+		m.idem = newIdempotencyStore(m.MaxIdempotencyKeys)
+	}
+	return m.idem
 }
 
 // redacted returns a copy of the service with every secret replaced

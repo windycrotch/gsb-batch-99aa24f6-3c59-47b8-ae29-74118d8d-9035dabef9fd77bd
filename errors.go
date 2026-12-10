@@ -27,6 +27,7 @@ var (
 	ErrMaxCcRecipientsReached  = errors.New("max CC recipient limit reached")
 	ErrMaxBccRecipientsReached = errors.New("max BCC recipient limit reached")
 	ErrUnsupportedFeature      = errors.New("email uses a feature the service provider does not support")
+	ErrSendInterrupted         = errors.New("send was interrupted before a provider accepted the email")
 
 	// Provider errors
 	ErrInvalidAWSResponse = errors.New("aws ses did not return expected valid response")

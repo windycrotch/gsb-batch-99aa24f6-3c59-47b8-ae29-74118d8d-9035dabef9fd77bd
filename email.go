@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	texttemplate "text/template"
 	"time"
 
@@ -51,10 +52,11 @@ type Email struct {
 	FromAddress      string            `json:"from_address" mapstructure:"from_address"`
 	FromName         string            `json:"from_name" mapstructure:"from_name"`
 	HTMLContent      string            `json:"html_content" mapstructure:"html_content"`
-	IdempotencyKey   string            `json:"idempotency_key" mapstructure:"idempotency_key"` // prevents duplicate sends on retry (provider dependent)
+	IdempotencyKey   string            `json:"idempotency_key" mapstructure:"idempotency_key"` // one real delivery per key per service instance (see MailService.Send)
 	PlainTextContent string            `json:"plain_text_content" mapstructure:"plain_text_content"`
 	ReplyToAddress   string            `json:"reply_to_address" mapstructure:"reply_to_address"`
 	Subject          string            `json:"subject" mapstructure:"subject"`
+	attachMu         sync.Mutex        // guards buffering reader attachments into Attachment.Content
 	AutoText         bool              `json:"auto_text" mapstructure:"auto_text"`
 	Important        bool              `json:"important" mapstructure:"important"`
 	TrackClicks      bool              `json:"track_clicks" mapstructure:"track_clicks"`
@@ -65,8 +67,9 @@ type Email struct {
 // Attachment is the email file attachment.
 //
 // Set either Content or FileReader. A FileReader can only be read once, so
-// MailService.Send reads it into Content before sending; the email can then
-// be retried or sent through another provider. Set ContentID to embed the
+// MailService.Send reads it into Content before sending (and then clears
+// FileReader); the email can then be retried or sent through another provider
+// and every provider sees the same bytes. Set ContentID to embed the
 // attachment inline, referenced from the HTML as <img src="cid:ContentID">.
 type Attachment struct {
 	FileName   string    `json:"file_name" mapstructure:"file_name"`
@@ -283,14 +286,26 @@ func (m *MailService) SendEmail(ctx context.Context, email *Email, provider Serv
 //
 // With several providers, each is tried in order until one accepts the email
 // (failover); with none, every available provider is tried in the order they
-// were loaded. Failover resends the whole email, so a provider that fails
-// after accepting it (ie: a timeout on the response) can cause a duplicate.
+// were loaded. A provider listed more than once is only tried once. Failover
+// resends the whole email, so a provider that fails after accepting it (ie: a
+// timeout on the response) can cause a duplicate delivery unless the email
+// carries an idempotency key.
 //
-// Reader-based attachments are read into Attachment.Content first, so the
-// same email can be retried or sent again.
+// When Email.IdempotencyKey is set, the key is recorded in the service's
+// in-memory store: the first call sends, and any other call with the same key
+// (concurrent or later) returns the recorded outcome - the first send's result
+// or its error - without calling any provider again, so one key produces at
+// most one real delivery per service instance. The store keeps at most
+// MaxIdempotencyKeys records (default 10000), evicting the least recently
+// used, and does not survive a restart.
+//
+// Reader-based attachments are read into Attachment.Content once, so every
+// provider and every retry sees the same bytes.
 func (m *MailService) Send(ctx context.Context, email *Email, providers ...ServiceProvider) (*SendResult, error) {
 	if len(providers) == 0 {
 		providers = slices.Clone(m.AvailableProviders)
+	} else {
+		providers = dedupeProviders(providers)
 	}
 	if len(providers) == 0 {
 		return nil, ErrNoServiceProvider
@@ -302,6 +317,26 @@ func (m *MailService) Send(ctx context.Context, email *Email, providers ...Servi
 			return nil, providerNotFoundErr(id, m.AvailableProviders)
 		}
 	}
+
+	// An idempotency key pins the email to one real delivery per service instance
+	if email != nil && len(email.IdempotencyKey) > 0 {
+		return m.sendIdempotent(ctx, email, providers)
+	}
+	return m.send(ctx, email, providers)
+}
+
+// send validates the email, buffers its attachments and tries the providers in
+// order until one accepts it
+func (m *MailService) send(ctx context.Context, email *Email, providers []ServiceProvider) (*SendResult, error) {
+	if email == nil {
+		return nil, ErrMissingContent
+	}
+
+	// Serialize sends of the same email object: the first send buffers reader
+	// attachments into Content, and every provider (and every retry) must see
+	// the same attachment bytes
+	email.attachMu.Lock()
+	defer email.attachMu.Unlock()
 
 	// Validate the email and load the attachments
 	if err := m.validateEmail(email); err != nil {
@@ -327,6 +362,22 @@ func (m *MailService) Send(ctx context.Context, email *Email, providers ...Servi
 		}
 	}
 	return nil, errors.Join(errs...)
+}
+
+// dedupeProviders returns the provider IDs with duplicates removed, keeping
+// the first occurrence, so one send never delivers through the same provider
+// twice
+func dedupeProviders(providers []ServiceProvider) []ServiceProvider {
+	seen := make(map[ServiceProvider]struct{}, len(providers))
+	list := make([]ServiceProvider, 0, len(providers))
+	for _, id := range providers {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		list = append(list, id)
+	}
+	return list
 }
 
 // sendWith sends the email with one provider, checking the requested features

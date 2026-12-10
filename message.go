@@ -310,7 +310,8 @@ func detectContentType(name string, content []byte) string {
 
 // bufferAttachments reads every reader-only attachment into Attachment.Content
 // so the email can be sent more than once, enforcing a total size limit
-// (limit <= 0 disables the limit)
+// (limit <= 0 disables the limit). A reader that was consumed is cleared, so a
+// drained reader can never be re-read into an empty or truncated attachment
 func bufferAttachments(email *Email, limit int64) error {
 	var total int64
 	for i := range email.Attachments {
@@ -337,6 +338,7 @@ func bufferAttachments(email *Email, limit int64) error {
 			return fmt.Errorf("%w: limit is %d bytes", ErrAttachmentsTooLarge, limit)
 		}
 		att.Content = content
+		att.FileReader = nil
 	}
 	return nil
 }

@@ -151,6 +151,7 @@ provider options) are in [examples/examples.go](examples/examples.go).
 ### Features
 - Supports multiple service providers _(below)_, plus your own through the `Provider` interface
 - Failover across providers, with the provider's message id returned from `Send`
+- Idempotent sends: one `IdempotencyKey` produces at most one real delivery per service instance
 - Provider-specific features through typed options _(ie: Postmark message streams, SendGrid templates, Mailgun test mode)_
 - AWS SES via static keys or the default credential chain _(IAM role)_
 - [SMTP](https://en.wikipedia.org/wiki/Simple_Mail_Transfer_Protocol) with STARTTLS or implicit TLS, optional authentication, and timeouts
@@ -215,8 +216,16 @@ err = mail.SendEmail(ctx, email, gomail.SMTP)
 ```
 
 Every send is bounded by `SendTimeout` (default one minute) and honors the
-context. Attachments added with a reader are buffered on the first send, so the
-same email can be retried or failed over.
+context. Attachments added with a reader are read into memory exactly once, so
+every provider in the failover chain - and every retry of the same email -
+sees the same bytes.
+
+Set `Email.IdempotencyKey` to pin an email to one real delivery per service
+instance: the first call sends, and any other call with the same key
+(concurrent or later) returns the recorded result or error without calling a
+provider again. The in-memory store keeps the most recent `MaxIdempotencyKeys`
+records (default 10000, evicting the least recently used) and is lost on
+restart.
 </details>
 
 <details>
