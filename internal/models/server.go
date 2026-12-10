@@ -24,6 +24,13 @@ type Server struct {
 	UpdatedAt          time.Time              `json:"updated_at"`
 }
 
+// IsExpired reports whether the server has not been refreshed for at least ttl
+// relative to now. The expiry boundary is inclusive: a room whose last
+// update is exactly ttl old is considered offline.
+func (s ServerModel) IsExpired(now time.Time, ttl time.Duration) bool {
+	return now.Sub(s.UpdatedAt) >= ttl
+}
+
 func (s *ServerModel) ToServer() Server {
 	return Server{
 		Name:               s.Name,

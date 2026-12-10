@@ -86,7 +86,11 @@ func (s *searchService) MatchSearch(req models.SearchRequest, data models.Server
 	if !ok {
 		return false, fmt.Errorf("cannot apply match operator to non-string field: %s", req.Field)
 	}
-	return strings.Contains(strings.ToLower(strVal), strings.ToLower(req.Query.Value.(string))), nil
+	needle, ok := req.Query.Value.(string)
+	if !ok {
+		return false, fmt.Errorf("match operator requires a string value for field: %s", req.Field)
+	}
+	return strings.Contains(strings.ToLower(strVal), strings.ToLower(needle)), nil
 }
 
 func (s *searchService) InSearch(req models.SearchRequest, data models.Server) (bool, error) {
@@ -165,7 +169,7 @@ func (s *searchService) LtSearch(req models.SearchRequest, data models.Server) (
 	}
 	serverInt, err := castToInt(fieldVal)
 	if err != nil {
-		return false, nil
+		return false, err
 	}
 	return serverInt < neededInt, nil
 }
@@ -188,6 +192,9 @@ func getFieldValue(data models.Server, field string) (interface{}, error) {
 }
 
 func castToInt(data interface{}) (int, error) {
+	if data == nil {
+		return 0, errors.New("invalid type: nil")
+	}
 	myType := reflect.TypeOf(data)
 	if k := myType.Kind(); k == reflect.Int {
 		return data.(int), nil
