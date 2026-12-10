@@ -1,6 +1,8 @@
 package ctrl
 
 import (
+	"strconv"
+
 	"github.com/waybeams/waybeams/examples/todo/model"
 	"github.com/waybeams/waybeams/pkg/ctrl"
 	"github.com/waybeams/waybeams/pkg/events"
@@ -18,7 +20,7 @@ func ItemSpec(model *model.Item, index int) spec.ReadWriter {
 		bgColor = 0x9e9e9eff
 	}
 	return ctrl.HBox(
-		opts.Key("item-"+string(index)),
+		opts.Key("item-"+strconv.Itoa(index)),
 		opts.BgColor(bgColor),
 		opts.StrokeColor(0x333333ff),
 		opts.StrokeSize(1),

@@ -19,6 +19,7 @@ type Delegate interface {
 	SetActualSize(d spec.Writer, size float64)
 	SetChildrenSize(d spec.Writer, size float64)
 	SetContentSize(d spec.Writer, size float64)
+	SetMaxSize(d spec.Writer, size float64)
 	SetPosition(d spec.Writer, pos float64)
 	SetSize(d spec.ReadWriter, size float64) float64
 	Size(d spec.Reader) float64

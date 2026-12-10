@@ -18,6 +18,7 @@ type Scheduler struct {
 	lastWindowHeight float64
 	lastWindowWidth  float64
 	root             spec.ReadWriter
+	resizeUnsub      events.Unsubscriber
 	shouldRender     bool
 	shouldLayout     bool
 	shouldDraw       bool
@@ -31,13 +32,20 @@ func (s *Scheduler) specInvalidatedHandler(e events.Event) {
 
 func (s *Scheduler) renderSpecs() {
 	if s.shouldRender {
-		root := s.root
+		// Release the previous tree's subscriptions before replacing it. Each
+		// invalidation rebuilds the whole spec tree; without releasing the old
+		// one, its per-node handlers would remain reachable through the event
+		// emitters and accumulate over the lifetime of the window.
+		if s.root != nil {
+			spec.UnsubTree(s.root)
+		}
+
 		w, h := s.window.Width(), s.window.Height()
 		s.lastWindowHeight = h
 		s.lastWindowWidth = w
 
 		// Create a new Spec tree and store it.
-		root = s.factory()
+		root := s.factory()
 		s.root = root
 		root.On(events.Invalidated, s.specInvalidatedHandler)
 	}
@@ -60,7 +68,10 @@ func (s *Scheduler) drawSpecs() {
 
 func (s *Scheduler) Listen() {
 	s.window.Init()
-	s.window.OnResize(s.windowResizedHandler)
+	// Retain the resize unsubscriber so Close can release the window-level
+	// subscription and repeated open/close cycles cannot grow its handler
+	// count.
+	s.resizeUnsub = s.window.OnResize(s.windowResizedHandler)
 
 	s.surface.Init()
 
@@ -109,9 +120,28 @@ func (s *Scheduler) frameHandler(pollEvents bool) bool {
 }
 
 func (s *Scheduler) Close() {
+	if s.isClosed {
+		return
+	}
+	s.isClosed = true
+
+	// Tear down the active spec tree first so all node-level event
+	// subscriptions and handlers are released before the host resources go
+	// away.
+	if s.root != nil {
+		spec.UnsubTree(s.root)
+		s.root = nil
+	}
+
+	// Release the window resize subscription.
+	if s.resizeUnsub != nil {
+		s.resizeUnsub()
+		s.resizeUnsub = nil
+	}
+
+	// Release render resources held by the drawing surface.
 	s.surface.Close()
 	s.Window().Close()
-	s.isClosed = true
 }
 
 func (s *Scheduler) Root() spec.ReadWriter {

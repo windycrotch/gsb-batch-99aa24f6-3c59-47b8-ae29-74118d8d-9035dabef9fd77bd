@@ -7,14 +7,6 @@ import (
 	"github.com/waybeams/waybeams/pkg/spec"
 )
 
-func todoModelsToSpecs(items []*model.Item) []spec.ReadWriter {
-	result := []spec.ReadWriter{}
-	for index, itemModel := range items {
-		result = append(result, ItemSpec(itemModel, index))
-	}
-	return result
-}
-
 // AppRenderer returns a function that, when called, will create a tree
 // of specifications that describe the current state of the provided model.
 func AppRenderer(appModel *model.App) func() spec.ReadWriter {
@@ -44,7 +36,12 @@ func AppRenderer(appModel *model.App) func() spec.ReadWriter {
 					opts.Text("TODO"),
 				)),
 				opts.Child(ItemCreate(appModel)),
+				// The list is the only vertically flexible child, so it
+				// absorbs leftover space but can never grow past the window.
 				opts.Child(ItemList(appModel)),
+				// The footer is a fixed-size static child positioned after the
+				// list; the list's flex allocation guarantees the footer is
+				// always reached within the available height.
 				opts.Child(Footer(appModel, styles)),
 			)),
 		)

@@ -20,6 +20,7 @@ type Reader interface {
 
 	Invalidate()
 	Factory() func() ReadWriter
+	HandlerCount() int
 	SiblingsFactory() func() []ReadWriter
 	Text() string
 	Value() interface{}
@@ -162,6 +163,25 @@ func (c *Spec) UnsubAll() {
 	for _, unsub := range c.unsubs {
 		unsub()
 	}
+	// Drop the released handles so repeated teardown/setup cycles cannot
+	// accumulate stale entries across window reopens.
+	c.unsubs = nil
+}
+
+// UnsubTree releases every event subscription on this node and all of its
+// descendants and then clears their handler registries. It is the teardown
+// counterpart to building a spec tree and is invoked when a window closes so
+// that reopening the window starts from a clean subscription baseline rather
+// than monotonically accumulating handlers.
+func UnsubTree(rw ReadWriter) {
+	if rw == nil {
+		return
+	}
+	for _, child := range rw.Children() {
+		UnsubTree(child)
+	}
+	rw.UnsubAll()
+	rw.RemoveAllHandlers()
 }
 
 func (c *Spec) Bubble(event events.Event) {

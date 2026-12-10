@@ -28,8 +28,10 @@ func ItemCreate(model *model.App, options ...spec.Option) spec.ReadWriter {
 		opts.On(events.Submitted, func(e events.Event) {
 			m := e.Payload().(map[string]interface{})
 			model.CreateItem(m[NewItemInput].(string))
-			// TODO(lbayes): FOLLOWING SHOULD NOT BE NECESSARY!
-			input.SetText("")
+			// The model resets EnteredText on CreateItem and the next render
+			// rebuilds this control from the model, so the empty value is
+			// reflected through the normal data flow without reaching into a
+			// stale control instance.
 		}),
 		// Allow option overrides
 		opts.Bag(options...),

@@ -96,6 +96,10 @@ func (h *horizontalDelegate) SetContentSize(d spec.Writer, size float64) {
 	d.SetContentWidth(size)
 }
 
+func (h *horizontalDelegate) SetMaxSize(d spec.Writer, size float64) {
+	d.SetMaxWidth(size)
+}
+
 func (h *horizontalDelegate) SetPosition(d spec.Writer, pos float64) {
 	d.SetX(pos)
 }

@@ -96,6 +96,10 @@ func (v *verticalDelegate) SetContentSize(d spec.Writer, size float64) {
 	d.SetContentHeight(size)
 }
 
+func (v *verticalDelegate) SetMaxSize(d spec.Writer, size float64) {
+	d.SetMaxHeight(size)
+}
+
 func (v *verticalDelegate) SetPosition(d spec.Writer, pos float64) {
 	d.SetY(pos)
 }

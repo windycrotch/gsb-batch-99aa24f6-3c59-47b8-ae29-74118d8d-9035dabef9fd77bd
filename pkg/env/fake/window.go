@@ -10,6 +10,8 @@ import (
 const DefaultFrameRate = 12
 
 type FakeWindow struct {
+	events.EmitterBase
+
 	width      float64
 	height     float64
 	pixelRatio float64
@@ -46,8 +48,18 @@ func (f *FakeWindow) BeginFrame() {
 func (f *FakeWindow) EndFrame() {
 }
 
+// ResizedEvent mirrors the GLFW window's resize event name.
+const ResizedEvent = "GlfwWindowResized"
+
+// OnResize registers a resize handler and returns a working unsubscriber so
+// lifecycle code can release the subscription on close.
 func (f *FakeWindow) OnResize(handler events.EventHandler) events.Unsubscriber {
-	return nil
+	return f.On(ResizedEvent, handler)
+}
+
+// EmitResize fires a resize event, driving headless tests.
+func (f *FakeWindow) EmitResize() {
+	f.Emit(events.New(ResizedEvent, f, nil))
 }
 
 func (f *FakeWindow) PollEvents() {

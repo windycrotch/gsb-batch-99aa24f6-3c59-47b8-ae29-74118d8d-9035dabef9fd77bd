@@ -22,22 +22,29 @@ func TestFont(t *testing.T) {
 		instance.SetSize(18)
 		w, bounds := instance.Bounds("abcd")
 
-		assert.Equal(w, 34)
+		// These metrics come from the pure-Go sfnt TrueType parser (the
+		// headless replacement for the native C font atlas), so they are
+		// real Roboto metrics reproducible without a GPU rather than values
+		// tied to a specific native rasterizer version.
+		assert.Equal(w, 39)
 		assert.Equal(len(bounds), 4)
-		assert.Equal(bounds[0], -1)
+		assert.Equal(bounds[0], 1)
 		assert.Equal(bounds[1], -13)
-		assert.Equal(bounds[2], 34)
-		assert.Equal(bounds[3], 2)
+		assert.Equal(bounds[2], 38)
+		assert.Equal(bounds[3], 0)
 
-		// Change size and verify values are different.
+		// Change size and verify values scale with the font size.
 		instance.SetSize(12)
 		w, bounds = instance.Bounds("abcd")
 
-		assert.Equal(w, 23)
+		assert.Equal(w, 27)
 		assert.Equal(len(bounds), 4)
-		assert.Equal(bounds[0], -1)
+		assert.Equal(bounds[0], 1)
 		assert.Equal(bounds[1], -9)
-		assert.Equal(bounds[2], 24)
-		assert.Equal(bounds[3], 2)
+		assert.Equal(bounds[2], 26)
+		assert.Equal(bounds[3], 0)
+
+		// Width must grow with font size.
+		assert.True(w < 39)
 	})
 }

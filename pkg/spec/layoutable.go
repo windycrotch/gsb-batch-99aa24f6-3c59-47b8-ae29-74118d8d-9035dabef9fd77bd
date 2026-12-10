@@ -96,6 +96,8 @@ type LayoutableReader interface {
 	ContentHeight() float64
 	ContentWidth() float64
 	ExcludeFromLayout() bool
+	ExplicitHeight() float64
+	ExplicitWidth() float64
 	FlexHeight() float64
 	FlexWidth() float64
 	Gutter() float64
@@ -221,6 +223,18 @@ func (c *Spec) SetHeight(h float64) {
 	c.height = h
 }
 
+// ExplicitWidth returns the raw, content- and constraint-independent width
+// input field. A zero value means no width was directly assigned, i.e. the
+// reported Width() is derived from content or children.
+func (c *Spec) ExplicitWidth() float64 {
+	return c.width
+}
+
+// ExplicitHeight returns the raw height input field. See ExplicitWidth.
+func (c *Spec) ExplicitHeight() float64 {
+	return c.height
+}
+
 func (c *Spec) ChildrenWidth() float64 {
 	return c.childrenWidth
 }
@@ -254,41 +268,55 @@ func (c *Spec) SetContentHeight(size float64) {
 }
 
 func (c *Spec) Width() float64 {
-	actual := c.width
 	padding := c.HorizontalPadding()
 
-	if c.maxWidth > 0 && actual > c.maxWidth {
-		actual = c.maxWidth
+	// An explicitly assigned width is authoritative. The layout engine
+	// assigns an explicit width to every node it sizes (including clipping a
+	// container to its window-derived envelope), so content must not re-expand
+	// it. Nodes with no explicit width shrink-wrap their content/children.
+	if c.width > 0 {
+		return applyWidthBounds(c, c.width)
 	}
-	if c.minWidth > 0 && actual < c.minWidth {
-		actual = c.minWidth
+
+	contentBased := c.contentWidth
+	if c.childrenWidth > contentBased {
+		contentBased = c.childrenWidth
 	}
-	if c.childrenWidth > 0 && actual < c.childrenWidth+padding {
-		actual = c.childrenWidth + padding
+	return applyWidthBounds(c, contentBased+padding)
+}
+
+func applyWidthBounds(c *Spec, value float64) float64 {
+	if c.minWidth > 0 && value < c.minWidth {
+		value = c.minWidth
 	}
-	if c.contentWidth > 0 && actual < c.contentWidth+padding {
-		actual = c.contentWidth + padding
+	if c.maxWidth > 0 && value > c.maxWidth {
+		value = c.maxWidth
 	}
-	return actual
+	return value
 }
 
 func (c *Spec) Height() float64 {
-	actual := c.height
 	padding := c.VerticalPadding()
 
-	if c.maxHeight > 0 && actual > c.maxHeight {
-		actual = c.maxHeight
+	if c.height > 0 {
+		return applyHeightBounds(c, c.height)
 	}
-	if c.minHeight > 0 && actual < c.minHeight {
-		actual = c.minHeight
+
+	contentBased := c.contentHeight
+	if c.childrenHeight > contentBased {
+		contentBased = c.childrenHeight
 	}
-	if c.childrenHeight > 0 && actual < c.childrenHeight+padding {
-		actual = c.childrenHeight + padding
+	return applyHeightBounds(c, contentBased+padding)
+}
+
+func applyHeightBounds(c *Spec, value float64) float64 {
+	if c.minHeight > 0 && value < c.minHeight {
+		value = c.minHeight
 	}
-	if c.contentHeight > 0 && actual < c.contentHeight+padding {
-		actual = c.contentHeight + padding
+	if c.maxHeight > 0 && value > c.maxHeight {
+		value = c.maxHeight
 	}
-	return actual
+	return value
 }
 
 func (c *Spec) SetPrefWidth(value float64) {

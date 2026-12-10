@@ -135,6 +135,12 @@ func (e *EmitterBase) RemoveAllHandlers() bool {
 	return found
 }
 
+// HandlerCount reports the number of handlers currently registered. It is
+// used by lifecycle tests to verify that subscriptions are released.
+func (e *EmitterBase) HandlerCount() int {
+	return len(e.handlers)
+}
+
 func (e *EmitterBase) Bubble(event Event) {
 	// NOTE(lbayes): Spec overrides this method and implements support
 	// that requires access to the Composable interface.

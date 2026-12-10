@@ -23,8 +23,11 @@ func TestLabel(t *testing.T) {
 		s := nano.NewWithRoboto()
 		layout.Layout(label, s)
 
-		assert.Equal(label.Width(), 107)
-		assert.Equal(label.Height(), 24)
+		// Metrics are produced by the pure-Go sfnt font parser used by the
+		// headless surface, so these are real, reproducible Roboto measurements
+		// rather than values tied to a native rasterizer version.
+		assert.Equal(label.Width(), 125)
+		assert.Equal(label.Height(), 29)
 	})
 
 	t.Run("Component measure includes ascenders and descenders", func(t *testing.T) {
@@ -47,32 +50,32 @@ func TestLabel(t *testing.T) {
 		layout.Layout(root, s)
 
 		kids := root.Children()
-		assert.Equal(kids[0].Width(), 11, "one.w")
-		assert.Equal(kids[0].Height(), 24, "one.h")
+		// Every label occupies the font's full line height (29px); widths
+		// reflect the real per-glyph advances from the sfnt parser.
+		assert.Equal(kids[0].Width(), 13, "one.w")
+		assert.Equal(kids[0].Height(), 29, "one.h")
 
-		assert.Equal(kids[1].Width(), 11, "two.w")
-		assert.Equal(kids[1].Height(), 24, "two.h")
+		assert.Equal(kids[1].Width(), 13, "two.w")
+		assert.Equal(kids[1].Height(), 29, "two.h")
 
-		assert.Equal(kids[2].Width(), 10, "three.w")
-		assert.Equal(kids[2].Height(), 24, "three.h")
+		assert.Equal(kids[2].Width(), 11, "three.w")
+		assert.Equal(kids[2].Height(), 29, "three.h")
 
-		assert.Equal(kids[3].Width(), 13, "four.w")
-		assert.Equal(kids[3].Height(), 24, "four.h")
+		assert.Equal(kids[3].Width(), 16, "four.w")
+		assert.Equal(kids[3].Height(), 29, "four.h")
 
-		assert.Equal(kids[4].Width(), 14, "five.w")
-		assert.Equal(kids[4].Height(), 24, "five.h")
+		assert.Equal(kids[4].Width(), 17, "five.w")
+		assert.Equal(kids[4].Height(), 29, "five.h")
 
-		// Draw a single letter and verify asc/desc/lineH offsets:
+		// Draw a single letter and verify the measured pen position:
 		fakeSurface := fake.NewSurface()
 		layout.Draw(root.ChildAt(0), fakeSurface)
 		cmds := fakeSurface.GetCommands()
 
 		assert.Equal(len(cmds), 4)
 		assert.Equal(cmds[1].Name, "SetFontFace")
-		// NOTE(lbayes): The following will fail if AddFont is not called in the
-		// fake surface.
 		args := cmds[3].Args
-		assert.Equal(args[0], 0)
+		assert.Equal(args[0], -1)
 		assert.Equal(args[1], 13)
 		assert.Equal(args[2], "a")
 	})

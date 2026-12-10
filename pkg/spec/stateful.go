@@ -31,7 +31,20 @@ func (c *Spec) OnState(name string, options ...Option) {
 }
 
 func (c *Spec) SetState(name string) {
+	if c.currentState == name {
+		return
+	}
 	c.currentState = name
+	// Re-apply the option set registered for the new state so visual
+	// properties (e.g. an input's focused/blurred border color) track the
+	// state immediately. Without this, focusing or blurring a control would
+	// update currentState but leave the previously applied styling in place,
+	// leaving the border stuck on the wrong color.
+	if c.HasState(name) {
+		for _, option := range c.getStates()[name] {
+			option(c)
+		}
+	}
 }
 
 func (c *Spec) OptionsForState(stateName string) []Option {
