@@ -58,6 +58,24 @@ IME composition arrives through EventSource's OnIMECompositionStart/Update/End; 
 `{-1, -1}` when the IME hides the caret (`HasCursor`). Every IMEController method and `RequestRedraw` are safe from
 any goroutine.
 
+### IME composition lifecycle
+
+`IMECompositionSession` (one per window) gives those events an explicit lifecycle — start, update,
+commit, cancel, disable on blur — with one owner at a time. A host drives it from the IME and focus
+callbacks; widgets read the composition to render.
+
+- `Start(fieldID, IMEState)` is accepted only for the focused field and returns a monotonic **epoch**.
+  `Update(fieldID, epoch, IMEState)` must carry it: a late update from a field that lost focus, or from a
+  committed/canceled/superseded composition, has a mismatched epoch and is discarded as stale.
+- Focus switches and `Blur` cancel an active composition **without committing**; `Commit` clears state
+  before observers run. An invalid payload (mid-rune/out-of-range `Cursor`/`Selection`, bad UTF-8) is
+  dropped whole, never clamped — the previous valid state is retained.
+- `ApplyDeleteSurrounding(IMEDeleteSurroundingEvent)` applies `Before`/`After` as **UTF-8 byte counts** to
+  the focused field's `IMEFieldBuffer`; any cut inside a rune rejects the whole request, and on success the
+  cursor converges to the cut boundary with valid UTF-8 re-published.
+- All methods are goroutine-safe under one mutex; `IMECompositionObserver` callbacks fire outside the lock
+  so they may re-enter the session.
+
 ### Opaque Handles (8 bytes, zero alloc, GC-safe)
 
 ```go

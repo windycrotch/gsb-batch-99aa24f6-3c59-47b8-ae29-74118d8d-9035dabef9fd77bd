@@ -7,6 +7,9 @@
 //   - EventSource: Interface for window/input events (keyboard, mouse, IME composition)
 //   - IMEController, IMEEventSource: Input Method Editor control and optional events
 //     (ADR-045; UTF-8 byte offsets, see IMETextRange)
+//   - IMECompositionSession: managed composition lifecycle (start/update/commit/cancel/disable),
+//     single-owner focus, epoch-based stale-event rejection and byte-exact delete-surrounding
+//     via IMEFieldBuffer
 //   - PointerEventSource: Interface for unified pointer events (W3C Level 3, mouse+touch+pen)
 //   - WindowProvider: Interface for window geometry, DPI, and redraw requests
 //   - PlatformProvider: Interface for clipboard, cursor, dark mode, accessibility

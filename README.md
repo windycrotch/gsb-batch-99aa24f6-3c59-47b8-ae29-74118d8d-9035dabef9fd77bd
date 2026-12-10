@@ -33,7 +33,7 @@ go get github.com/gogpu/gpucontext
 - **PointerEventSource** — W3C Pointer Events Level 3 (unified mouse/touch/pen)
 - **ScrollEventSource** — Scroll/wheel events with pixel/line/page modes
 - **Texture** — Minimal interface for GPU textures with TextureUpdater/TextureRegionUpdater/TextureDrawer/TextureCreator
-- **IME Support** — Input Method Editor for CJK languages (Chinese, Japanese, Korean)
+- **IME Support** — Input Method Editor for CJK languages (Chinese, Japanese, Korean): UTF-8 byte-offset ranges plus an `IMECompositionSession` managing the full composition lifecycle (start/update/commit/cancel/disable), single-owner focus, stale-event rejection and byte-exact delete-surrounding
 - **WindowChrome** — Custom window chrome for frameless windows (hit testing, minimize/maximize/close) + runtime fullscreen toggle
 - **Registry[T]** — Generic registry with priority-based backend selection
 - **WebGPU Interfaces** — Device, Queue, Adapter, Surface interfaces
@@ -209,6 +209,31 @@ func (input *TextInput) Focus(controller gpucontext.IMEController) {
     }
 }
 ```
+
+`IMECompositionSession` adds the lifecycle management on top of those callbacks. One session per window
+guarantees that at any moment only the focused field holds a composition, that cancel and focus loss never
+commit preedit, and that a field's late updates after a focus switch are dropped as stale rather than
+bleeding onto another field:
+
+```go
+session := gpucontext.NewIMECompositionSession()
+session.RegisterField(fieldID, gpucontext.NewIMEFieldBuffer(document, cursorByteOffset))
+
+session.FocusField(fieldID)                 // only the focused field may compose
+epoch := session.Start(fieldID, gpucontext.IMEState{})
+if !session.Update(fieldID, epoch, state) { // false: stale epoch, foreign field, or invalid UTF-8 range
+    // invalid payloads are dropped whole — the previous valid state is retained, never clamped
+}
+text := session.Commit(fieldID)             // inserts final text and clears the composition
+session.Cancel(fieldID)                     // abandons preedit without inserting anything
+session.Blur()                              // disables IME; an active composition is canceled, not committed
+
+// Delete-surrounding honors UTF-8 *byte* counts; a cut inside a rune rejects the whole request.
+session.ApplyDeleteSurrounding(gpucontext.IMEDeleteSurroundingEvent{Before: 3, After: 0})
+```
+
+All session methods are goroutine-safe (single mutex, allocation-free hot paths); `IMECompositionObserver`
+notifies widgets after each transition, outside the lock so callbacks may re-enter the session.
 
 ### Texture Interface
 

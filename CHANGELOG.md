@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **IME composition session lifecycle** — the deterministic state machine that turns the ADR-045 IME
+  event contract (`OnIMECompositionStart/Update/End`, `OnIMECanceled`, `OnIMEDisabled`) into a managed
+  composition with an explicit lifecycle: start, update, commit, cancel and disable on focus loss. At any
+  moment at most one field holds a composition.
+  - `IMECompositionSession`: one session per window. `Start` is accepted only for the focused field and
+    returns a monotonic epoch; `Update` must carry that epoch, so a late update from a field that lost
+    focus — or from a superseded composition — is recognized as stale and discarded. Focus switches and
+    `Blur` cancel an active composition **without committing** its preedit; `Commit` clears the state
+    before observers run. Cancel and blur never insert preedit text.
+  - Invalid payloads are never clamped: an update whose `Cursor` or `Selection` is off a UTF-8 boundary,
+    out of range, or whose `CompositionText` is invalid UTF-8 is dropped as a whole, leaving the previous
+    valid state in place (the existing `IMETextRange.IsValid` rule, applied at the session boundary).
+  - `IMEFieldBuffer` plus `ApplyDeleteSurrounding` satisfy `IMEDeleteSurroundingEvent` against the focused
+    field. `Before`/`After` are honored as **UTF-8 byte counts, never rune counts**; a request that would
+    cut a multi-byte rune, run past the buffer, or use a negative length is rejected atomically. On success
+    the cursor and anchor converge to the cut boundary and the re-published surrounding text stays valid
+    UTF-8.
+  - `IMECompositionObserver` delivers started/updated/committed/canceled/focus notifications after the
+    state has settled and without the session lock held, so observers may re-enter the session.
+  - Every method is safe from any goroutine under a single mutex; the hot paths are allocation-free. The
+    race-enabled suite drives 200-way concurrent interleavings of cancel/blur/refocus/restart and asserts
+    the single-owner, no-residual-preedit invariants, plus a P95 ≤ 2ms / P99 ≤ 5ms convergence budget
+    (measured in the tens of nanoseconds).
+- The public-API golden floor rises from 346 to 351 exported identifiers (`IMECompositionSession`,
+  `IMECompositionObserver`, `IMEFieldBuffer`, `NewIMECompositionSession`, `NewIMEFieldBuffer`).
+
 ### Changed
 
 - **Go floor raised to 1.27** (`go.mod` `go 1.27.0`). The go line follows the support window N/N−1: 1.25 has reached
