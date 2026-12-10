@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- `serve`: power operations against the same BMC and system are now
+  serialized, so concurrent conflicting operations take effect one at a time
+  instead of interleaving on the machine
+- `serve`: wait-confirmed power operations stop advancing the machine when
+  the client disconnects or the request is cancelled, and report a
+  distinguishable "aborted" outcome instead of escalating to a forced
+  operation after the caller is gone
+- `serve`: graceful shutdown now reports not-ready on `/readyz`, rejects new
+  API requests with a retryable 503, lets accepted requests finish within the
+  shutdown grace period (new `--shutdown-grace` flag /
+  `SERVER_SHUTDOWN_GRACE`), and cancels any remaining BMC I/O when the grace
+  period expires so no goroutine is left talking to a BMC
+
 ### Fixed
 
 - `collect` now honors an explicitly set `--cache` even when standard input is

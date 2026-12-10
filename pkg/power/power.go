@@ -15,7 +15,22 @@ type CrawlableNode struct {
 	ClusterID  string
 	ConnConfig crawler.CrawlerConfig
 	NodeID     string
+	// Manager is the BMC connection authority to use. Nil selects
+	// bmc.DefaultManager, preserving the historical behavior for CLI callers;
+	// the daemon injects its own manager so cached sessions are bound to the
+	// service lifecycle rather than the process-wide default.
+	Manager *bmc.Manager
 }
+
+// manager returns the node's connection authority, defaulting to the
+// process-wide manager when none was injected.
+func (n CrawlableNode) manager() *bmc.Manager {
+	if n.Manager != nil {
+		return n.Manager
+	}
+	return bmc.DefaultManager
+}
+
 type PowerInfo struct {
 	ClusterID string
 	State     schemas.PowerState
@@ -34,7 +49,7 @@ func GetResetTypes(ctx context.Context, node CrawlableNode) ([]schemas.ResetType
 	log.Debug().Msgf("polling %s for reset types", node.ConnConfig.URI)
 
 	// Obtain an active (cached) vendor-aware client
-	client, err := bmc.DefaultManager.CachedClient(ctx, node.ConnConfig)
+	client, err := node.manager().CachedClient(ctx, node.ConnConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +69,7 @@ func GetPowerState(ctx context.Context, node CrawlableNode) (schemas.PowerState,
 	log.Debug().Msgf("polling %s for power states", node.ConnConfig.URI)
 
 	// Obtain an active (cached) vendor-aware client
-	client, err := bmc.DefaultManager.CachedClient(ctx, node.ConnConfig)
+	client, err := node.manager().CachedClient(ctx, node.ConnConfig)
 	if err != nil {
 		return "", err
 	}
@@ -76,7 +91,7 @@ func ResetComputerSystem(ctx context.Context, node CrawlableNode, resetType sche
 	log.Debug().Msgf("resetting computer system %s: %s", node.ClusterID, resetType)
 
 	// Use a fresh (uncached) vendor-aware client and log out when done.
-	client, err := bmc.DefaultManager.Client(ctx, node.ConnConfig)
+	client, err := node.manager().Client(ctx, node.ConnConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +113,7 @@ func ResetOperation(ctx context.Context, node CrawlableNode, op bmc.Operation) (
 	log.Debug().Msgf("performing power operation %q on computer system %s", op, node.ClusterID)
 
 	// Use a fresh (uncached) vendor-aware client and log out when done.
-	client, err := bmc.DefaultManager.Client(ctx, node.ConnConfig)
+	client, err := node.manager().Client(ctx, node.ConnConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +127,7 @@ func ResetOperation(ctx context.Context, node CrawlableNode, op bmc.Operation) (
 func PowerTransition(ctx context.Context, node CrawlableNode, op bmc.Operation, opts bmc.TransitionOptions) (*bmc.TransitionResult, error) {
 	log.Debug().Msgf("performing confirmed power operation %q on computer system %s", op, node.ClusterID)
 
-	client, err := bmc.DefaultManager.Client(ctx, node.ConnConfig)
+	client, err := node.manager().Client(ctx, node.ConnConfig)
 	if err != nil {
 		return nil, err
 	}

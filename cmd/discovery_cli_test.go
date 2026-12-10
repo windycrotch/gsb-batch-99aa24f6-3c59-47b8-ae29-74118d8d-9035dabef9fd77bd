@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,6 +36,9 @@ func TestScanExampleIndentation(t *testing.T) {
 func TestDiscoveryCLI(t *testing.T) {
 	work := t.TempDir()
 	binary := filepath.Join(work, "magellan")
+	if runtime.GOOS == "windows" {
+		binary += ".exe" // Windows cannot execute an extensionless binary
+	}
 	buildCtx, cancelBuild := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancelBuild()
 	build := exec.CommandContext(buildCtx, "go", "build", "-v", "-o", binary, "..")

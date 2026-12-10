@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"net/http"
 	"strings"
@@ -29,6 +30,44 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 				Msg("api request")
 		}()
 		next.ServeHTTP(ww, r)
+	})
+}
+
+// drainGuard rejects new API requests once shutdown begins, so callers get a
+// retryable refusal instead of a half-processed operation. Requests already
+// accepted are tracked (shutdown waits for them up to the grace period) and
+// their contexts are tied to the service lifecycle: when the service root is
+// cancelled at the end of the grace period, every still-running request's
+// context is cancelled too, which aborts its BMC I/O.
+func (s *Server) drainGuard(next http.Handler) http.Handler {
+	reject := func(w http.ResponseWriter) {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "server is shutting down; retry the request later")
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.draining.Load() {
+			reject(w)
+			return
+		}
+		s.inflight.Add(1)
+		if s.draining.Load() {
+			// Lost a race with the shutdown flag; back out so the shutdown
+			// wait cannot miss this request.
+			s.inflight.Done()
+			reject(w)
+			return
+		}
+		defer s.inflight.Done()
+		// Derive the request's context from its own (preserving client
+		// disconnect and route timeouts) but cancel it when the service shuts
+		// down. stop() releases the AfterFunc hook when the request ends.
+		ctx, cancel := context.WithCancel(r.Context())
+		stop := context.AfterFunc(s.svc.Context(), cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

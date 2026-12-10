@@ -75,6 +75,13 @@ const (
 	// power state (e.g. a restart, whose terminal state is indistinguishable
 	// from its starting state) and the BMC supplied no trackable task.
 	StatusUnconfirmable TransitionStatus = "unconfirmable"
+	// StatusAborted means confirmation stopped because the caller's context was
+	// cancelled (client disconnect, request deadline, or server shutdown)
+	// before the target state was reached. Unlike StatusTimedOut — where the
+	// operation ran to its own deadline and may legitimately escalate — an
+	// aborted transition must not advance the machine any further: no
+	// escalation is issued and polling stops immediately.
+	StatusAborted TransitionStatus = "aborted"
 )
 
 // TransitionResult describes the outcome of a ResetAndConfirm call.
@@ -151,11 +158,15 @@ func ResetAndConfirm(ctx context.Context, c Client, systemID string, op Operatio
 	result.Status = status
 	result.FinalState = state
 	if status != StatusTimedOut {
+		// Aborted transitions (caller cancelled) stop here: the machine must
+		// not be advanced any further once the caller is gone.
 		return result, nil
 	}
 
 	// Graceful operation did not reach its target in time; escalate if asked.
-	if opts.Escalate {
+	// Escalation is itself an operation on the machine, so it is only issued
+	// while the caller's context is still alive.
+	if opts.Escalate && ctx.Err() == nil {
 		if escOp, ok := forcedEscalation(op); ok {
 			result.Escalated = true
 			result.EscalatedTo = escOp
@@ -175,10 +186,23 @@ func ResetAndConfirm(ctx context.Context, c Client, systemID string, op Operatio
 }
 
 // confirm waits for an issued operation to take effect, returning the outcome
-// and the last observed power state. It bounds itself to opts.Timeout.
+// and the last observed power state. It bounds itself to opts.Timeout. If the
+// caller's context is cancelled before the deadline (client disconnect,
+// server shutdown), it reports StatusAborted rather than StatusTimedOut so
+// the caller can tell "stopped early" apart from "ran to the deadline".
 func confirm(ctx context.Context, c Client, systemID string, op Operation, task *schemas.TaskMonitorInfo, opts TransitionOptions) (TransitionStatus, schemas.PowerState) {
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
+
+	// doneStatus maps an expired confirmation context to the right outcome:
+	// caller-gone is an abort, our own deadline is a timeout.
+	doneStatus := func() TransitionStatus {
+		if parent.Err() != nil {
+			return StatusAborted
+		}
+		return StatusTimedOut
+	}
 
 	target, hasTarget := targetPowerState(op)
 
@@ -193,6 +217,9 @@ func confirm(ctx context.Context, c Client, systemID string, op Operation, task 
 				return StatusConfirmed, state
 			}
 			// Task completed but state does not match yet; fall through to polling.
+		} else if parent.Err() != nil {
+			// The task wait was cut short by the caller, not by the deadline.
+			return StatusAborted, ""
 		}
 		// Task wait failed; fall through to power-state polling where possible.
 	}
@@ -217,7 +244,7 @@ func confirm(ctx context.Context, c Client, systemID string, op Operation, task 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return StatusTimedOut, last
+			return doneStatus(), last
 		case <-timer.C:
 		}
 	}

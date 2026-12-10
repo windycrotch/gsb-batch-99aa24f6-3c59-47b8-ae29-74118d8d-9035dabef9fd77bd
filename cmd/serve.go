@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/openchami/magellan/internal/server"
 	"github.com/openchami/magellan/pkg/bmc"
@@ -15,12 +16,13 @@ import (
 )
 
 var (
-	serveHost      string
-	servePort      int
-	serveTLSCert   string
-	serveTLSKey    string
-	serveAuthToken string
-	serveVendor    string
+	serveHost          string
+	servePort          int
+	serveTLSCert       string
+	serveTLSKey        string
+	serveAuthToken     string
+	serveVendor        string
+	serveShutdownGrace time.Duration
 )
 
 // ServeCmd runs magellan as a long-lived REST service over the shared BMC core,
@@ -57,6 +59,7 @@ until it receives SIGINT or SIGTERM, then drains in-flight requests.`,
 			authToken = viper.GetString("server.auth-token")
 			vendor    = viper.GetString("server.vendor")
 			secFile   = viper.GetString("server.secrets-file")
+			grace     = viper.GetDuration("server.shutdown-grace")
 		)
 
 		// viper unifies the --insecure flag, the server.insecure config key,
@@ -91,10 +94,11 @@ until it receives SIGINT or SIGTERM, then drains in-flight requests.`,
 		defer svc.Close()
 
 		srv := server.New(svc, server.Config{
-			Addr:      fmt.Sprintf("%s:%d", host, port),
-			TLSCert:   tlsCert,
-			TLSKey:    tlsKey,
-			AuthToken: authToken,
+			Addr:          fmt.Sprintf("%s:%d", host, port),
+			TLSCert:       tlsCert,
+			TLSKey:        tlsKey,
+			AuthToken:     authToken,
+			ShutdownGrace: grace,
 		})
 
 		// Cancel the run context on SIGINT/SIGTERM to trigger graceful shutdown.
@@ -115,6 +119,7 @@ func init() {
 	ServeCmd.Flags().StringVar(&serveTLSKey, "tls-key", "", "Path to TLS private key")
 	ServeCmd.Flags().StringVar(&serveAuthToken, "auth-token", "", "Require this bearer token on /v1 routes (auth disabled when empty)")
 	ServeCmd.Flags().StringVar(&serveVendor, "vendor", "", "Force a vendor plugin (generic|hpe|dell|supermicro|cray|lenovo) instead of auto-detecting.")
+	ServeCmd.Flags().DurationVar(&serveShutdownGrace, "shutdown-grace", 0, "How long shutdown waits for in-flight requests before cancelling remaining BMC I/O (default: 15s)")
 	ServeCmd.Flags().StringVar(&secretsFile, "secrets-file", "", "Path to the node secrets file")
 	registerInsecureFlag(ServeCmd, "Skip TLS verification for BMC connections (bmc), the secret manager (secrets), both, or none")
 
@@ -124,6 +129,7 @@ func init() {
 	checkBindFlagError(viper.BindPFlag("server.tls-key", ServeCmd.Flags().Lookup("tls-key")))
 	checkBindFlagError(viper.BindPFlag("server.auth-token", ServeCmd.Flags().Lookup("auth-token")))
 	checkBindFlagError(viper.BindPFlag("server.vendor", ServeCmd.Flags().Lookup("vendor")))
+	checkBindFlagError(viper.BindPFlag("server.shutdown-grace", ServeCmd.Flags().Lookup("shutdown-grace")))
 	checkBindFlagError(viper.BindPFlag("server.secrets-file", ServeCmd.Flags().Lookup("secrets-file")))
 	checkBindFlagError(viper.BindPFlag("server.insecure", ServeCmd.Flags().Lookup("insecure")))
 
@@ -136,6 +142,7 @@ func init() {
 	checkBindFlagError(viper.BindEnv("server.tls-key", "SERVER_TLS_KEY", "TLS_KEY"))
 	checkBindFlagError(viper.BindEnv("server.auth-token", "SERVER_AUTH_TOKEN", "AUTH_TOKEN"))
 	checkBindFlagError(viper.BindEnv("server.vendor", "SERVER_VENDOR"))
+	checkBindFlagError(viper.BindEnv("server.shutdown-grace", "SERVER_SHUTDOWN_GRACE"))
 	checkBindFlagError(viper.BindEnv("server.secrets-file", "SECRETS_FILE"))
 	checkBindFlagError(viper.BindEnv("server.insecure", "INSECURE"))
 

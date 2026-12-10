@@ -11,9 +11,21 @@ magellan serve - Run magellan as a long-lived BMC service (REST API)
 # DESCRIPTION
 
 The magellan serve command runs magellan as a persistent daemon exposing a REST
-API for BMC inventory and power operations. The server runs until it receives
-SIGINT or SIGTERM, then drains in-flight requests. The API is backed by the same
+API for BMC inventory and power operations. The API is backed by the same
 shared core as the CLI, so behavior is consistent across front-ends.
+
+Power operations against the same BMC and system are serialized by the daemon:
+a conflicting operation issued while another is still in flight on the same
+target waits its turn instead of interleaving on the machine. Operations that
+wait for confirmation stop advancing the machine when their client disconnects
+or their timeout expires, and report an unconfirmed outcome ("timed-out" or
+"aborted") that is distinguishable from a confirmed one.
+
+The server runs until it receives SIGINT or SIGTERM. On shutdown it stops
+reporting ready on /readyz, rejects new API requests with a retryable 503, and
+gives already-accepted requests the shutdown grace period to finish; any
+operation still running when the grace period expires has its BMC I/O
+cancelled so the daemon does not leave requests in flight against a BMC.
 
 # OPTIONS
 
@@ -41,6 +53,10 @@ shared core as the CLI, so behavior is consistent across front-ends.
 	manager connection), or *both*. The bare form *-i*/*--insecure* (and the
 	*true* alias) means *bmc*; *false* means *none*.
 
+*--shutdown-grace* _duration_
+	How long shutdown waits for in-flight requests before cancelling
+	remaining BMC I/O (default: 15s)
+
 *--vendor* _name_
 	Force a vendor plugin instead of auto-detecting the BMC vendor for every
 	request served by the daemon. Accepted values are *generic*, *hpe*, *dell*,
@@ -57,6 +73,7 @@ shared core as the CLI, so behavior is consistent across front-ends.
 - *SERVER_TLS_KEY* / *TLS_KEY*: TLS private key path
 - *SERVER_AUTH_TOKEN* / *AUTH_TOKEN*: Bearer token required for /v1 routes
 - *SERVER_VENDOR*: Vendor plugin to force for all requests
+- *SERVER_SHUTDOWN_GRACE*: Shutdown grace period for in-flight requests
 - *SECRETS_FILE*: Path to node secrets file
 - *INSECURE*: TLS verification scope (none, bmc, secrets, both; *true*/*false* accepted)
 

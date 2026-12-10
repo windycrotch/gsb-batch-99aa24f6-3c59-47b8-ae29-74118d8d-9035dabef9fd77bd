@@ -72,6 +72,11 @@ func resetRootLoggerState(t *testing.T) {
 		configPath = ""
 		logFile = ""
 		configDiagnostics = nil
+		// Close any open log file so Windows can remove the temp dir.
+		if logger.LogFile != nil {
+			_ = logger.LogFile.Close()
+			logger.LogFile = nil
+		}
 	})
 	viper.Reset()
 	configDiagnostics = nil
@@ -142,6 +147,14 @@ func TestConfigDiagnosticsDeferredUntilLoggerReady(t *testing.T) {
 
 	logPath := filepath.Join(t.TempDir(), "startup.log")
 	logFile = logPath
+	// Registered after the TempDir above so this runs before its removal:
+	// Windows cannot delete a directory while a file inside it is still open.
+	t.Cleanup(func() {
+		if logger.LogFile != nil {
+			_ = logger.LogFile.Close()
+			logger.LogFile = nil
+		}
+	})
 
 	// capture stderr by swapping os.Stderr before InitializeLogger builds the
 	// stderr writer

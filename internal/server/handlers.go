@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,14 +15,26 @@ import (
 	"github.com/openchami/magellan/internal/format"
 	magellan "github.com/openchami/magellan/pkg"
 	"github.com/openchami/magellan/pkg/bmc"
+	"github.com/openchami/magellan/pkg/service"
 	"github.com/stmcginnis/gofish/schemas"
 )
+
+// MaxPowerWait caps the confirmation budget a client may request for a
+// wait-confirmed power operation, so a single request cannot hold a target
+// lock (and a server slot) indefinitely.
+const MaxPowerWait = 10 * time.Minute
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	// During shutdown the daemon must stop receiving traffic: report not-ready
+	// so orchestrators drain it, while liveness (/healthz) keeps reporting ok.
+	if s.draining.Load() || s.svc.Draining() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "shutting down"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
@@ -169,7 +182,7 @@ func (s *Server) handlePowerState(w http.ResponseWriter, r *http.Request) {
 	insecure := s.svc.Insecure || isInsecureRequest(r)
 	state, err := s.svc.PowerState(r.Context(), bmcURI, systemID, insecure)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeServiceError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -189,7 +202,7 @@ func (s *Server) handleResetTypes(w http.ResponseWriter, r *http.Request) {
 	insecure := s.svc.Insecure || isInsecureRequest(r)
 	types, err := s.svc.ResetTypes(r.Context(), bmcURI, systemID, insecure)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeServiceError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -239,7 +252,7 @@ func (s *Server) handlePowerAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, err := s.svc.Reset(ctx, req.BMC, req.System, schemas.ResetType(req.ResetType), insecure); err != nil {
-			writeError(w, http.StatusBadGateway, err.Error())
+			writePowerError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"issued": true, "resetType": req.ResetType})
@@ -257,6 +270,9 @@ func (s *Server) handlePowerAction(w http.ResponseWriter, r *http.Request) {
 		opts := bmc.DefaultTransitionOptions()
 		if req.TimeoutSeconds > 0 {
 			opts.Timeout = time.Duration(req.TimeoutSeconds) * time.Second
+		}
+		if opts.Timeout > MaxPowerWait {
+			opts.Timeout = MaxPowerWait
 		}
 		res, err := s.svc.PowerTransition(ctx, req.BMC, req.System, op, opts, insecure)
 		if err != nil {
@@ -324,16 +340,38 @@ func truthy(v string) bool {
 	}
 }
 
-// writePowerError maps service-layer power errors to HTTP status codes,
-// distinguishing an unsupported operation (a client/target mismatch) from a
-// generic BMC failure.
-func writePowerError(w http.ResponseWriter, err error) {
-	var unsupported *bmc.ErrUnsupportedOperation
-	if errors.As(err, &unsupported) {
-		writeError(w, http.StatusUnprocessableEntity, err.Error())
+// writeServiceError maps service-layer errors to HTTP status codes, surfacing
+// the draining state as a retryable 503 rather than a BMC failure.
+func writeServiceError(w http.ResponseWriter, err error) {
+	if errors.Is(err, service.ErrShuttingDown) {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "server is shutting down; retry the request later")
 		return
 	}
 	writeError(w, http.StatusBadGateway, err.Error())
+}
+
+// writePowerError maps service-layer power errors to HTTP status codes,
+// distinguishing an unsupported operation (a client/target mismatch) and the
+// shutting-down/cancelled cases (retryable) from a generic BMC failure.
+func writePowerError(w http.ResponseWriter, err error) {
+	var unsupported *bmc.ErrUnsupportedOperation
+	switch {
+	case errors.As(err, &unsupported):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, service.ErrShuttingDown):
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "server is shutting down; retry the request later")
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// The caller went away (disconnect, shutdown, or its own deadline)
+		// while queued behind a conflicting operation on the same target. The
+		// operation was never issued, so a retryable 503 is the honest answer;
+		// if the client is already gone the write is simply dropped.
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "request cancelled before the operation could run")
+	default:
+		writeError(w, http.StatusBadGateway, err.Error())
+	}
 }
 
 func operationsList() string {
