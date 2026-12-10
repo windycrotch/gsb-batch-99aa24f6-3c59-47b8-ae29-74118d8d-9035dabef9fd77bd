@@ -95,6 +95,9 @@ type tcpSession struct {
 	lastRWTime gokit.ValueOf[time.Time]
 	closeOnce  sync.Once
 
+	// writeMux 保证同一连接上的下行帧不会被并发写交错
+	writeMux sync.Mutex
+
 	r *bufio.Reader
 }
 
@@ -161,6 +164,9 @@ func (ts *tcpSession) Recv(req *nh.Request) (err error) {
 
 func (ts *tcpSession) Send(reply *nh.Reply) error {
 	return codec.SendReply(reply, func(data []byte) error {
+		ts.writeMux.Lock()
+		defer ts.writeMux.Unlock()
+
 		_ = ts.conn.SetWriteDeadline(time.Now().Add(WriteTimeout))
 		_, err := ts.conn.Write(data)
 		if err == nil {

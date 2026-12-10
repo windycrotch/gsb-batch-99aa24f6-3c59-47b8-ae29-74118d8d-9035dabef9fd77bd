@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/joyparty/gokit"
+	"github.com/joyparty/nodehub/logger"
 	"github.com/oklog/ulid/v2"
 	"github.com/samber/lo"
 	"google.golang.org/grpc"
@@ -13,8 +14,12 @@ import (
 )
 
 // grpcResolver grpc服务发现
+//
+// 锁的语义：
+//   - 写锁保护节点、服务、负载均衡器的整体更新，也是关闭无用grpc连接的唯一入口
+//   - 读锁保护“先选节点再取连接”这段逻辑，避免选到一个马上就要被删除的节点
 type grpcResolver struct {
-	sync.Mutex
+	sync.RWMutex
 
 	// serviceCode => GRPCServiceDesc
 	services *gokit.MapOf[int32, GRPCServiceDesc]
@@ -56,15 +61,6 @@ func (r *grpcResolver) Update(node NodeEntry) {
 		return
 	}
 
-	// 节点下线时关闭连接
-	if node.State == NodeDown {
-		defer func() {
-			if conn, ok := r.conns.LoadAndDelete(node.GRPC.Endpoint); ok {
-				conn.Close()
-			}
-		}()
-	}
-
 	r.Lock()
 	defer r.Unlock()
 
@@ -78,6 +74,10 @@ func (r *grpcResolver) Update(node NodeEntry) {
 			r.updateBalancer(desc.Code)
 		}
 	}
+
+	// 节点下线后立刻关闭它的连接，避免请求被发往已关闭的节点；
+	// 节点恢复上线后会重新建立连接
+	r.sweepConns()
 }
 
 // Remove 删除条目
@@ -85,12 +85,6 @@ func (r *grpcResolver) Remove(node NodeEntry) {
 	if len(node.GRPC.Services) == 0 {
 		return
 	}
-
-	defer func() {
-		if conn, ok := r.conns.LoadAndDelete(node.GRPC.Endpoint); ok {
-			conn.Close()
-		}
-	}()
 
 	r.Lock()
 	defer r.Unlock()
@@ -103,9 +97,11 @@ func (r *grpcResolver) Remove(node NodeEntry) {
 			r.updateBalancer(desc.Code)
 		}
 	}
+
+	r.sweepConns()
 }
 
-// updateServiceNodes 更新服务可用节点
+// updateServiceNodes 更新服务可用节点，调用者必须持有写锁
 func (r *grpcResolver) updateServiceNodes(serviceCode int32) {
 	nodes := []NodeEntry{}
 	r.allNodes.Range(func(_ ulid.ULID, node NodeEntry) bool {
@@ -149,6 +145,9 @@ func (r *grpcResolver) GetDesc(serviceCode int32) (GRPCServiceDesc, bool) {
 
 // AllocNode 根据负载均衡策略分配可用节点
 func (r *grpcResolver) AllocNode(serviceCode int32, sess Session) (nodeID ulid.ULID, err error) {
+	r.RLock()
+	defer r.RUnlock()
+
 	balancer, foundBalancer := r.serviceBalancer.Load(serviceCode)
 	if !foundBalancer {
 		err = ErrNoNodeAvailable
@@ -160,6 +159,9 @@ func (r *grpcResolver) AllocNode(serviceCode int32, sess Session) (nodeID ulid.U
 
 // PickNode 随机选择可用节点
 func (r *grpcResolver) PickNode(serviceCode int32) (nodeID ulid.ULID, err error) {
+	r.RLock()
+	defer r.RUnlock()
+
 	nodes, _ := r.okNodes.Load(serviceCode)
 	if l := len(nodes); l == 0 {
 		err = ErrNoNodeAvailable
@@ -173,17 +175,60 @@ func (r *grpcResolver) PickNode(serviceCode int32) (nodeID ulid.ULID, err error)
 
 // GetConn 获取节点连接
 func (r *grpcResolver) GetConn(nodeID ulid.ULID) (conn *grpc.ClientConn, err error) {
-	node, foundNode := r.allNodes.Load(nodeID)
-	if !foundNode || node.State == NodeDown {
-		err = ErrNodeNotFoundOrDown
-		return
-	}
+	r.RLock()
+	defer r.RUnlock()
 
-	conn, err = r.getConn(node.GRPC.Endpoint)
-	return
+	return r.connOfNode(nodeID)
 }
 
-func (r *grpcResolver) getConn(endpoint string) (*grpc.ClientConn, error) {
+// NodeUsable 节点是否存在且未下线
+func (r *grpcResolver) NodeUsable(nodeID ulid.ULID) bool {
+	r.RLock()
+	defer r.RUnlock()
+
+	node, ok := r.allNodes.Load(nodeID)
+	return ok && node.State != NodeDown
+}
+
+// NodeServes 节点是否提供指定服务
+func (r *grpcResolver) NodeServes(nodeID ulid.ULID, serviceCode int32) bool {
+	r.RLock()
+	defer r.RUnlock()
+
+	node, ok := r.allNodes.Load(nodeID)
+	if !ok {
+		return false
+	}
+
+	_, ok = lo.Find(node.GRPC.Services, func(desc GRPCServiceDesc) bool {
+		return desc.Code == serviceCode
+	})
+	return ok
+}
+
+// connOfNode 获取节点连接，调用者必须持有至少读锁
+func (r *grpcResolver) connOfNode(nodeID ulid.ULID) (*grpc.ClientConn, error) {
+	node, foundNode := r.allNodes.Load(nodeID)
+	if !foundNode || node.State == NodeDown {
+		return nil, ErrNodeNotFoundOrDown
+	}
+
+	return r.getConnLocked(node.GRPC.Endpoint)
+}
+
+// getConnByEndpoint 按endpoint获取连接
+//
+// 用于节点管理接口：网关节点只注册框架内置服务（负数code），不会进入服务发现表，
+// 但同样需要能够获取它的grpc连接。
+func (r *grpcResolver) getConnByEndpoint(endpoint string) (*grpc.ClientConn, error) {
+	r.RLock()
+	defer r.RUnlock()
+
+	return r.getConnLocked(endpoint)
+}
+
+// getConnLocked 获取endpoint连接，调用者必须持有至少读锁
+func (r *grpcResolver) getConnLocked(endpoint string) (*grpc.ClientConn, error) {
 	if conn, ok := r.conns.Load(endpoint); ok {
 		return conn, nil
 	}
@@ -193,11 +238,43 @@ func (r *grpcResolver) getConn(endpoint string) (*grpc.ClientConn, error) {
 		return nil, fmt.Errorf("dial grpc, %w", err)
 	}
 
-	r.conns.Store(endpoint, conn)
+	// 并发创建时只保留一个连接，另一个立刻释放，避免连接泄漏
+	if actual, loaded := r.conns.LoadOrStore(endpoint, conn); loaded {
+		_ = conn.Close()
+		return actual, nil
+	}
+
 	return conn, nil
 }
 
+// sweepConns 关闭不再被任何在线节点使用的连接，调用者必须持有写锁
+func (r *grpcResolver) sweepConns() {
+	live := map[string]struct{}{}
+	r.allNodes.Range(func(_ ulid.ULID, node NodeEntry) bool {
+		if node.State != NodeDown && node.GRPC.Endpoint != "" {
+			live[node.GRPC.Endpoint] = struct{}{}
+		}
+		return true
+	})
+
+	r.conns.Range(func(endpoint string, conn *grpc.ClientConn) bool {
+		if _, ok := live[endpoint]; ok {
+			return true
+		}
+
+		// 先摘除再关闭，避免关闭过程中被新的请求取到
+		r.conns.Delete(endpoint)
+		if err := conn.Close(); err != nil {
+			logger.Error("close unused grpc conn", "endpoint", endpoint, "error", err)
+		}
+		return true
+	})
+}
+
 func (r *grpcResolver) Close() {
+	r.Lock()
+	defer r.Unlock()
+
 	r.conns.Range(func(key string, value *grpc.ClientConn) bool {
 		_ = value.Close()
 		r.conns.Delete(key)
@@ -206,6 +283,9 @@ func (r *grpcResolver) Close() {
 }
 
 func (r *grpcResolver) DumpData() map[string]any {
+	r.RLock()
+	defer r.RUnlock()
+
 	service := map[int32]GRPCServiceDesc{}
 	r.services.Range(func(key int32, value GRPCServiceDesc) bool {
 		service[key] = value

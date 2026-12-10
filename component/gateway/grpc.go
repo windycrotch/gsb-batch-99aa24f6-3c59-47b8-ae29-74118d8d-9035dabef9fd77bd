@@ -17,9 +17,10 @@ import (
 type gwService struct {
 	nh.UnimplementedGatewayServer
 
-	sessionCount *atomic.Int32
-	sessionHub   *SessionHub
-	stateTable   *stateTable
+	sessionCount   *atomic.Int32
+	sessionHub     *SessionHub
+	stateTable     *stateTable
+	routeValidator func(nodeID ulid.ULID, serviceCode int32) bool
 }
 
 func (s *gwService) IsSessionExist(ctx context.Context, req *nh.IsSessionExistRequest) (*nh.IsSessionExistResponse, error) {
@@ -78,6 +79,11 @@ func (s *gwService) SetServiceRoute(ctx context.Context, req *nh.SetServiceRoute
 		nodeID, err := ulid.Parse(req.GetNodeId())
 		if err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "invalid node id, %v", err)
+		}
+
+		// 只允许把路由指向在线且提供该服务的节点，避免写入一条一创建就失效的路由
+		if s.routeValidator != nil && !s.routeValidator(nodeID, req.GetServiceCode()) {
+			return nil, status.Errorf(codes.Aborted, "node %s is offline or does not serve service %d", nodeID, req.GetServiceCode())
 		}
 
 		s.stateTable.Store(req.GetSessionId(), req.GetServiceCode(), nodeID)

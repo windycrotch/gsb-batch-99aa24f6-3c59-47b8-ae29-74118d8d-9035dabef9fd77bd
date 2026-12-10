@@ -11,6 +11,8 @@ import (
 	"github.com/joyparty/nodehub/logger"
 	"github.com/joyparty/nodehub/multicast"
 	"github.com/joyparty/nodehub/proto/nh"
+	"github.com/oklog/ulid/v2"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -25,7 +27,10 @@ type Options struct {
 	Initializer Initializer
 
 	// 服务发现注册中心
-	Registry *cluster.Registry
+	//
+	// 生产环境使用*cluster.Registry（它额外实现了节点存活快照等可选能力）；
+	// 也可以注入自定义实现，便于对网关路由逻辑做测试。
+	Registry Registry
 
 	// 集群事件消息总线
 	EventBus *event.Bus
@@ -59,16 +64,62 @@ type Options struct {
 	// 断开连接拦截器
 	// 在连接断开前执行自定操作
 	DisconnectInterceptor DisconnectInterceptor
+
+	// StateRouteTTL 账号断线之后，状态路由的保留时间，默认5分钟
+	//
+	// 保留期内账号重连，会继续沿用原有的状态路由；
+	// 超过保留期仍未重连，网关才会清除该账号的状态路由。
+	StateRouteTTL time.Duration
+
+	// StateRouteSweepInterval 状态路由的兜底扫描间隔，默认1秒
+	//
+	// 节点上下线事件会立刻让相关路由失效，这个扫描只是兜底，
+	// 保证即使事件丢失，指向不可用节点的路由也会在一个扫描周期内被清理。
+	StateRouteSweepInterval time.Duration
 }
 
 func newOptions() *Options {
 	return &Options{
-		KeepaliveInterval:     1 * time.Minute,
-		RequstTimeout:         5 * time.Second,
-		RequestInterceptor:    defaultRequestInterceptor,
-		ConnectInterceptor:    defaultConnectInterceptor,
-		DisconnectInterceptor: defaultDisconnectInterceptor,
+		KeepaliveInterval:       1 * time.Minute,
+		RequstTimeout:           5 * time.Second,
+		RequestInterceptor:      defaultRequestInterceptor,
+		ConnectInterceptor:      defaultConnectInterceptor,
+		DisconnectInterceptor:   defaultDisconnectInterceptor,
+		StateRouteTTL:           5 * time.Minute,
+		StateRouteSweepInterval: 1 * time.Second,
 	}
+}
+
+// Registry 网关转发所依赖的最小服务发现能力。
+//
+// 生产环境使用 *cluster.Registry，它还实现了下面的可选能力接口
+// （节点事件订阅、存活查询、状态快照），网关会据此启用即时路由失效与兜底扫描；
+// 测试替身只需实现这三个核心方法即可接入。
+type Registry interface {
+	GetGRPCDesc(serviceCode int32) (cluster.GRPCServiceDesc, bool)
+	AllocGRPCNode(serviceCode int32, sess cluster.Session) (ulid.ULID, error)
+	GetGRPCConn(nodeID ulid.ULID) (*grpc.ClientConn, error)
+}
+
+// nodeDeleteSubscriber 可选能力：订阅节点从服务发现中删除的事件
+type nodeDeleteSubscriber interface {
+	SubscribeDelete(ctx context.Context, handler func(entry cluster.NodeEntry))
+}
+
+// nodeUpdateSubscriber 可选能力：订阅节点条目更新（含标记下线）事件
+type nodeUpdateSubscriber interface {
+	SubscribeUpdate(ctx context.Context, handler func(entry cluster.NodeEntry))
+}
+
+// routeLivenessRegistry 可选能力：判断路由指向的节点是否仍然可用
+type routeLivenessRegistry interface {
+	NodeUsable(nodeID ulid.ULID) bool
+	NodeServes(nodeID ulid.ULID, serviceCode int32) bool
+}
+
+// nodeSnapshotRegistry 可选能力：导出当前所有节点的状态快照，用于兜底扫描
+type nodeSnapshotRegistry interface {
+	SnapshotNodes() map[ulid.ULID]cluster.NodeState
 }
 
 // Validate 有效性检查
@@ -92,7 +143,7 @@ func (opt *Options) Validate() error {
 type Option func(opt *Options)
 
 // WithRegistry 设置服务注册中心
-func WithRegistry(registry *cluster.Registry) Option {
+func WithRegistry(registry Registry) Option {
 	return func(opt *Options) {
 		opt.Registry = registry
 	}
@@ -221,4 +272,20 @@ func WithGoPool(pool GoPool) Option {
 // SetMaxMessageSize 设置客户端消息最大长度，在网关启动之前调用才有效
 func SetMaxMessageSize(size int) {
 	codec.MaxMessageSize = size
+}
+
+// WithStateRouteTTL 设置账号断线后状态路由的保留时间，默认5分钟
+//
+// 保留期内同一账号重连会沿用原有路由；超过保留期且未重连才清除路由。
+func WithStateRouteTTL(ttl time.Duration) Option {
+	return func(opt *Options) {
+		opt.StateRouteTTL = ttl.Abs()
+	}
+}
+
+// WithStateRouteSweepInterval 设置状态路由兜底扫描间隔，默认1秒
+func WithStateRouteSweepInterval(interval time.Duration) Option {
+	return func(opt *Options) {
+		opt.StateRouteSweepInterval = interval.Abs()
+	}
 }

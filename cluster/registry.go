@@ -355,6 +355,34 @@ func (r *Registry) GetGRPCConn(nodeID ulid.ULID) (conn *grpc.ClientConn, err err
 	return r.grpcResolver.GetConn(nodeID)
 }
 
+// NodeUsable 节点是否存在且未下线
+//
+// 用于判断一条有状态路由是否仍然有效，节点状态变更后立即生效。
+func (r *Registry) NodeUsable(nodeID ulid.ULID) bool {
+	return r.grpcResolver.NodeUsable(nodeID)
+}
+
+// NodeServes 节点是否提供指定服务
+func (r *Registry) NodeServes(nodeID ulid.ULID, serviceCode int32) bool {
+	return r.grpcResolver.NodeServes(nodeID, serviceCode)
+}
+
+// SnapshotNodes 导出当前所有节点的状态快照
+//
+// 周期性校验路由时使用，避免在遍历过程中对每个节点单独加锁。
+func (r *Registry) SnapshotNodes() map[ulid.ULID]NodeState {
+	states := map[ulid.ULID]NodeState{}
+	r.grpcResolver.RLock()
+	defer r.grpcResolver.RUnlock()
+
+	r.grpcResolver.allNodes.Range(func(id ulid.ULID, node NodeEntry) bool {
+		states[id] = node.State
+		return true
+	})
+
+	return states
+}
+
 // GetGatewayClient 获取网关grpc服务客户端
 func (r *Registry) GetGatewayClient(nodeID ulid.ULID) (nh.GatewayClient, error) {
 	entry, ok := r.allNodes.Load(nodeID)
@@ -362,7 +390,7 @@ func (r *Registry) GetGatewayClient(nodeID ulid.ULID) (nh.GatewayClient, error) 
 		return nil, ErrNodeNotFoundOrDown
 	}
 
-	conn, err := r.grpcResolver.getConn(entry.GRPC.Endpoint)
+	conn, err := r.grpcResolver.getConnByEndpoint(entry.GRPC.Endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +405,7 @@ func (r *Registry) GetNodeClient(nodeID ulid.ULID) (nh.NodeClient, error) {
 		return nil, ErrNodeNotFoundOrDown
 	}
 
-	conn, err := r.grpcResolver.getConn(entry.GRPC.Endpoint)
+	conn, err := r.grpcResolver.getConnByEndpoint(entry.GRPC.Endpoint)
 	if err != nil {
 		return nil, err
 	}
