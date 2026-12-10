@@ -1,22 +1,39 @@
-## <p align="center">Tango - Open Source Golang Pipeline with Backpressure (WIP)</p>
+## <p align="center">Tango - Open Source Golang Pipeline with Backpressure</p>
 
 <p align="center">
   <img src="./image/logo.png" alt="">
 </p>
 
-Tango can help you implement a multi-stage pipeline that will apply backpressure on the data producer channel (will pause
-reading)
-in case the producer is faster than the stage processors. It may be a great choice if you want to create an ETL pipeline with
-custom processing
+Tango is a multi-stage processing pipeline built to be safely hosted by a
+long-running service. It applies real backpressure to the producer when a
+stage is slower than the others, isolates per-message failures (one bad
+message never kills the process), and supports a graceful, programmatic
+shutdown in which every accepted message gets an explicit outcome.
 
-## Concept
-While building the pipeline, you must consider the case then one of the ETL stages may be slower than the rest.
-E.g you may want to execute custom data enrichment with SQL queries, that means you will be reading data from the source (like Kafka)
-way faster than processing them. That why we created Tango.
+## Guarantees
 
-<p align="center">
-<img src="https://miro.medium.com/v2/resize:fit:640/format:webp/1*B6KBntP9kiFBPN7NXlGruQ.gif" alt="">
-</p>
+- **Real backpressure.** Handoffs between stages (and from the producer into
+  the first stage) are plain blocking channel sends. When a stage is
+  saturated, the upstream side simply blocks — there is no unbounded buffer
+  and no timer-based forced re-send. A buffered `Stage.Channel` only caps how
+  many messages may pile up at that stage.
+- **Per-message error isolation.** A stage returning an error (or panicking)
+  fails only that message. The error, the failing stage index and the
+  original message are delivered through the accomplished callback; the
+  worker keeps processing subsequent messages and the process is never
+  terminated.
+- **Exactly-once terminal callback.** Every message taken from the producer
+  channel triggers the accomplished callback exactly once, either with the
+  final result (`err == nil`) or with an error.
+- **Graceful stop.** `Stop()` stops accepting new messages immediately.
+  Messages already in the pipeline are processed to completion or reported
+  with `ErrStopped`; `Start()` returns only after that drain finishes and all
+  internal goroutines have exited.
+- **Deterministic lifecycle.** `Stop()` is idempotent and safe to call
+  concurrently with producer shutdown. Repeated stops, stops before `Start`
+  and restarting the same instance after a run are all defined: no panics, no
+  deadlocks, no double channel closes. Tango never closes a channel supplied
+  by the caller.
 
 ## Usage example
 
@@ -24,61 +41,88 @@ way faster than processing them. That why we created Tango.
 package main
 
 import (
-	"github.com/usedatabrew/tango"
-	"time"
+    "fmt"
+    "time"
+
+    "github.com/usedatabrew/tango"
 )
 
 func main() {
-	instance := tango.NewTango()
+    instance := tango.NewTango()
 
-	stages := []tango.Stage{
-		{
-			Channel: make(chan interface{}),
-			Function: func(msg interface{}) (interface{}, error) {
-				return msg, nil
-			},
-		},
-		{
-			Channel: make(chan interface{}),
-			Function: func(msg interface{}) (interface{}, error) {
-				if msg.(int)%5 == 0 {
-					time.Sleep(time.Millisecond * 10)
-				}
-				return msg, nil
-			},
-		},
-		{
-			Channel: make(chan interface{}),
-			Function: func(msg interface{}) (interface{}, error) {
-				return msg, nil
-			},
-		},
-	}
-	
-	instance.SetStages(stages)
+    stages := []tango.Stage{
+        {
+            Function: func(msg interface{}) (interface{}, error) {
+                return msg, nil
+            },
+        },
+        {
+            // Workers defaults to 1. Raise it for a stage whose throughput
+            // is dominated by waiting (sleeps, network calls); ordering and
+            // the exactly-once guarantees are unaffected.
+            Workers: 4,
+            Function: func(msg interface{}) (interface{}, error) {
+                if msg.(int)%10 == 0 {
+                    time.Sleep(10 * time.Millisecond)
+                }
+                return msg, nil
+            },
+        },
+        {
+            Function: func(msg interface{}) (interface{}, error) {
+                return msg, nil
+            },
+        },
+    }
+    instance.SetStages(stages)
 
-	producerChannel := make(chan interface{})
+    // The caller owns the producer channel and closes it when production
+    // ends; Tango never closes it.
+    producerChannel := make(chan interface{})
+    go func() {
+        for i := 0; i < 1_000_000; i++ {
+            producerChannel <- i
+        }
+        close(producerChannel)
+    }()
 
-	go func() {
-		for i := 0; i <= 10000000; i++ {
-			producerChannel <- i
-			time.Sleep(time.Millisecond * 200)
-		}
-	}()
+    instance.SetProducerChannel(producerChannel)
 
-	// Tango will consume messages from the producer channel and 
-	// pass them through the stages.
-	instance.SetProducerChannel(producerChannel)
-	
-	if err := instance.Start(); err != nil {
-		panic(err)
-	}
+    instance.OnProcessed(func(result interface{}, err error) {
+        if err != nil {
+            // Per-message failure, observable without crashing the process.
+            var se *tango.StageError
+            if errors.As(err, &se) {
+                fmt.Printf("stage %d rejected message %v: %v\n",
+                    se.Stage(), se.Message(), err)
+            } else {
+                fmt.Printf("message failed: %v\n", err) // e.g. tango.ErrStopped
+            }
+            return
+        }
+        fmt.Println("message processed", result)
+    })
+
+    // Stop can be requested at any time, e.g. from another goroutine when a
+    // shutdown signal arrives. It is safe to call multiple times.
+    // go func() { time.Sleep(time.Minute); instance.Stop() }()
+
+    // Start blocks until the producer channel is closed (or Stop is
+    // requested) and every accepted message has its terminal callback.
+    if err := instance.Start(); err != nil {
+        panic(err)
+    }
+
+    // The instance is reusable: configure a new producer channel and Start
+    // again on the same object.
 }
 ```
 
-### Buffered channels
+## Buffered channels
 
-You can pass buffered channels for each stage, that will help you mitigate spikes in when a lot of updates going to the pipeline
+Pass a buffered channel to a stage to absorb bursts. The capacity is the
+bound on how much data can accumulate at that stage, which is exactly what
+keeps backpressure effective:
 
 ```go
 stage := tango.Stage{
@@ -86,18 +130,31 @@ stage := tango.Stage{
     Function: func(msg interface{}) (interface{}, error) {
         return msg, nil
     },
-},
+}
 ```
 
-### Accomplished callback
-Sometimes you need to perform some extra work after the last stage is done, like messages was written to the sink
-You can do this by passing callback function to  `OnProcessed` method of Tango instance
+Tango never closes channels you supply. If a stage's `Channel` is nil, Tango
+creates an unbuffered internal channel for it on every `Start`, so the same
+instance can be restarted without rebuilding stages.
 
-```go
-tangoInstance.OnProcessed(func(i interface{}, err error) {
-    if err != nil {
-        fmt.Errorf("Messages happened in the last stage %v", err)
-    }
-    fmt.Println("Message processed", i)
-})
-```
+## Accomplished callback
+
+The callback receives the terminal outcome of every message that entered the
+pipeline, exactly once. On failure the result is nil and the error is either:
+
+- `*tango.StageError` — a stage rejected (or panicked on) the message; use
+  `Stage()` for the 1-based stage index, `Message()` for the rejected input,
+  and `errors.Unwrap` for the original error;
+- `tango.ErrStopped` — the message was accepted but could not be handed to
+  the first stage because `Stop` was requested.
+
+Callbacks may run concurrently when a stage has more than one worker, so the
+implementation must be safe for concurrent use.
+
+## Lifecycle reference
+
+| Method      | Behaviour                                                                 |
+|-------------|---------------------------------------------------------------------------|
+| `Start()`   | Blocks until fully drained; returns `ErrAlreadyRunning` if called twice concurrently, `ErrNoProducer`/`ErrNoStages` for missing configuration. |
+| `Stop()`    | Non-blocking, idempotent. Stops intake; in-flight messages drain first.   |
+| `Accepted()`| Number of messages taken from the producer channel in the current/last run; equals success + failure callbacks. |
