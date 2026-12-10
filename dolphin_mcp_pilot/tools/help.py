@@ -284,7 +284,7 @@ def register_help_tools(mcp: MCPServer):
                     },
                     {
                         "name": "ds_update_schedule_cron",
-                        "desc": "Update cron expression only",
+                        "desc": "Update cron as a converging transaction (restores prior online state; truthful failure stage + write_outcome)",
                         "risk": "write",
                     },
                     {

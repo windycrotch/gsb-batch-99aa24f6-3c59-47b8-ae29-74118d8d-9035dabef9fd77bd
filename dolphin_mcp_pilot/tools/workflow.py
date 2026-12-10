@@ -22,6 +22,7 @@ from mcp.server.mcpserver import MCPServer
 
 from ..client import ds_get, ds_post, ds_delete
 from ..config import get_tenant_code
+from ..schedule_ops import release_workflow as converge_release_workflow
 from ..utils import require_ok, resolve_project_code
 
 
@@ -437,84 +438,80 @@ def register_workflow_tools(mcp: MCPServer):
         workflow_code: int,
         online: bool = True,
         auto_online_schedule: bool = True,
+        request_timeout: float = 0,
     ) -> dict:
-        """Bring a workflow online or offline.
+        """Bring a workflow online or offline as a converging, verified operation.
 
-        When bringing online (online=True), auto_online_schedule will also
-        re-activate the associated schedule if it was taken offline (DS takes
-        schedules offline when the workflow goes offline).
+        Going offline cascades every associated schedule offline (real DS
+        behaviour). Going online re-activates all associated schedules when
+        auto_online_schedule=True and then reads both the workflow and the
+        schedules back to verify the final state.
+
+        Unlike a fire-and-forget release call, ``success`` reflects reality:
+        if the workflow released but a schedule could not be restored online,
+        success=False with the failing schedule listed in
+        ``schedule_results`` and ``failure_stage`` set accordingly.
 
         Args:
             project_name: Project name
             workflow_code: Process-definition code
             online: True=online, False=offline
-            auto_online_schedule: Auto-reactivate associated schedule when going online (default True)
+            auto_online_schedule: Re-activate associated schedules on online (default True)
+            request_timeout: Per-API-call timeout seconds; 0 uses the default
 
         Returns:
             {
+                "success": bool,
                 "workflow_code": int,
-                "releaseState": "ONLINE" / "OFFLINE",
-                "schedule_action": str,
-                "schedule_id": int,
+                "releaseState": "ONLINE" | "OFFLINE" | None,
+                "schedule_action": str,        # human-readable summary (legacy key)
+                "schedule_id": int | None,     # first affected schedule (legacy key)
+                "schedule_results": [{"schedule_id", "release_state",
+                                      "verified_release_state", "action",
+                                      "success", "error?"}],
+                "failure_stage": str | None,
+                "failure_reason": str | None,
+                "outcome": "released" | "inconsistent_final_state" | ...,
+                "stages": [{"stage", "result", "detail", "elapsed_ms"}],
             }
         """
-        pcode = resolve_project_code(project_name)
-        state = "ONLINE" if online else "OFFLINE"
-        result = ds_post(
-            f"/projects/{pcode}/process-definition/{workflow_code}/release",
-            data={"releaseState": state},
+        timeout = (
+            float(request_timeout) if request_timeout and request_timeout > 0 else None
         )
-        require_ok(result, "update release state")
+        result = converge_release_workflow(
+            project_name=project_name,
+            workflow_code=workflow_code,
+            online=online,
+            auto_online_schedule=auto_online_schedule,
+            timeout=timeout,
+        )
 
-        ret = {"workflow_code": workflow_code, "releaseState": state}
-
-        if online and auto_online_schedule:
-            try:
-                sch_result = ds_get(
-                    f"/projects/{pcode}/schedules?pageNo=1&pageSize=10"
-                    f"&processDefinitionCode={workflow_code}"
+        # Legacy summary keys for older callers.
+        schedule_results = result.get("schedule_results") or []
+        if schedule_results:
+            first = schedule_results[0]
+            result["schedule_id"] = first.get("schedule_id")
+            failed = [r for r in schedule_results if not r.get("success")]
+            if failed:
+                result["schedule_action"] = (
+                    f"Schedule activation failed for "
+                    f"schedule_id={failed[0].get('schedule_id')}: "
+                    f"{failed[0].get('error', 'unknown')}"
                 )
-                if sch_result.get("code") == 0:
-                    schedules = sch_result.get("data", {}).get("totalList", []) or []
-                    target_schedule = None
-                    for s in schedules:
-                        if s.get("processDefinitionCode") == workflow_code:
-                            target_schedule = s
-                            break
-
-                    if target_schedule:
-                        sid = target_schedule.get("id")
-                        sstate = target_schedule.get("releaseState", "OFFLINE")
-                        if sstate != "ONLINE":
-                            online_sch = ds_post(
-                                f"/projects/{pcode}/schedules/{sid}/online"
-                            )
-                            if online_sch.get("code") == 0:
-                                ret["schedule_action"] = (
-                                    f"Auto-activated schedule schedule_id={sid}"
-                                )
-                                ret["schedule_id"] = sid
-                            else:
-                                ret["schedule_action"] = (
-                                    f"Failed to auto-activate schedule schedule_id={sid}: "
-                                    f"{online_sch.get('msg')}"
-                                )
-                                ret["schedule_id"] = sid
-                        else:
-                            ret["schedule_action"] = (
-                                f"Schedule already ONLINE schedule_id={sid}"
-                            )
-                            ret["schedule_id"] = sid
-                    else:
-                        ret["schedule_action"] = "No associated schedule found"
-                else:
-                    ret["schedule_action"] = (
-                        "Failed to query schedules; skipping auto-activation"
-                    )
-            except Exception as e:
-                ret["schedule_action"] = f"Schedule activation error: {str(e)}"
-
-        return ret
+            else:
+                result["schedule_action"] = "; ".join(
+                    f"schedule_id={r.get('schedule_id')} {r.get('action')} "
+                    f"-> {r.get('verified_release_state')}"
+                    for r in schedule_results
+                )
+        else:
+            result["schedule_id"] = None
+            result["schedule_action"] = (
+                "workflow taken offline; schedules cascaded offline"
+                if not online
+                else "no associated schedule found"
+            )
+        return result
 
     @mcp.tool()
     def ds_run_workflow(

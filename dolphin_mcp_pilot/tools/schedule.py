@@ -20,23 +20,9 @@ import time
 
 from mcp.server.mcpserver import MCPServer
 
-from ..client import ds_get, ds_post, ds_put, ds_delete
+from ..client import ds_get, ds_post, ds_delete
+from ..schedule_ops import reschedule_cron
 from ..utils import require_ok, resolve_project_code
-
-
-def ds_put_lite(pcode: int, schedule_id: int, schedule_json: str) -> dict:
-    """PUT /projects/{pcode}/schedules/{id} — used for cron-only updates."""
-    return ds_put(
-        f"/projects/{pcode}/schedules/{schedule_id}",
-        data={
-            "schedule": schedule_json,
-            "warningType": "NONE",
-            "warningGroupId": 0,
-            "failureStrategy": "END",
-            "workerGroup": "default",
-            "processInstancePriority": "MEDIUM",
-        },
-    )
 
 
 def register_schedule_tools(mcp: MCPServer):
@@ -247,12 +233,27 @@ def register_schedule_tools(mcp: MCPServer):
         start_time: str = "",
         end_time: str = "",
         auto_online: bool = True,
+        request_timeout: float = 0,
     ) -> dict:
-        """Update only the cron expression of a schedule (keeps all other settings).
+        """Update the cron of a schedule as a converging, recoverable transaction.
 
-        Flow: read current state → offline if needed → update → re-online (default).
+        State machine: read state -> offline (only if it was ONLINE) -> PUT new
+        cron -> restore the pre-call online state -> read back and verify.
 
-        v2.0.10: queries the target schedule directly instead of scanning the full list.
+        Guarantees:
+        - On success the schedule's final release state equals its state
+          before the call (auto_online=True); auto_online=False leaves it
+          OFFLINE after the edit.
+        - A transport failure on the write is reconciled by reading the
+          schedule back: ``write_outcome`` is "committed" (written but maybe
+          not restored), "not_committed" (nothing was written) or
+          "commit_unknown" (the reconciliation read itself failed).
+        - ``success`` reflects the verified final state. A cron that was
+          written but whose re-online failed returns success=False with
+          outcome="written_not_restored" instead of a false success.
+        - Concurrent calls for the same schedule are serialized per
+          schedule_id, so two callers cannot interleave offline/update/online
+          writes or overwrite each other from stale state.
 
         Args:
             project_name: Project name
@@ -260,111 +261,65 @@ def register_schedule_tools(mcp: MCPServer):
             cron: New Quartz 7-field expression
             start_time: New start time yyyy-MM-dd HH:mm:ss (keep original if empty)
             end_time: New end time (keep original if empty)
-            auto_online: Re-activate after update (default True)
+            auto_online: Restore the pre-call ONLINE state after update (default True)
+            request_timeout: Per-API-call timeout seconds; 0 uses the default
 
         Returns:
             {
+                "success": bool,                 # verified against the backend
+                "status": "updated" | "failed",
                 "schedule_id": int,
                 "new_cron": str,
-                "release_state": "ONLINE" | "OFFLINE",
-                "status": "updated",
-                "online_retry_detail": str
+                "release_state": "ONLINE" | "OFFLINE" | None,
+                "previous_state": "ONLINE" | "OFFLINE" | None,
+                "intended_state": "ONLINE" | "OFFLINE" | None,
+                "cron_applied": bool,
+                "write_outcome": "committed" | "not_committed" | "commit_unknown",
+                "failure_stage": str | None,    # read_state/offline/update/...
+                "failure_reason": str | None,
+                "outcome": str,                 # rescheduled | written_not_restored | ...
+                "restore": "restored" | "failed" | "not_needed",
+                "stages": [{"stage", "result", "detail", "elapsed_ms"}],
+                "transient_failures": [str],
+                "elapsed_ms": float,
+                # legacy keys kept for backward compatibility
+                "online_retry_detail": str,
             }
         """
-        pcode = resolve_project_code(project_name)
-
-        # 1. Read current config
-        current = ds_get(
-            f"/projects/{pcode}/schedules?pageNo=1&pageSize=10"
-            f"&processDefinitionCode=0"
-        )
-        sched = None
-        data = current.get("data", {})
-        items = (
-            data.get("totalList", [])
-            if isinstance(data, dict)
-            else (data if isinstance(data, list) else [])
-        )
-        for s in items:
-            if s.get("id") == schedule_id:
-                sched = s
-                break
-
-        # Retry with a larger page if not found
-        if not sched:
-            current2 = ds_get(f"/projects/{pcode}/schedules?pageNo=1&pageSize=500")
-            data2 = current2.get("data", {})
-            items2 = (
-                data2.get("totalList", [])
-                if isinstance(data2, dict)
-                else (data2 if isinstance(data2, list) else [])
+        if not cron or not cron.strip():
+            raise ValueError(
+                "cron is required. Provide a Quartz 7-field expression, "
+                "e.g. '0 0 6 * * ? *'"
             )
-            for s in items2:
-                if s.get("id") == schedule_id:
-                    sched = s
-                    break
-
-        old_state = (sched or {}).get("releaseState", "OFFLINE")
-        old_start = (sched or {}).get("startTime") or ""
-        old_end = (sched or {}).get("endTime") or ""
-
-        # 2. Take offline if currently active (DS requires OFFLINE to modify)
-        if old_state == "ONLINE":
-            try:
-                ds_post(f"/projects/{pcode}/schedules/{schedule_id}/offline")
-            except Exception:
-                pass
-
-        # 3. Build new schedule JSON
-        final_start = start_time or old_start or time.strftime("%Y-%m-%d 00:00:00")
-        final_end = end_time or old_end or "2030-12-31 23:59:59"
-        schedule_json = json.dumps(
-            {
-                "startTime": final_start,
-                "endTime": final_end,
-                "crontab": cron,
-                "timezoneId": "Asia/Shanghai",
-            }
+        timeout = (
+            float(request_timeout) if request_timeout and request_timeout > 0 else None
+        )
+        result = reschedule_cron(
+            project_name=project_name,
+            schedule_id=schedule_id,
+            cron=cron.strip(),
+            start_time=start_time,
+            end_time=end_time,
+            auto_online=auto_online,
+            timeout=timeout,
         )
 
-        # 4. PUT update
-        result = ds_put_lite(pcode, schedule_id, schedule_json)
-        require_ok(result, "update schedule")
-
-        # 5. Re-activate with retry (v2.0.10)
-        final_state = "OFFLINE"
-        online_detail = ""
-        if auto_online and old_state == "ONLINE":
-            for attempt in range(2):
-                try:
-                    rel = ds_post(f"/projects/{pcode}/schedules/{schedule_id}/online")
-                    if rel.get("code") == 0:
-                        final_state = "ONLINE"
-                        online_detail = (
-                            f"Re-activated successfully (attempt {attempt + 1})"
-                        )
-                        break
-                    else:
-                        online_detail = f"Online failed (code={rel.get('code')}): {rel.get('msg', 'unknown')}"
-                        if attempt == 0:
-                            time.sleep(1)
-                except Exception as e:
-                    online_detail = f"Online error (attempt {attempt + 1}): {str(e)}"
-                    if attempt == 0:
-                        time.sleep(1)
-            else:
-                online_detail += " — call ds_online_schedule manually"
-        elif old_state != "ONLINE":
-            online_detail = f"Previous state was {old_state}; not re-activating"
+        # Backward-compatible view for callers reading status/online_retry_detail.
+        restore_stage = next(
+            (
+                s
+                for s in result.get("stages", [])
+                if s.get("stage") == "restore_online"
+            ),
+            None,
+        )
+        if restore_stage is None:
+            online_detail = "No restore step was required for this call."
         else:
-            online_detail = "auto_online=False; not re-activating"
-
-        return {
-            "schedule_id": schedule_id,
-            "new_cron": cron,
-            "start_time": final_start,
-            "end_time": final_end,
-            "release_state": final_state,
-            "status": "updated",
-            "online_retry_detail": online_detail,
-        }
+            online_detail = (
+                f"restore_online={restore_stage.get('result')}: "
+                f"{restore_stage.get('detail') or 'ok'}"
+            )
+        result["status"] = "updated" if result.get("success") else "failed"
+        result["online_retry_detail"] = online_detail
+        return result

@@ -12,9 +12,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Preserve intentionally paused schedules when editing task content. Before taking a workflow offline, record which schedules are active and restore only those schedules.
+- `ds_update_schedule_cron` no longer reports success when the re-online step
+  fails: the whole "read → offline → update → re-online → verify" flow is now a
+  converging, per-schedule-serialized transaction. The final release state is
+  read back from the backend and `success` reflects reality; failures carry
+  `failure_stage`, `outcome` and a reconciled `write_outcome`.
+- `ds_release_workflow(online=True)` now verifies that every associated
+  schedule is actually restored online (DS cascades schedules offline when a
+  workflow goes offline) and reports a failed schedule instead of hiding it.
 
 ### Added
 
+- Converging schedule state machine in `dolphin_mcp_pilot/schedule_ops.py`:
+  per-entity locks serialize concurrent reschedules, idempotent transport
+  retries cover reads/offline/online (the mutating PUT is never retried, only
+  reconciled), and write timeouts are distinguished as `committed`
+  (written but maybe not restored), `not_committed` (nothing written) or
+  `commit_unknown` (reconciliation read also failed).
+- Local, credential-free simulated DolphinScheduler backend
+  (`dolphin_mcp_pilot/sim/`) with DS-correct offline-to-edit and workflow
+  cascade semantics, fault injection (API error, HTTP 500, commit/no-commit
+  timeouts) and an audit log; plus the `tests/schedule_convergence/`
+  acceptance suite and `scripts/demo_schedule_convergence.py` demo.
 - `ds_patch_task_content` (internal feature version v2.0.20): exact SQL/SHELL
   replacement with a read-only diff preview, unique-match validation,
   `expected_version` optimistic concurrency control, and post-write content verification.

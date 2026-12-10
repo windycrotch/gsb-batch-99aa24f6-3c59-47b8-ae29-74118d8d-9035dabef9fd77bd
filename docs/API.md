@@ -47,7 +47,7 @@ dolphin-mcp-pilot v0.4.0 工具 API 参考文档。
 - **ds_list_workflows**：列出指定项目的工作流。
 - **ds_get_workflow**：获取工作流详细信息。
 - **ds_create_workflow**：创建工作流（JSON 配置）。
-- **ds_release_workflow**：发布工作流（上线）。
+- **ds_release_workflow**：发布工作流（上线/下线）；上线时自动恢复关联调度并回读校验，任一部分未收敛都会在 `success` 中如实反映。
 - **ds_run_workflow**：手动触发工作流运行。
 - **ds_delete_workflow**：删除工作流。
 - **ds_update_workflow**：更新工作流配置。
@@ -70,7 +70,7 @@ dolphin-mcp-pilot v0.4.0 工具 API 参考文档。
 - **ds_online_schedule**：启用调度（上线）。
 - **ds_offline_schedule**：停用调度（下线）。
 - **ds_delete_schedule**：删除调度。
-- **ds_update_schedule_cron**：更新调度时间。
+- **ds_update_schedule_cron**：以可收敛事务更新调度时间（读状态→下线→更新→恢复调用前在线状态→回读校验）；返回 `failure_stage`、`outcome` 与 `write_outcome`（committed / not_committed / commit_unknown），同一调度的并发改期串行化。详见 [SCHEDULE_CONVERGENCE.md](SCHEDULE_CONVERGENCE.md)。
 
 ### 7. 实例管理（13 个工具）
 
