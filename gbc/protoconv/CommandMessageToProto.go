@@ -1,3 +1,5 @@
+//go:build gbc_proto
+
 package protoconv
 
 import (

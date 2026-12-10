@@ -23,12 +23,16 @@
 package impl
 
 import (
+    "sync"
+
     "github.com/dualface/go-gbc/gbc"
 )
 
 type (
     CommandMessageInputFilter struct {
-        MessageChan chan gbc.RawMessage
+        mu          sync.RWMutex
+        messageChan chan gbc.RawMessage
+        source      gbc.Connection
 
         headerBuf    []byte
         headerOffset int
@@ -93,9 +97,7 @@ func (f *CommandMessageInputFilter) WriteBytes(input []byte) (output []byte, err
 
         // if get a message, send it
         if f.msg.RemainsBytes() == 0 {
-            if f.MessageChan != nil {
-                f.MessageChan <- f.msg
-            }
+            f.deliver(f.msg)
             f.msg = nil
         }
     }
@@ -104,5 +106,45 @@ func (f *CommandMessageInputFilter) WriteBytes(input []byte) (output []byte, err
 }
 
 func (f *CommandMessageInputFilter) SetRawMessageChannel(mc chan gbc.RawMessage) {
-    f.MessageChan = mc
+    f.mu.Lock()
+    defer f.mu.Unlock()
+    f.messageChan = mc
+}
+
+// SetSource tags every message produced by this filter with the
+// connection it arrived on, so group handlers can tell senders apart.
+func (f *CommandMessageInputFilter) SetSource(c gbc.Connection) {
+    f.mu.Lock()
+    defer f.mu.Unlock()
+    f.source = c
+}
+
+// private
+
+func (f *CommandMessageInputFilter) deliver(m *CommandMessage) {
+    f.mu.RLock()
+    ch := f.messageChan
+    src := f.source
+    f.mu.RUnlock()
+
+    if ch == nil {
+        return
+    }
+
+    var msg gbc.RawMessage = m
+    if src != nil {
+        msg = RawMessageEnvelope{From: src, Msg: m}
+    }
+
+    // never block a closing connection on a group channel that is no
+    // longer being drained
+    if d, ok := src.(interface{ Done() <-chan struct{} }); ok && src != nil {
+        select {
+        case ch <- msg:
+        case <-d.Done():
+        }
+        return
+    }
+
+    ch <- msg
 }

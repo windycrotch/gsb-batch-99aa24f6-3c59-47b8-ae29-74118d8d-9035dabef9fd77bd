@@ -75,6 +75,16 @@ func (p *BasicInputPipeline) SetRawMessageChannel(mc chan gbc.RawMessage) {
     }
 }
 
+// SetSource propagates the owning connection to all filters that support
+// source tagging (e.g. CommandMessageInputFilter).
+func (p *BasicInputPipeline) SetSource(c gbc.Connection) {
+    for _, f := range p.filters {
+        if s, ok := f.(interface{ SetSource(gbc.Connection) }); ok {
+            s.SetSource(c)
+        }
+    }
+}
+
 // private
 
 func setFilterRawMessageChannel(f gbc.Filter, mc chan gbc.RawMessage) {

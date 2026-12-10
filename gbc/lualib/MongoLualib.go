@@ -1,3 +1,5 @@
+//go:build gbc_lua
+
 package lualib
 
 import (

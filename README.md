@@ -99,3 +99,44 @@ go-gbc 一开始就是作为生产项目的底层架构来设计和实现的。�
 
 感谢大家看完一堆废话，请速速 clone 并提出改进意见吧 ^_^
 
+
+~
+
+## 房间网关 (Room Gateway)
+
+网关支持按房间划分连接组：同一房间的广播只投递给该房间当前在线的连接，
+连接断开或退出房间后自动从房间移除，同一连接同一时间只能属于一个房间。
+收到中断信号后停止接受新连接，已建立连接完成当前广播投递后关闭，
+整个排空过程在 3 秒内收敛；重复触发停机安全（幂等、不阻塞、不 panic）。
+
+### 构建与运行
+
+```bash
+go build ./...
+go run ./cmd/gateway -addr localhost:27010
+```
+
+协议使用现有 CommandMessage 帧格式（未改动）：
+
+- `mainCmd 1`: 加入房间（data = 房间名），应答 mainCmd 1（subCmd 0 = OK, 1 = ERR）
+- `mainCmd 2`: 退出房间，应答 mainCmd 2（subCmd 0 = OK）
+- `mainCmd 3`: 发言，payload 原样广播给当前房间全部在线连接（mainCmd 3, subCmd 0）
+
+### 测试与压测
+
+```bash
+# 集成测试（房间隔离、exactly-once、断线移除、并发交错、3 秒停机收敛）
+go test ./internal/gateway/ -race -count=1
+
+# 压测基线：200 连接 / 20 房间 / 每房间每秒 20 条广播 / 10 秒
+# 另开终端运行 gateway 后：
+go run ./cmd/stress -addr localhost:27010 -conns 200 -rooms 20 -rate 20 -dur 10s -churn 20
+```
+
+压测校验：广播端到端 P95 <= 50ms、P99 <= 120ms；无重复投递、无跨房间串扰、
+退出后无幽灵投递。网关进程每 5 秒输出一次堆内存与 goroutine 统计，
+可用于核对常驻内存增量（基线要求 <= 64MB）。
+
+注：`gbc/lualib` 与 `gbc/protoconv` 依赖的外部模块（gopher-lua、mgo、protobuf）
+在本环境无法拉取，已通过 `gbc_lua` / `gbc_proto` build tag 隔离，默认构建不包含；
+`github.com/dualface/go-cli-colorlog` 以 `thirdparty/` 下的本地兼容实现替代。

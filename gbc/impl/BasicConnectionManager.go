@@ -26,9 +26,16 @@ import (
     "net"
     "strings"
     "sync"
+    "time"
 
     "github.com/dualface/go-cli-colorlog"
     "github.com/dualface/go-gbc/gbc"
+)
+
+const (
+    // shutdownDrainTimeout bounds the whole graceful-shutdown drain. It is
+    // kept below the 3s budget required for the drain to converge.
+    shutdownDrainTimeout = 2500 * time.Millisecond
 )
 
 type (
@@ -36,17 +43,22 @@ type (
         DefaultGroup *BasicConnectionGroup
 
         onConnectFunc gbc.OnConnectFunc
-        groups        map[gbc.ConnectionGroup]bool
-        quit          chan int
-        mutex         *sync.Mutex
+
+        mutex    sync.Mutex
+        groups   map[gbc.ConnectionGroup]bool
+        quit     chan struct{}
+        quitOnce sync.Once
     }
 )
 
 func NewBasicConnectionManager() *BasicConnectionManager {
     cm := &BasicConnectionManager{
         DefaultGroup: NewBasicConnectionGroup("incoming", nil),
-        mutex:        &sync.Mutex{},
+        groups:       make(map[gbc.ConnectionGroup]bool),
+        quit:         make(chan struct{}),
     }
+    // the default group must be drained on shutdown like any other group
+    cm.groups[cm.DefaultGroup] = true
     return cm
 }
 
@@ -56,44 +68,77 @@ func (cm *BasicConnectionManager) OnConnect(f gbc.OnConnectFunc) {
     cm.onConnectFunc = f
 }
 
+// AddGroup registers a group so it is drained and closed on shutdown.
+func (cm *BasicConnectionManager) AddGroup(group gbc.ConnectionGroup) {
+    cm.mutex.Lock()
+    defer cm.mutex.Unlock()
+    cm.groups[group] = true
+}
+
+// RemoveGroup unregisters a group.
+func (cm *BasicConnectionManager) RemoveGroup(group gbc.ConnectionGroup) {
+    cm.mutex.Lock()
+    defer cm.mutex.Unlock()
+    delete(cm.groups, group)
+}
+
 func (cm *BasicConnectionManager) Start(l net.Listener) (err error) {
     clog.PrintInfo("listening at: %s", l.Addr().String())
-
-    cm.groups = make(map[gbc.ConnectionGroup]bool)
-    cm.quit = make(chan int)
 
     // handle connect
     cm.DefaultGroup.Start()
     go cm.startAcceptConnect(l)
 
-    // waiting for quit
-loop:
-    for {
-        select {
-        case <-cm.quit:
-            break loop
-        }
-    }
+    // wait for Stop()
+    <-cm.quit
 
-    // stop accept new connect
+    // stop accepting new connections
     l.Close()
 
-    // close all groups and clear
+    // drain and close all groups concurrently; every group finishes its
+    // in-flight broadcasts before closing its connections
+    cm.mutex.Lock()
+    groups := make([]gbc.ConnectionGroup, 0, len(cm.groups))
     for group := range cm.groups {
-        group.Close()
+        groups = append(groups, group)
     }
+    cm.mutex.Unlock()
+
+    var wg sync.WaitGroup
+    for _, group := range groups {
+        wg.Add(1)
+        go func(group gbc.ConnectionGroup) {
+            defer wg.Done()
+            group.Close()
+        }(group)
+    }
+
+    drained := make(chan struct{})
+    go func() {
+        wg.Wait()
+        close(drained)
+    }()
+
+    select {
+    case <-drained:
+    case <-time.After(shutdownDrainTimeout):
+        clog.PrintWarn("shutdown drain exceeded %s, forcing exit", shutdownDrainTimeout)
+    }
+
+    cm.mutex.Lock()
     cm.groups = make(map[gbc.ConnectionGroup]bool)
+    cm.mutex.Unlock()
 
     clog.PrintInfo("closed")
     return
 }
 
+// Stop initiates a graceful shutdown. It is idempotent and never blocks:
+// repeated calls have no effect and cannot panic.
 func (cm *BasicConnectionManager) Stop() {
-    if cm.quit != nil {
-        cm.quit <- 1
+    cm.quitOnce.Do(func() {
         close(cm.quit)
-        cm.quit = nil
-    }
+    })
 }
 
 // private
@@ -102,10 +147,25 @@ func (cm *BasicConnectionManager) startAcceptConnect(l net.Listener) {
     for {
         rawConn, err := l.Accept()
         if err != nil {
+            select {
+            case <-cm.quit:
+                return
+            default:
+            }
             if !strings.Contains(err.Error(), "use of closed network connection") {
                 clog.PrintWarn(err.Error())
+                // avoid a busy loop on persistent accept errors
+                time.Sleep(10 * time.Millisecond)
             }
             continue
+        }
+
+        // never hand out new connections once shutdown started
+        select {
+        case <-cm.quit:
+            rawConn.Close()
+            continue
+        default:
         }
 
         var conn gbc.Connection
