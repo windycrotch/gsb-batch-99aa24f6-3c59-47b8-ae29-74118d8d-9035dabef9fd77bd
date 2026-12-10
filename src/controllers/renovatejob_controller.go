@@ -365,20 +365,33 @@ func (r *RenovateJobReconciler) resetOrphanedRunning(ctx context.Context, renova
 		}
 	}
 
+	now := time.Now()
 	isOrphaned := func(p crdManager.RenovateProjectStatus) bool {
-		if p.Status != api.JobStatusRunning {
-			return false
-		}
-		if time.Since(p.LastTransition.Time) < orphanGracePeriod {
-			return false
-		}
-		_, active := activeProjects[p.Name]
-		return !active
+		return isOrphanedRunningProject(p, activeProjects, now, orphanGracePeriod)
 	}
 
 	if err := r.Manager.UpdateProjectStatusBatched(ctx, isOrphaned, jobId, &types.RenovateStatusUpdate{Status: api.JobStatusFailed}); err != nil {
 		logger.Error(err, "failed to reset orphaned running projects")
 	}
+}
+
+// isOrphanedRunningProject is the pure orphan decision behind
+// resetOrphanedRunning. A Running project is an orphan only when it has been
+// Running for at least grace AND no executor Job carrying its project
+// annotation exists. The grace protects a project that just transitioned to
+// Running: the executor creates its Job immediately before the status write,
+// and both lists come from the informer cache, so the project can be visible
+// before its Job is. A zero LastTransition is treated as long-running (the
+// status always stamps a transition in production).
+func isOrphanedRunningProject(p crdManager.RenovateProjectStatus, activeProjects map[string]struct{}, now time.Time, grace time.Duration) bool {
+	if p.Status != api.JobStatusRunning {
+		return false
+	}
+	if !p.LastTransition.IsZero() && now.Sub(p.LastTransition.Time) < grace {
+		return false
+	}
+	_, active := activeProjects[p.Name]
+	return !active
 }
 
 // handleAnnotationTriggers checks for one-shot trigger annotations on the RenovateJob and acts on them:

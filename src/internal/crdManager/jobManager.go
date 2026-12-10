@@ -35,8 +35,10 @@ type JobSelector struct {
 // GetJobByLabel retrieves a single job matching the given labels.
 // Returns an error if no job is found.
 // If multiple jobs match, the most recently created one is returned.
-func GetJobByLabel(ctx context.Context, client crclient.Client, selector JobSelector) (*batchv1.Job, error) {
-	allJobs, err := GetJobsByLabel(ctx, client, selector)
+// The reader may be the cached controller-runtime client or a live APIReader;
+// callers that need strongest read-after-create visibility pass the latter.
+func GetJobByLabel(ctx context.Context, reader crclient.Reader, selector JobSelector) (*batchv1.Job, error) {
+	allJobs, err := GetJobsByLabel(ctx, reader, selector)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +68,7 @@ func GetJobByLabel(ctx context.Context, client crclient.Client, selector JobSele
 }
 
 // Retrieve all Jobs by our standard labels
-func GetJobsByLabel(ctx context.Context, client crclient.Client, selector JobSelector) ([]batchv1.Job, error) {
+func GetJobsByLabel(ctx context.Context, reader crclient.Reader, selector JobSelector) ([]batchv1.Job, error) {
 
 	matcher := crclient.MatchingLabels{
 		api.LabelJobType:     string(selector.JobType),
@@ -80,7 +82,7 @@ func GetJobsByLabel(ctx context.Context, client crclient.Client, selector JobSel
 		matcher[api.LabelGeneration] = *selector.Generation
 	}
 	jobList := &batchv1.JobList{}
-	err := client.List(ctx, jobList, crclient.InNamespace(selector.Namespace), crclient.MatchingLabels(matcher))
+	err := reader.List(ctx, jobList, crclient.InNamespace(selector.Namespace), crclient.MatchingLabels(matcher))
 	if err != nil {
 		return nil, fmt.Errorf("listing jobs with label RenvateJob: %s Project: %s Error: %w", selector.RenovateJobName, selector.Project, err)
 	}

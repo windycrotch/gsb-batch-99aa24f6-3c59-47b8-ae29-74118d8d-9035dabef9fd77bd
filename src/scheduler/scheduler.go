@@ -65,7 +65,6 @@ func NewScheduler(logger logr.Logger, health health.HealthCheck) Scheduler {
 		logger:      logger,
 	}
 }
-
 func (s *scheduler) Start() {
 	defer s.health.SetSchedulerHealth(func(e *health.SchedulerHealth) *health.SchedulerHealth {
 		e.Running = true
@@ -89,11 +88,28 @@ func scheduleName(namespace, job string) string {
 	return job + "-" + namespace
 }
 
-// Adds a new schedule, does NOT cleanly remove existing ones with the same name
+// Adds a new schedule. Any schedule already registered for the same
+// namespace/name is removed first, so every registration path leaves exactly one
+// cron entry per RenovateJob: repeated reconcile ticks or a direct AddSchedule
+// call can never stack duplicate entries (which would fire the same task
+// multiple times per tick).
 func (s *scheduler) AddSchedule(expr string, namespace, job string, fn func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.addScheduleLocked(expr, namespace, job, fn)
+}
+
+// addScheduleLocked registers the schedule; the caller must hold s.mu (write).
+func (s *scheduler) addScheduleLocked(expr string, namespace, job string, fn func() error) error {
 	name := scheduleName(namespace, job)
+	// Evict a stale entry for the same key (e.g. a previous registration whose
+	// map entry was overwritten, or a different expression). This is done inside
+	// the lock together with the new registration so concurrent callers cannot
+	// interleave a remove and an add and leave two cron entries behind.
+	if old, ok := s.entries[name]; ok {
+		s.cronManager.Remove(old.entryId)
+		delete(s.entries, name)
+	}
 	sched, err := s.hashParser.ParseWithHashKey(expr, name)
 	if err != nil {
 		return err
@@ -124,21 +140,20 @@ func (s *scheduler) AddSchedule(expr string, namespace, job string, fn func() er
 	return nil
 }
 
-// Adds a new schedule, if one with the same name already exists, it will be replaced
+// Adds a new schedule, if one with the same name already exists, it will be replaced.
+// An identical expression is a no-op: the existing entry (and its callback) stays,
+// which keeps the 50-round suspend/resume switching idempotent even when every
+// resume reconcile re-registers.
 func (s *scheduler) AddScheduleReplaceExisting(expr string, namespace, job string, fn func() error) error {
-	name := scheduleName(namespace, job)
 	s.mu.Lock()
-	entry, exists := s.entries[name]
-	s.mu.Unlock()
-
-	if exists {
-		if entry.schedule == expr {
-			return nil // Schedule already exists with the same expression
-		}
-		// If the schedule exists but with a different expression, remove it first
-		s.RemoveSchedule(namespace, job)
+	defer s.mu.Unlock()
+	name := scheduleName(namespace, job)
+	if entry, exists := s.entries[name]; exists && entry.schedule == expr {
+		return nil // Schedule already exists with the same expression
 	}
-	return s.AddSchedule(expr, namespace, job, fn)
+	// A missing entry or a changed expression is handled by addScheduleLocked,
+	// which removes the previous cron entry for the key before registering.
+	return s.addScheduleLocked(expr, namespace, job, fn)
 }
 func (s *scheduler) RemoveSchedule(namespace, job string) {
 	s.mu.Lock()

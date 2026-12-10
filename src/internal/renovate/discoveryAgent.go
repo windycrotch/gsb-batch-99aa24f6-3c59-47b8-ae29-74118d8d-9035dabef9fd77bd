@@ -52,7 +52,14 @@ type DiscoveryJobOptions struct {
 var ErrRenovateJobSuspended = stderrors.New("the RenovateJob is suspended")
 
 type discoveryAgent struct {
-	client    client.Client
+	client client.Client
+	// apiReader reads Job state directly from the API server. The cached client
+	// used for writes can lag the watch cache by a moment after Create returns;
+	// the existence check in CreateDiscoveryJob uses apiReader so two triggers
+	// serialized on the per-job lock cannot both miss the job the first one
+	// just created and emit duplicate discovery Jobs. Defaults to client (the
+	// fake client in tests is strongly consistent).
+	apiReader client.Reader
 	logger    logr.Logger
 	scheme    *runtime.Scheme
 	manager   crdManager.RenovateJobManager
@@ -61,15 +68,32 @@ type discoveryAgent struct {
 	policy    policy.Policy
 }
 
-func NewDiscoveryAgent(scheme *runtime.Scheme, client client.Client, logger logr.Logger, manager crdManager.RenovateJobManager, lr podLogs.PodLogReader, p policy.Policy) DiscoveryAgent {
-	return &discoveryAgent{
+// DiscoveryOption configures a DiscoveryAgent at construction.
+type DiscoveryOption func(*discoveryAgent)
+
+// WithAPIReader supplies a live API-server reader for read-after-create checks.
+func WithAPIReader(r client.Reader) DiscoveryOption {
+	return func(a *discoveryAgent) {
+		if r != nil {
+			a.apiReader = r
+		}
+	}
+}
+
+func NewDiscoveryAgent(scheme *runtime.Scheme, client client.Client, logger logr.Logger, manager crdManager.RenovateJobManager, lr podLogs.PodLogReader, p policy.Policy, opts ...DiscoveryOption) DiscoveryAgent {
+	agent := &discoveryAgent{
 		client:    client,
+		apiReader: client,
 		logger:    logger,
 		scheme:    scheme,
 		manager:   manager,
 		logReader: lr,
 		policy:    p,
 	}
+	for _, opt := range opts {
+		opt(agent)
+	}
+	return agent
 }
 
 // GetDiscoveryJobStatus implements DiscoveryAgent.
@@ -201,7 +225,7 @@ func (e *discoveryAgent) CreateDiscoveryJob(ctx context.Context, renovateJob api
 	lock.Lock()
 	defer lock.Unlock()
 
-	existingJob, err := crdManager.GetJobByLabel(ctx, e.client, crdManager.JobSelector{
+	existingJob, err := crdManager.GetJobByLabel(ctx, e.apiReader, crdManager.JobSelector{
 		JobType:         crdManager.DiscoveryJobType,
 		Namespace:       renovateJob.Namespace,
 		RenovateJobName: renovateJob.Name,

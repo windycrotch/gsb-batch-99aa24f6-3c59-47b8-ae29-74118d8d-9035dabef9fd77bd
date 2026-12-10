@@ -42,6 +42,7 @@ type fakeManager struct {
 	refreshWebhookAuthFn         func(ctx context.Context, job *api.RenovateJob) error
 	updateProjectStatusBatchedFn func(ctx context.Context, fn func(p crdManager.RenovateProjectStatus) bool, job crdManager.RenovateJobIdentifier, status *types.RenovateStatusUpdate) error
 	getProjectsByStatusFn        func(ctx context.Context, job crdManager.RenovateJobIdentifier, status api.RenovateProjectStatus) ([]crdManager.RenovateProjectStatus, error)
+	getProjectsForRenovateJobFn  func(ctx context.Context, job crdManager.RenovateJobIdentifier) ([]crdManager.RenovateProjectStatus, error)
 }
 
 func (f *fakeManager) ListRenovateJobs(ctx context.Context) ([]crdManager.RenovateJobIdentifier, error) {
@@ -72,6 +73,9 @@ func (f *fakeManager) ResolveEffective(ctx context.Context, job *api.RenovateJob
 	return job, nil
 }
 func (f *fakeManager) GetProjectsForRenovateJob(ctx context.Context, job crdManager.RenovateJobIdentifier) ([]crdManager.RenovateProjectStatus, error) {
+	if f.getProjectsForRenovateJobFn != nil {
+		return f.getProjectsForRenovateJobFn(ctx, job)
+	}
 	return nil, fmt.Errorf("not implemented")
 }
 func (f *fakeManager) UpdateProjectStatus(ctx context.Context, project string, job crdManager.RenovateJobIdentifier, status *types.RenovateStatusUpdate) error {

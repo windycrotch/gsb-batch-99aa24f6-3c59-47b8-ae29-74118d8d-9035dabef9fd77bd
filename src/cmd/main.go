@@ -938,6 +938,10 @@ func main() {
 		jobMgr,
 		podLogReader,
 		guardRails,
+		// Read the existing-discovery check live: the informer cache can lag the
+		// Job this process just created, and a concurrent trigger would otherwise
+		// create a duplicate discovery Job.
+		renovate.WithAPIReader(mgr.GetAPIReader()),
 	)
 
 	cronManager := scheduler.NewScheduler(ctrl.Log.WithName("scheduler"), health)
