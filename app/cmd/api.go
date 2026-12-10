@@ -6,7 +6,6 @@ import (
 	"forgeturl-server/pkg/middleware"
 	"forgeturl-server/route"
 
-	"github.com/fvbock/endless"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/sunmi-OS/gocore-contrib/smartgzip"
@@ -52,7 +51,7 @@ func RunApi(c *cli.Context) error {
 	// init route
 	route.Routes(newG)
 	address := viper.C.GetString("network.ApiServiceHost") + ":" + viper.C.GetString("network.ApiServicePort")
-	err := endless.ListenAndServe(address, newG)
+	err := listenAndServe(address, newG)
 	if err != nil {
 		return err
 	}

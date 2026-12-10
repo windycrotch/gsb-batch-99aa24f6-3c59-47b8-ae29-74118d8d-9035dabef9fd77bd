@@ -1,0 +1,60 @@
+# Repeatable local dependency stack for the shared-page concurrency acceptance.
+#
+# Host ports are intentionally unusual so this stack can run alongside other
+# evaluation stacks on the same machine. The Go server runs on the HOST (or in
+# any container) and reaches these ports via 127.0.0.1.
+#
+#   MySQL  : 127.0.0.1:13316  (root / pwdTest, database forget_url)
+#   Redis  : 127.0.0.1:16380  (no auth)
+#
+# Tear everything down (and delete sample data):
+#   docker compose -f verification/docker-compose.yml down -v
+services:
+  furl2-mysql:
+    image: mysql:8.0
+    container_name: furl2-mysql
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:13316:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: pwdTest
+      MYSQL_DATABASE: forget_url
+      TZ: UTC
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_general_ci
+      - --max-connections=500
+      - --innodb-lock-wait-timeout=10
+      # Disposable perf stack: reduce commit/binlog/redo IO variance so the
+      # P95/P99 budget reflects the service code under the 50-concurrent mix.
+      - --skip-name-resolve
+      - --skip-log-bin
+      - --performance-schema=0
+      - --innodb-flush-log-at-trx-commit=2
+      - --innodb-buffer-pool-size=512M
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-uroot", "-ppwdTest"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    volumes:
+      - furl2-mysql-data:/var/lib/mysql
+
+  furl2-redis:
+    image: redis:7-alpine
+    container_name: furl2-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:16380:6379"
+    command: ["redis-server", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - furl2-redis-data:/data
+
+volumes:
+  furl2-mysql-data:
+  furl2-redis-data:

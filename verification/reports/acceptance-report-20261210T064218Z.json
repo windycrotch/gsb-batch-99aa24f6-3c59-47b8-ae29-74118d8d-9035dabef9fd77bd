@@ -1,0 +1,181 @@
+{
+  "generated_at_utc": "20261210T064218Z",
+  "base_url": "http://127.0.0.1:18090",
+  "stack": "mysql=127.0.0.1:13316(native) redis=127.0.0.1:16380",
+  "mysql_container": "furl2-mysql",
+  "redis_container": "furl2-redis",
+  "params": {
+    "entries": 200,
+    "concurrency": 50,
+    "rounds": 3
+  },
+  "budget_limits_ms": {
+    "p95_success": 200.0,
+    "p99_success": 500.0,
+    "max_any": 5000.0
+  },
+  "passed": 15,
+  "total": 16,
+  "all_passed": false,
+  "scenarios": [
+    {
+      "name": "01_http_contract",
+      "passed": true,
+      "detail": "health=True canonical_n=200/200 no_placeholder=True readonly_perm=True db_match=True login_codes=40001,40001 stock_token=True (db_order_n=200 matches_http=True)",
+      "metrics": {
+        "entries": 200
+      }
+    },
+    {
+      "name": "02_duplicate_join_concurrent",
+      "passed": true,
+      "detail": "target=R1111vf calls=24 all_ok=True winners(new)=1 already=23 http_count=1 db_rows=1 gained=1 retry_codes=1,1 retry_already=True,True",
+      "metrics": {
+        "target": "R1111vf",
+        "already": 23
+      }
+    },
+    {
+      "name": "03_stale_sort_rejected",
+      "passed": true,
+      "detail": "stale_code=409 msg='space changed; refresh before sorting' refresh_hint=True fresh_preserved=True list_unchanged_by_rejected_sort=True db_audit=db order==http (202 entries), sort dense, no dups",
+      "metrics": {
+        "stale_code": 409
+      }
+    },
+    {
+      "name": "04_add_vs_checked_sort_race",
+      "passed": true,
+      "detail": "round5: sort_code=1 adds_ok=12/12 final_n=274 set_ok=True no_dup=True last_write_list_matches=True db=[db order==http (274 entries), sort dense, no dups]; totals sort_committed=5 sort_rejected_409=1",
+      "metrics": {
+        "rounds": 6,
+        "sort_won": 5,
+        "sort_rejected": 1
+      }
+    },
+    {
+      "name": "05_legacy_sort_preserves_adds",
+      "passed": true,
+      "detail": "round3: legacy_sort_code=1 adds=10/10 preserved=True no_dup=True final_n=314 db=[db order==http (314 entries), sort dense, no dups]",
+      "metrics": {}
+    },
+    {
+      "name": "06_remove_sort_add_race",
+      "passed": true,
+      "detail": "round2: sort=409 removes_ok=8/8 adds_ok=4/4 victims_gone=True fresh_kept=True no_dup=True last_write_match=True db=[db order==http (302 entries), sort monotonic, no dups]",
+      "metrics": {}
+    },
+    {
+      "name": "07_revoke_then_join_rejected_and_removable",
+      "passed": true,
+      "detail": "fixture E=E1113m9 O=O1113m9: join_perm=True revoke=1 placeholder=True rejoin_code=404 getPage_code=404 remove_cleanup=True; readonly_e2e=True (ro_rejoin=404)",
+      "metrics": {
+        "rejoin_code": 404,
+        "getpage_code": 404
+      }
+    },
+    {
+      "name": "08_revoke_vs_join_race",
+      "passed": true,
+      "detail": "rounds=10 race_join_committed=0 race_join_rejected=10 post_revoke_probe_all_404=true chain_db_clean=True ",
+      "metrics": {
+        "rounds": 10,
+        "join_committed": 0,
+        "join_rejected": 10
+      }
+    },
+    {
+      "name": "09_latency_50x200_mixed",
+      "passed": false,
+      "detail": "n=150 success=106 SUCCESS p95=467.6ms(<=200) p99=551.3ms(<=500) max=562.0ms; ALL p95=471.5 p99=555.0 max=562.0ms(<=5000); codes={'409': 44, '1': 106} transport=0 5xx=0",
+      "metrics": {
+        "n": 150,
+        "n_success": 106,
+        "p50_all_ms": 184.18,
+        "p95_all_ms": 471.54,
+        "p99_all_ms": 555.01,
+        "max_all_ms": 562.0,
+        "p95_success_ms": 467.62,
+        "p99_success_ms": 551.31,
+        "max_success_ms": 562.0,
+        "codes": {
+          "409": 44,
+          "1": 106
+        },
+        "transport_errors": 0,
+        "server_5xx": 0,
+        "concurrency": 50,
+        "rounds": 3,
+        "entries": 200
+      }
+    },
+    {
+      "name": "10_sort_rebuild_50_concurrent_200",
+      "passed": true,
+      "detail": "all_ok=True bad_codes=[] n_ok=50/50 p50=429.3 p95=802.1 p99=828.3 max=838.5ms(ceiling 5000ms; budget gated in 09); db=[db order==http (200 entries), sort dense, no dups]",
+      "metrics": {
+        "p50_ms": 429.33,
+        "p95_ms": 802.1,
+        "p99_ms": 828.3,
+        "max_ms": 838.46,
+        "budget_gated_in": "09_latency_50x200_mixed",
+        "codes": {
+          "1": 50
+        }
+      }
+    },
+    {
+      "name": "11_getmyspace_50_concurrent_200",
+      "passed": true,
+      "detail": "n_ok=50/50 p50=386.5 p95=442.4 p99=449.2 max=450.4ms codes={'1': 50} (read endpoint not part of the write budget)",
+      "metrics": {
+        "p95_ms": 442.44,
+        "p99_ms": 449.19,
+        "max_ms": 450.36
+      }
+    },
+    {
+      "name": "12_deadlock_audit_before_outage",
+      "passed": true,
+      "detail": "no InnoDB deadlock reported since MySQL start",
+      "metrics": {}
+    },
+    {
+      "name": "13_db_outage_propagation_and_recovery",
+      "passed": true,
+      "detail": "outage[add:code=-1 ms=4; sort:code=-1 ms=4; space_viewer:code=500 ms=14; stock:code=500 ms=11; space_chain:code=500 ms=14] swallowed_placeholder=False health_during_outage=True slowest_outage_req=14ms; mysql_alive=True api_recovered=True recovery_join j1=1 j2=1/already=True fresh_db_rows=1 burst30_all_ok=True db=[db order==http (211 entries), sort dense, no dups]",
+      "metrics": {
+        "outage_codes": {
+          "add": -1,
+          "sort": -1,
+          "space_viewer": 500,
+          "stock": 500,
+          "space_chain": 500
+        },
+        "slowest_outage_ms": 14.2
+      }
+    },
+    {
+      "name": "12_deadlock_audit_after_recovery",
+      "passed": true,
+      "detail": "no InnoDB deadlock reported since MySQL start",
+      "metrics": {}
+    },
+    {
+      "name": "14_final_consistency_audit",
+      "passed": true,
+      "detail": "viewer_n=211 no_dup=True viewer_db=[db order==http (211 entries), sort monotonic, no dups]; chain_n=0 chain_db=[db order==http (0 entries), sort monotonic, no dups]",
+      "metrics": {}
+    },
+    {
+      "name": "15_retry_idempotent",
+      "passed": true,
+      "detail": "add_idem=True(db_rows=1, already=5/5); save_converge=True(n=212); remove_idem=True(db_rows=0); db=[db order==http (211 entries), sort monotonic, no dups]",
+      "metrics": {
+        "add_db_rows": "1",
+        "save_n": 212,
+        "remove_db_rows": "0"
+      }
+    }
+  ]
+}

@@ -98,7 +98,7 @@ func savePageIds(ctx context.Context, uid int64, req *space.SavePageIdsReq) (*sp
 				return err0
 			}
 		}
-		return dal.UserPage.SaveUserPageIds(ctx, uid, newPageIds, tx)
+		return dal.UserPage.ReorderUserPages(ctx, uid, newPageIds, tx)
 	})
 	if err != nil {
 		return nil, err
@@ -129,21 +129,40 @@ func getMySpace(ctx context.Context, uid int64) (*space.GetMySpaceResp, error) {
 		return nil, err
 	}
 
-	for _, pageId := range pageIds {
-		page, err0 := dal.Page.GetPageBrief(ctx, uid, pageId)
-		if err0 != nil {
-			if common.IsErrNotFound(err0) {
-				resp.PageBriefs = append(resp.PageBriefs, &space.PageBrief{
-					PageId:     pageId,
-					IsNotFound: true,
-					PageConf:   &space.PageConf{},
-				})
-				continue
-			}
-			return nil, err0
+	// One query for every referenced page instead of one GetPageBrief per
+	// entry (a 200-entry space would otherwise issue ~200 sequential queries).
+	// Any database error aborts the whole response and is returned to the
+	// caller; only a genuinely unresolved link becomes an is_not_found
+	// placeholder.
+	pages, err := dal.Page.GetPagesByPageIds(ctx, pageIds)
+	if err != nil {
+		return nil, err
+	}
+	pageByLink := make(map[string]*model.Page, len(pages)*4)
+	for _, page := range pages {
+		pageByLink[page.Pid] = page
+		if page.ReadonlyPid != "" {
+			pageByLink[page.ReadonlyPid] = page
 		}
-		pageResp := toPageBrief(uid, pageId, page)
-		resp.PageBriefs = append(resp.PageBriefs, pageResp)
+		if page.EditPid != "" {
+			pageByLink[page.EditPid] = page
+		}
+		if page.AdminPid != "" {
+			pageByLink[page.AdminPid] = page
+		}
+	}
+
+	for _, pageId := range pageIds {
+		page, ok := pageByLink[pageId]
+		if !ok {
+			resp.PageBriefs = append(resp.PageBriefs, &space.PageBrief{
+				PageId:     pageId,
+				IsNotFound: true,
+				PageConf:   &space.PageConf{},
+			})
+			continue
+		}
+		resp.PageBriefs = append(resp.PageBriefs, toPageBrief(uid, pageId, page))
 	}
 
 	return resp, nil

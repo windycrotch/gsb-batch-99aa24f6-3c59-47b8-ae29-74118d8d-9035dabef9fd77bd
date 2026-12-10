@@ -77,12 +77,15 @@ func removeSharedPage(ctx context.Context, uid int64, id string) (*space.RemoveS
 		if err == nil && page.UID == uid {
 			return common.ErrBadRequest("owned pages cannot be removed as a shared entry")
 		}
-		if _, err = dal.UserPage.DeleteUserPageId(ctx, uid, id, tx); err != nil {
-			return err
-		}
-		resp.PageIds, err = dal.UserPage.GetUserPageIds(ctx, uid, tx)
+		// The physical delete is the only locked mutation; the response list is
+		// read after commit so the per-user lock hold time stays minimal.
+		_, err = dal.UserPage.DeleteUserPageId(ctx, uid, id, tx)
 		return err
 	})
+	if err != nil {
+		return nil, err
+	}
+	resp.PageIds, err = dal.UserPage.GetUserPageIds(ctx, uid)
 	if err != nil {
 		return nil, err
 	}

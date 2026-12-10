@@ -9,6 +9,7 @@ import (
 
 	"gorm.io/gen"
 	"gorm.io/gen/field"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -105,17 +106,91 @@ func (*pageImpl) GetPageBrief(ctx context.Context, uid int64, pageId string, tx 
 	}
 
 	do = do.Omit(u.Content)
-	// Coordinate membership validation with link revocation/deletion. The user
-	// lock is acquired before this lookup by membership mutations.
-	if len(tx) > 0 {
-		do = do.Clauses(clause.Locking{Strength: "UPDATE"})
+
+	if len(tx) == 0 {
+		page, err := do.First()
+		if err != nil {
+			return nil, transGormErr(err)
+		}
+		return page, nil
 	}
 
+	// Locked callers coordinate with link revocation / page deletion. Owner
+	// ids already filter by the unique pid (uk_pid), so the FOR UPDATE lock is
+	// acquired on the clustered/unique owner record directly.
+	if pageIdType == conf.OwnerPage {
+		do = do.Clauses(clause.Locking{Strength: "UPDATE"})
+		page, err := do.First()
+		if err != nil {
+			return nil, transGormErr(err)
+		}
+		return page, nil
+	}
+
+	// Share id (R/E/A): the WHERE clause uses a non-unique secondary index
+	// (idx_readonly_pid / idx_edit_pid / idx_admin_pid). Locking that read
+	// directly would take the secondary-index record lock BEFORE the clustered
+	// record; a concurrent revocation updates the same link column while
+	// holding the clustered lock and then waits for the secondary lock, forming
+	// an opposite-order deadlock (MySQL Error 1213) that rolls back the
+	// revocation and lets the stale link keep joining.
+	// Resolve the row with a non-locking read first, then lock the owner record
+	// through the unique pid so every page mutation acquires locks in the same
+	// order (owner unique/clustered first).
 	page, err := do.First()
 	if err != nil {
 		return nil, transGormErr(err)
 	}
-	return page, nil
+	locked, err := u.WithContext(ctx).Omit(u.Content).
+		Where(u.Pid.Eq(page.Pid)).
+		Clauses(clause.Locking{Strength: "UPDATE"}).First()
+	if err != nil {
+		return nil, transGormErr(err)
+	}
+	// The locking read sees the latest committed version. If revocation or
+	// deletion committed while we waited for the owner lock, the link column no
+	// longer matches the requested share id: report NotFound so a new join is
+	// rejected; an existing membership can still be removed via
+	// RemoveSharedPage.
+	stillLive := false
+	switch pageIdType {
+	case conf.ReadOnlyPage:
+		stillLive = locked.ReadonlyPid == pageId
+	case conf.EditPage:
+		stillLive = locked.EditPid == pageId
+	case conf.AdminPage:
+		stillLive = locked.AdminPid == pageId
+	}
+	if !stillLive {
+		return nil, transGormErr(gorm.ErrRecordNotFound)
+	}
+	return locked, nil
+}
+
+// GetPagesByPageIds loads every page referenced by a space's ordered entry ids
+// (an owner pid O... or a share id R/E/A...) in a single query. Each page row
+// is matched when any of its four id columns appears in pageIds; the caller
+// resolves the exact link column per entry. This removes the per-entry N+1
+// queries from GetMySpace on a 200-entry space. A database error is returned
+// to the caller (never converted into a missing-page placeholder).
+func (*pageImpl) GetPagesByPageIds(ctx context.Context, pageIds []string, tx ...*query.Query) ([]*model.Page, error) {
+	if len(pageIds) == 0 {
+		return nil, nil
+	}
+	u := Q.Page
+	if len(tx) > 0 {
+		u = tx[0].Page
+	}
+	do := u.WithContext(ctx).Omit(u.Content)
+	do = do.Where(u.Pid.In(pageIds...)).
+		Or(u.ReadonlyPid.In(pageIds...)).
+		Or(u.EditPid.In(pageIds...)).
+		Or(u.AdminPid.In(pageIds...))
+	pages, err := do.Find()
+	if err != nil {
+		return nil, transGormErr(err)
+	}
+	return pages, nil
 }
 
 func (*pageImpl) MustBeYourPage(ctx context.Context, uid int64, pageIds []string, tx ...*query.Query) error {

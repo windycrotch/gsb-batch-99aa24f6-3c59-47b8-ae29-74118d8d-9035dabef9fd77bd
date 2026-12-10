@@ -1,0 +1,47 @@
+{
+  "generated_at_utc": "20261210T070908Z",
+  "base_url": "http://127.0.0.1:18090",
+  "stack": "mysql=127.0.0.1:13316(native) redis=127.0.0.1:16380",
+  "mysql_container": "furl2-mysql",
+  "redis_container": "furl2-redis",
+  "params": {
+    "entries": 200,
+    "concurrency": 50,
+    "rounds": 5
+  },
+  "budget_limits_ms": {
+    "p95_success": 200.0,
+    "p99_success": 500.0,
+    "max_any": 5000.0
+  },
+  "passed": 1,
+  "total": 1,
+  "all_passed": true,
+  "scenarios": [
+    {
+      "name": "09_latency_50x200_mixed",
+      "passed": true,
+      "detail": "n=250 success=167 SUCCESS p95=50.9ms(<=200) p99=57.7ms(<=500) max=58.7ms; ALL p95=50.2 p99=57.1 max=58.7ms(<=5000); codes={'409': 83, '1': 167} transport=0 5xx=0",
+      "metrics": {
+        "n": 250,
+        "n_success": 167,
+        "p50_all_ms": 26.32,
+        "p95_all_ms": 50.16,
+        "p99_all_ms": 57.14,
+        "max_all_ms": 58.66,
+        "p95_success_ms": 50.89,
+        "p99_success_ms": 57.67,
+        "max_success_ms": 58.66,
+        "codes": {
+          "409": 83,
+          "1": 167
+        },
+        "transport_errors": 0,
+        "server_5xx": 0,
+        "concurrency": 50,
+        "rounds": 5,
+        "entries": 200
+      }
+    }
+  ]
+}
