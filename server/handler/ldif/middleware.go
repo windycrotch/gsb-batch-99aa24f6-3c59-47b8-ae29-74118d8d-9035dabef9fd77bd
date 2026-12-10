@@ -84,6 +84,8 @@ func (h *ldifMiddleware) open() error {
 	// Store parsed data as memory value.
 	value := &ldifMemoryValue{
 		t: t,
+
+		generation: newGeneration(),
 	}
 	h.current.Store(value)
 

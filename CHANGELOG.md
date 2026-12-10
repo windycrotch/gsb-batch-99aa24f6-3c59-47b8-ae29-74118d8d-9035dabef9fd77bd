@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-
+- Rework LDAP paged search to use stateless, authenticated cursors: pages are repeatable, concurrent clients page independently, abandoned searches consume no server resources, and expired, reloaded or post-restart cursors are rejected explicitly
+- Add `--ldap-paging-ttl` to configure paged search cursor validity
+- Keep the LDAP connection open after a failed search request instead of disconnecting the client
 
 ## v0.5.0 (2024-04-17)
 

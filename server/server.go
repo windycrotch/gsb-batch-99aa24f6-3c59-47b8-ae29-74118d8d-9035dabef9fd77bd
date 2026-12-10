@@ -63,6 +63,8 @@ func NewServer(c *Config) (*Server, error) {
 			TemplateExtraVars: s.config.LDIFTemplateExtraVars,
 
 			TemplateDebug: os.Getenv("KIDM_TEMPLATE_DEBUG") != "",
+
+			PagingTTL: s.config.LDIFPagingTTL,
 		}
 
 		s.LDAPHandler, err = ldif.NewLDIFHandler(s.logger, s.config.LDIFMain, ldifHandlerOptions)

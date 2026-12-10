@@ -74,6 +74,23 @@ On the LDAP server export all its data using `slapcat` and write the resulting l
 
 Either stop `slapd` and change the IDM configuration to listen where `slapd` used to listen or change the clients to connect to where `idmd` listens to migrate.
 
+### Paged search
+
+`idmd` supports the LDAP paged result control (RFC 2696). Paging cursors are
+self-contained and authenticated: the server keeps no per-client state. As a
+result, a cursor can safely be resubmitted (for example after a lost response)
+and always yields the same page, and multiple clients can page independently
+without influencing each other.
+
+Results are ordered by DN, so a complete paged search returns every matching
+entry exactly once. A cursor is only valid for the search request it was
+created for, and only for a limited time (15 minutes by default, configurable
+with `--ldap-paging-ttl`). Cursors are also invalidated when the LDIF data is
+reloaded or the service restarts. Continuing a search with an expired or
+invalid cursor fails with `Unwilling To Perform` and a diagnostic message
+instead of returning an empty page; clients should then restart the search.
+Abandoning a paged search (paging size 0) needs no server side cleanup.
+
 ### Extra goodies
 
 #### Template support

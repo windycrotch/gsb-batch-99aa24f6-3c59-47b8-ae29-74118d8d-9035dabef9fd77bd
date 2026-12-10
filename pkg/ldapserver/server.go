@@ -409,16 +409,26 @@ handler:
 		case ldap.ApplicationSearchRequest:
 			server.Stats.countSearches(1)
 			if doneControls, err := HandleSearchRequest(req, &controls, messageID, boundDN, server, conn); err != nil {
-				// TODO: make this more testable/better err handling - stop using log, stop using breaks?
 				logger.V(1).Info("handleSearchRequest", "error", err.Error())
-				e := err.(*ldap.Error)
-				if err = sendPacket(conn, encodeSearchDone(messageID, LDAPResultCode(e.ResultCode), doneControls)); err != nil {
-					logger.Error(err, "sendPacket error")
+
+				// Report the failure to the client but keep the
+				// connection usable, so that clients can retry or
+				// start over without reconnecting.
+				resultCode := LDAPResultCode(ldap.LDAPResultOperationsError)
+				resultMessage := err.Error()
+				var lErr *ldap.Error
+				if errors.As(err, &lErr) {
+					resultCode = LDAPResultCode(lErr.ResultCode)
+					if lErr.Err != nil {
+						resultMessage = lErr.Err.Error()
+					}
+				}
+				if sendErr := sendPacket(conn, encodeSearchDone(messageID, resultCode, doneControls, resultMessage)); sendErr != nil {
+					logger.Error(sendErr, "sendPacket error")
 					break handler
 				}
-				break handler
 			} else {
-				if err = sendPacket(conn, encodeSearchDone(messageID, ldap.LDAPResultSuccess, doneControls)); err != nil {
+				if err = sendPacket(conn, encodeSearchDone(messageID, ldap.LDAPResultSuccess, doneControls, "")); err != nil {
 					logger.Error(err, "sendPacket error")
 					break handler
 				}

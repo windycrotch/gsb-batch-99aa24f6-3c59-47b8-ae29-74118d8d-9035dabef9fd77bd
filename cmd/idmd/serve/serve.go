@@ -13,6 +13,7 @@ import (
 	_ "net/http/pprof" // Include pprof for debugging, its only enabled when --with-pprof is given.
 	"os"
 	"runtime"
+	"time"
 
 	systemDaemon "github.com/coreos/go-systemd/v22/daemon"
 	"github.com/prometheus/client_golang/prometheus"
@@ -45,6 +46,8 @@ var (
 	DefaultBoltDBFile = "idmbolt.db"
 	DefaultLDIFMain   = ""
 	DefaultLDIFConfig = ""
+
+	DefaultLDAPPagingTTL = 15 * time.Minute
 
 	DefaultLDIFCompany    = "Default"
 	DefaultLDIFMailDomain = ""
@@ -171,6 +174,7 @@ func CommandServe() *cobra.Command {
 
 	serveCmd.Flags().StringVar(&DefaultLDIFMain, "ldif-main", DefaultLDIFMain, "Path to a LDIF file or .d folder containing LDIF files")
 	serveCmd.Flags().StringVar(&DefaultLDIFConfig, "ldif-config", DefaultLDIFConfig, "Path to a LDIF file for entries used only for bind")
+	serveCmd.Flags().DurationVar(&DefaultLDAPPagingTTL, "ldap-paging-ttl", DefaultLDAPPagingTTL, "Validity duration of paged search result cursors")
 
 	serveCmd.Flags().StringVar(&DefaultLDIFCompany, "ldif-template-default-company", DefaultLDIFCompany, "Sets the default for of the .Company value used in LDIF templates")
 	serveCmd.Flags().StringVar(&DefaultLDIFMailDomain, "ldif-template-default-mail-domain", DefaultLDIFMailDomain, "Set the default value of the .MailDomain value used in LDIF templates")
@@ -243,6 +247,8 @@ func (bs *bootstrap) configure(ctx context.Context, cmd *cobra.Command, args []s
 
 		LDIFMain:   DefaultLDIFMain,
 		LDIFConfig: DefaultLDIFConfig,
+
+		LDIFPagingTTL: DefaultLDAPPagingTTL,
 
 		LDIFDefaultCompany:    DefaultLDIFCompany,
 		LDIFDefaultMailDomain: DefaultLDIFMailDomain,

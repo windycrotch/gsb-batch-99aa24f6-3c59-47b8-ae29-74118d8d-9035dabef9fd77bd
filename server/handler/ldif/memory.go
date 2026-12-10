@@ -15,4 +15,8 @@ type ldifMemoryValue struct {
 	t *suffix.Tree
 
 	index Index
+
+	// generation identifies this loaded snapshot. It changes whenever the
+	// LDIF data is reloaded and invalidates paging cursors from older data.
+	generation uint64
 }

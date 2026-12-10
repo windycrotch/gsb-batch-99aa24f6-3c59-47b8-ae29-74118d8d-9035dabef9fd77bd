@@ -5,6 +5,8 @@
 
 package ldif
 
+import "time"
+
 type Options struct {
 	BaseDN                  string
 	AdminDN                 string
@@ -16,6 +18,10 @@ type Options struct {
 	TemplateExtraVars      map[string]interface{}
 	TemplateEngineDisabled bool
 	TemplateDebug          bool
+
+	// PagingTTL is how long a paged search cursor remains valid. Zero
+	// selects the default of 15 minutes.
+	PagingTTL time.Duration
 
 	templateBasePath string
 }

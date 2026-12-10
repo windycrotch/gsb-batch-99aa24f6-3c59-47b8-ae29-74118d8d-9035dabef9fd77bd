@@ -6,6 +6,8 @@
 package server
 
 import (
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 )
@@ -31,6 +33,9 @@ type Config struct {
 
 	LDIFMain   string
 	LDIFConfig string
+
+	// LDIFPagingTTL is the validity duration of paged search cursors.
+	LDIFPagingTTL time.Duration
 
 	LDIFDefaultCompany    string
 	LDIFDefaultMailDomain string
