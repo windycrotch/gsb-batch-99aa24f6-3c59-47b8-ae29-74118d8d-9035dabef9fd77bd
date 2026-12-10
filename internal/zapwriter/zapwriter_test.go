@@ -2,7 +2,6 @@ package zapwriter
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -10,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/restinthemiddle/restinthemiddle/pkg/core/bodycapture"
 	config "github.com/restinthemiddle/restinthemiddle/pkg/core/config"
 	"github.com/restinthemiddle/restinthemiddle/pkg/core/transport"
 	"go.uber.org/zap"
@@ -165,8 +165,9 @@ func TestWriter_LogResponse_POSTRequest(t *testing.T) {
 	req, _ := http.NewRequest("POST", "https://example.com/api", strings.NewReader("post data"))
 	req.Header.Set("Content-Type", "application/json")
 
-	// Add request body context
-	ctx := context.WithValue(req.Context(), transport.ProfilingContextKey("requestBodyString"), "post data")
+	// Add request body capture to context
+	reqCapture := populatedCapture(t, "post data")
+	ctx := context.WithValue(req.Context(), transport.RequestBodyCaptureKey, reqCapture)
 
 	// Add timing context
 	timing := &transport.HTTPTiming{
@@ -294,7 +295,7 @@ func TestWriter_extractRequestData(t *testing.T) {
 			setupRequest: func() *http.Request {
 				req, _ := http.NewRequest("POST", "https://example.com/api", strings.NewReader("post data"))
 				req.Header.Set("Content-Type", "application/json")
-				ctx := context.WithValue(req.Context(), transport.ProfilingContextKey("requestBodyString"), "post data")
+				ctx := context.WithValue(req.Context(), transport.RequestBodyCaptureKey, populatedCapture(t, "post data"))
 				req = req.WithContext(ctx)
 				return req
 			},
@@ -351,6 +352,7 @@ func TestWriter_extractResponseData(t *testing.T) {
 			name: "Response with body logging enabled",
 			setupResponse: func() *http.Response {
 				req, _ := http.NewRequest("GET", "https://example.com/path", nil)
+				req = req.WithContext(context.WithValue(req.Context(), transport.ResponseBodyCaptureKey, populatedCapture(t, "response body")))
 				resp := &http.Response{
 					Request: req,
 					Header:  make(http.Header),
@@ -438,74 +440,40 @@ func TestWriter_extractResponseData(t *testing.T) {
 	}
 }
 
-func TestWriter_extractResponseBody(t *testing.T) {
-	tests := []struct {
-		name          string
-		setupResponse func() *http.Response
-		setupConfig   func() *config.TranslatedConfig
-		expectedBody  string
-	}{
-		{
-			name: "Normal response body extraction",
-			setupResponse: func() *http.Response {
-				req, _ := http.NewRequest("GET", "https://example.com/path", nil)
-				return &http.Response{
-					Request: req,
-					Body:    io.NopCloser(strings.NewReader("response body")),
-				}
-			},
-			setupConfig: func() *config.TranslatedConfig {
-				return &config.TranslatedConfig{}
-			},
-			expectedBody: "response body",
-		},
-		{
-			name: "Excluded path returns empty body",
-			setupResponse: func() *http.Response {
-				req, _ := http.NewRequest("GET", "https://example.com/excluded", nil)
-				return &http.Response{
-					Request: req,
-					Body:    io.NopCloser(strings.NewReader("response body")),
-				}
-			},
-			setupConfig: func() *config.TranslatedConfig {
-				excludeRegex := regexp.MustCompile("/excluded")
-				return &config.TranslatedConfig{
-					ExcludeResponseBodyRegexp: excludeRegex,
-				}
-			},
-			expectedBody: "",
-		},
-		{
-			name: "Body with read error",
-			setupResponse: func() *http.Response {
-				req, _ := http.NewRequest("GET", "https://example.com/path", nil)
-				return &http.Response{
-					Request: req,
-					Body:    &errorReader{},
-				}
-			},
-			setupConfig: func() *config.TranslatedConfig {
-				return &config.TranslatedConfig{}
-			},
-			expectedBody: "",
-		},
+func TestWriter_extractResponseBodyTruncation(t *testing.T) {
+	largeBody := strings.Repeat("z", bodycapture.MaxCapturedBodyBytes+100)
+
+	req, _ := http.NewRequest("GET", "https://example.com/large", nil)
+	req = req.WithContext(context.WithValue(req.Context(), transport.ResponseBodyCaptureKey, populatedCapture(t, largeBody)))
+	resp := &http.Response{
+		Request: req,
+		Header:  make(http.Header),
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			writer := Writer{
-				Config: tt.setupConfig(),
-			}
+	writer := Writer{Config: &config.TranslatedConfig{LogResponseBody: true}}
+	data := writer.extractResponseData(resp)
 
-			response := tt.setupResponse()
-			body := writer.extractResponseBody(response)
-
-			if body != tt.expectedBody {
-				t.Errorf("Expected body %s, got %s", tt.expectedBody, body)
-			}
-		})
+	if len(data.Body) != bodycapture.MaxCapturedBodyBytes {
+		t.Errorf("Expected %d logged body bytes, got %d", bodycapture.MaxCapturedBodyBytes, len(data.Body))
 	}
+	if !data.BodyTruncated {
+		t.Error("Expected truncated flag for oversized response body")
+	}
+}
+
+// populatedCapture streams content through a bodycapture reader so that the
+// CapturedBody is populated the same way production code populates it.
+func populatedCapture(t *testing.T, content string) *bodycapture.CapturedBody {
+	t.Helper()
+	capture := &bodycapture.CapturedBody{}
+	r := bodycapture.NewReader(io.NopCloser(strings.NewReader(content)), capture)
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		t.Fatalf("populate capture: %v", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("close capture reader: %v", err)
+	}
+	return capture
 }
 
 func TestWriter_extractTiming(t *testing.T) {
@@ -645,17 +613,6 @@ func TestWriter_populateRoundTripTiming(t *testing.T) {
 	if timing.RoundTripDuration != expectedDuration {
 		t.Errorf("Expected RoundTripDuration %v, got %v", expectedDuration, timing.RoundTripDuration)
 	}
-}
-
-// errorReader is a test helper that always returns an error when reading.
-type errorReader struct{}
-
-func (r *errorReader) Read(p []byte) (n int, err error) {
-	return 0, fmt.Errorf("read error")
-}
-
-func (r *errorReader) Close() error {
-	return nil
 }
 
 // BenchmarkWriter_LogResponse benchmarks the LogResponse method.

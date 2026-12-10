@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -19,7 +20,11 @@ import (
 func buildBinary(t *testing.T) string {
 	t.Helper()
 	tmp := t.TempDir()
-	binPath := filepath.Join(tmp, "restinthemiddle")
+	binName := "restinthemiddle"
+	if runtime.GOOS == "windows" {
+		binName = "restinthemiddle.exe"
+	}
+	binPath := filepath.Join(tmp, binName)
 
 	repoRoot := filepath.Clean(filepath.Join("..", ".."))
 	cmd := exec.Command("go", "build", "-o", binPath, "./cmd/restinthemiddle")
@@ -75,6 +80,9 @@ func startProxy(t *testing.T, bin string, env map[string]string, args []string, 
 	cmd := exec.Command(bin)
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Env = os.Environ()
+	// Own process group so a graceful-shutdown signal in tests targets only
+	// this proxy and never the test runner itself.
+	cmd.SysProcAttr = newProcessSysProcAttr()
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
 	}
@@ -93,7 +101,11 @@ func startProxy(t *testing.T, bin string, env map[string]string, args []string, 
 
 	// Wait for readiness by hitting the mock's /test endpoint via the proxy.
 	client := http.Client{Timeout: 500 * time.Millisecond}
-	url := fmt.Sprintf("http://127.0.0.1:%s/test", listenPort)
+	readinessPath := "/test"
+	if p := env["READINESS_PATH"]; p != "" {
+		readinessPath = p
+	}
+	url := fmt.Sprintf("http://127.0.0.1:%s%s", listenPort, readinessPath)
 	var lastErr error
 	for i := 0; i < 30; i++ {
 		resp, err := client.Get(url)

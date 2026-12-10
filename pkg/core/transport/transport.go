@@ -1,12 +1,9 @@
 package transport
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
-	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -14,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/restinthemiddle/restinthemiddle/pkg/core/bodycapture"
 	config "github.com/restinthemiddle/restinthemiddle/pkg/core/config"
 	"github.com/restinthemiddle/restinthemiddle/pkg/metrics"
 )
@@ -24,6 +22,19 @@ type contextKey string
 // Context keys for storing HTTP request data.
 const (
 	httpRequestKey contextKey = "http-request"
+)
+
+// ProfilingContextKey is a special string type.
+type ProfilingContextKey string
+
+// Context keys shared with the logging layer. The values stored under these
+// keys are *bodycapture.CapturedBody instances whose bounded prefixes are
+// populated lazily while the corresponding body is streamed.
+const (
+	// RequestBodyCaptureKey stores the captured request body prefix.
+	RequestBodyCaptureKey ProfilingContextKey = "requestBodyCapture"
+	// ResponseBodyCaptureKey stores the captured response body prefix.
+	ResponseBodyCaptureKey ProfilingContextKey = "responseBodyCapture"
 )
 
 // HTTPTiming contains several connection related time metrics.
@@ -47,9 +58,6 @@ type ProfilingTransport struct {
 	cfg               *config.TranslatedConfig
 	connectionTimings sync.Map // map[*http.Request]*TCPConnectionTiming
 }
-
-// ProfilingContextKey is a special string type.
-type ProfilingContextKey string
 
 // NewProfilingTransport creates a new profiling transport.
 func NewProfilingTransport(cfg *config.TranslatedConfig) (*ProfilingTransport, error) {
@@ -99,28 +107,29 @@ func NewProfilingTransport(cfg *config.TranslatedConfig) (*ProfilingTransport, e
 	return transport, nil
 }
 
-// RoundTrip facilitates several timing measurements.
+// RoundTrip facilitates several timing measurements. When request body
+// logging is enabled the body is made replayable (buffered up to
+// bodycapture.MemorySpoolLimit, file-spooled beyond that) and wrapped with a
+// streaming tee that forwards every byte unchanged while retaining at most
+// bodycapture.MaxCapturedBodyBytes for the log. A working GetBody is kept so
+// the underlying transport can safely retry on a stale keep-alive connection.
 func (transport *ProfilingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	requestBodyString := ""
+	var requestBodyCapture *bodycapture.CapturedBody
 
-	if r.ContentLength > 0 && transport.cfg.LogPostBody {
-		func() {
-			if transport.cfg.ExcludePostBodyRegexp != nil && transport.cfg.ExcludePostBodyRegexp.MatchString(r.URL.Path) {
-				return
-			}
-
-			requestBodyBytes, err := io.ReadAll(r.Body)
-			if err != nil {
-				log.Print(err)
-				return
-			}
-			r.Body = io.NopCloser(bytes.NewBuffer(requestBodyBytes))
-			requestBodyString = string(requestBodyBytes)
-		}()
+	if transport.shouldCaptureRequestBody(r) {
+		requestBodyCapture = &bodycapture.CapturedBody{}
+		replayable, err := bodycapture.NewReplayableBody(r.Body, requestBodyCapture)
+		if err != nil {
+			return nil, err
+		}
+		r.Body = replayable
+		// Each replay (including a transport retry) forwards every byte and
+		// feeds the same bounded capture.
+		r.GetBody = replayable.GetBody
 	}
 
-	ctxRequestBodyString := context.WithValue(r.Context(), ProfilingContextKey("requestBodyString"), requestBodyString)
-	ctxRoundTripStart := context.WithValue(ctxRequestBodyString, ProfilingContextKey("roundTripStart"), time.Now())
+	ctxRequestBody := context.WithValue(r.Context(), RequestBodyCaptureKey, requestBodyCapture)
+	ctxRoundTripStart := context.WithValue(ctxRequestBody, ProfilingContextKey("roundTripStart"), time.Now())
 
 	timing := &HTTPTiming{}
 
@@ -191,6 +200,26 @@ func (transport *ProfilingTransport) RoundTrip(r *http.Request) (*http.Response,
 	}
 
 	return response, err
+}
+
+// shouldCaptureRequestBody reports whether a bounded prefix of the request
+// body must be retained for logging. Bodies without any payload (nil body or
+// zero content length) are skipped. Chunked transfer (ContentLength == -1) is
+// handled like any other stream.
+func (transport *ProfilingTransport) shouldCaptureRequestBody(r *http.Request) bool {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return false
+	}
+	if !transport.cfg.LogPostBody {
+		return false
+	}
+	if transport.cfg.ExcludePostBodyRegexp != nil && transport.cfg.ExcludePostBodyRegexp.MatchString(r.URL.Path) {
+		return false
+	}
+	if r.ContentLength == 0 {
+		return false
+	}
+	return true
 }
 
 // classifyError categorizes the error type for metrics.

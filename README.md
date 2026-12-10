@@ -118,8 +118,8 @@ There are several file locations where configuration is being searched for. The 
 | `loggingEnabled` (optional)      | `LOGGING_ENABLED`       | --logging-enabled       | Enable logging.                                                                                                                                              | `true`                                         |
 | `setRequestId` (optional)        | `SET_REQUEST_ID`        | --set-request-id        | If not already present in the request, add an `X-Request-Id` header with a version 4 UUID.                                                                   | `false`                                        |
 | `exclude` (optional)             | `EXCLUDE`               | --exclude               | If the given URL path matches this Regular Expression this request+response will not be logged.                                                              | `""`                                           |
-| `logPostBody` (optional)         | `LOG_POST_BODY`         | --log-post-body         | Log the request's body.                                                                                                                                      | `true`                                         |
-| `logResponseBody` (optional)     | `LOG_RESPONSE_BODY`     | --log-response-body     | Log the response's body.                                                                                                                                     | `true`                                         |
+| `logPostBody` (optional)         | `LOG_POST_BODY`         | --log-post-body         | Log the request's body. Only the first 4 KiB are retained; larger bodies are flagged via `post_body_truncated`. Bodies over 1 MiB are spooled to a temp file and never buffered whole. | `true`                                         |
+| `logResponseBody` (optional)     | `LOG_RESPONSE_BODY`     | --log-response-body     | Log the response's body. Only the first 4 KiB are retained; larger bodies are flagged via `response_body_truncated`.                                                                    | `true`                                         |
 | `excludePostBody` (optional)     | `EXCLUDE_POST_BODY`     | --exclude-post-body     | If the given URL path matches this Regular Expression the request body (post) is set empty.                                                                  | `""`                                           |
 | `excludeResponseBody` (optional) | `EXCLUDE_RESPONSE_BODY` | --exclude-response-body | If the given URL path matches this Regular Expression the response body is set emtpy.                                                                        | `""`                                           |
 | `readTimeout` (optional)         | `READ_TIMEOUT`          | --read-timeout          | Read timeout in seconds. See [Timeout Configuration](#timeout-configuration) below.                                                                          | `0` (no timeout)                               |
@@ -162,6 +162,14 @@ idleTimeout: 120
 * Predictable resource usage
 * Automatic cleanup of stale connections
 * Better overall system stability
+
+##### Body forwarding and log truncation
+
+Request and response bodies are always forwarded byte-for-byte; body logging is implemented as a streaming tee and never changes what the upstream or the client receives. Only the first 4 KiB of each body is retained for the log. When a body is larger, its log field contains that prefix and the corresponding `*_truncated` field is `true`. Request bodies larger than 1 MiB are spooled to a temporary file instead of being buffered whole in memory; the file is removed once the request completes. Disabling `logPostBody`/`logResponseBody`, or matching `excludePostBody`/`excludeResponseBody`, leaves the corresponding log field empty while forwarding stays complete.
+
+##### Graceful shutdown
+
+On receiving `SIGINT` or `SIGTERM` (on Windows, a console Ctrl+C / Ctrl+Break event) the proxy stops accepting new connections and waits up to 10 seconds for in-flight requests to finish. Requests already accepted continue to be fully proxied and logged. Connections still open after the 10-second budget are closed and the process exits with status code `0`.
 
 ##### The target host DSN
 

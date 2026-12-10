@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -158,9 +159,10 @@ func TestLogResponse(t *testing.T) {
 			// Setup configuration
 			targetURL, _ := url.Parse("http://example.com")
 			cfg = &config.TranslatedConfig{
-				LoggingEnabled: tt.loggingEnabled,
-				ExcludeRegexp:  tt.excludeRegexp,
-				TargetURL:      targetURL,
+				LoggingEnabled:  tt.loggingEnabled,
+				ExcludeRegexp:   tt.excludeRegexp,
+				TargetURL:       targetURL,
+				LogResponseBody: true,
 			}
 
 			// Setup mock writer
@@ -173,6 +175,7 @@ func TestLogResponse(t *testing.T) {
 				StatusCode: 200,
 				Request:    req,
 				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("body")),
 			}
 
 			// Test logResponse
@@ -186,13 +189,20 @@ func TestLogResponse(t *testing.T) {
 				t.Errorf("Expected no error, got %v", err)
 			}
 
+			// With response-body logging the structured log is written when the
+			// (possibly wrapped) response body is closed after streaming. Drive
+			// that close to observe the logging decision.
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+
 			// Check logging behavior
 			if tt.shouldLog {
-				if mockWriter.lastResponse != resp {
+				if mockWriter.lastResponse == nil {
 					t.Errorf("Expected response to be logged, but it wasn't")
 				}
 			} else {
-				if mockWriter.lastResponse == resp {
+				if mockWriter.lastResponse != nil {
 					t.Errorf("Expected response not to be logged, but it was")
 				}
 			}
@@ -204,9 +214,10 @@ func TestLogResponseWithWriterError(t *testing.T) {
 	// Setup configuration
 	targetURL, _ := url.Parse("http://example.com")
 	cfg = &config.TranslatedConfig{
-		LoggingEnabled: true,
-		ExcludeRegexp:  nil,
-		TargetURL:      targetURL,
+		LoggingEnabled:  true,
+		ExcludeRegexp:   nil,
+		TargetURL:       targetURL,
+		LogResponseBody: true,
 	}
 
 	// Setup mock writer that returns an error
@@ -219,17 +230,18 @@ func TestLogResponseWithWriterError(t *testing.T) {
 		StatusCode: 200,
 		Request:    req,
 		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("body")),
 	}
 
-	// Test logResponse
-	err := logResponse(resp)
-
-	// Should return the error from the writer
-	if err == nil {
-		t.Error("Expected error from writer, got nil")
+	// logResponse itself only installs the streaming wrapper; the writer runs
+	// when the body is closed after the response has been streamed.
+	if err := logResponse(resp); err != nil {
+		t.Fatalf("logResponse returned unexpected error: %v", err)
 	}
-	if err.Error() != "mock writer error" {
-		t.Errorf("Expected 'mock writer error', got %v", err)
+
+	// Closing must not propagate the logger's failure to the client path.
+	if err := resp.Body.Close(); err != nil {
+		t.Errorf("Close returned error: %v", err)
 	}
 }
 

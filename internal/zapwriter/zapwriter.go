@@ -1,13 +1,12 @@
 package zapwriter
 
 import (
-	"bytes"
+	"context"
 	"fmt"
-	"io"
-	"log"
 	"net/http"
 	"time"
 
+	"github.com/restinthemiddle/restinthemiddle/pkg/core/bodycapture"
 	config "github.com/restinthemiddle/restinthemiddle/pkg/core/config"
 	"github.com/restinthemiddle/restinthemiddle/pkg/core/transport"
 	"go.uber.org/zap"
@@ -70,7 +69,10 @@ type Writer struct {
 	Config *config.TranslatedConfig
 }
 
-// LogResponse is being called in the eponymous method in core.
+// LogResponse is being called in the eponymous method in core. It must not
+// read response.Body: the body has already been streamed to the client by the
+// time this runs, and all body content comes from the bounded captures stored
+// on the request context.
 func (w Writer) LogResponse(response *http.Response) (err error) {
 	timing, err := w.extractTiming(response)
 	if err != nil {
@@ -88,10 +90,12 @@ func (w Writer) LogResponse(response *http.Response) (err error) {
 		zap.String("args", requestData.Query),
 		zap.Strings("request_headers", requestData.Headers),
 		zap.String("post_body", requestData.Body),
+		zap.Bool("post_body_truncated", requestData.BodyTruncated),
 		zap.Int("status", response.StatusCode),
 		zap.Strings("response_headers", responseData.Headers),
 		zap.Int64("body_bytes_sent", response.ContentLength),
 		zap.String("response_body", responseData.Body),
+		zap.Bool("response_body_truncated", responseData.BodyTruncated),
 		zap.Object("timing", timing),
 	)
 
@@ -100,15 +104,17 @@ func (w Writer) LogResponse(response *http.Response) (err error) {
 
 // requestData holds extracted request information.
 type requestData struct {
-	Query   string
-	Headers []string
-	Body    string
+	Query         string
+	Headers       []string
+	Body          string
+	BodyTruncated bool
 }
 
 // responseData holds extracted response information.
 type responseData struct {
-	Headers []string
-	Body    string
+	Headers       []string
+	Body          string
+	BodyTruncated bool
 }
 
 // extractRequestData extracts request information from the response.
@@ -127,20 +133,21 @@ func (w Writer) extractRequestData(response *http.Response) requestData {
 	}
 
 	requestBodyString := ""
-	if val := response.Request.Context().Value(transport.ProfilingContextKey("requestBodyString")); val != nil {
-		if str, ok := val.(string); ok {
-			requestBodyString = str
-		}
+	truncated := false
+	if capture := getBodyCapture(response.Request.Context(), transport.RequestBodyCaptureKey); capture != nil {
+		requestBodyString = capture.String()
+		truncated = capture.Truncated()
 	}
 
 	return requestData{
-		Query:   query,
-		Headers: requestHeaders,
-		Body:    requestBodyString,
+		Query:         query,
+		Headers:       requestHeaders,
+		Body:          requestBodyString,
+		BodyTruncated: truncated,
 	}
 }
 
-// extractResponseData extracts response information.
+// extractResponseData extracts response information from the response.
 func (w Writer) extractResponseData(response *http.Response) responseData {
 	responseHeaders := make([]string, 0)
 	for name, values := range response.Header {
@@ -150,31 +157,34 @@ func (w Writer) extractResponseData(response *http.Response) responseData {
 	}
 
 	responseBodyString := ""
-	if w.Config.LogResponseBody {
-		responseBodyString = w.extractResponseBody(response)
+	truncated := false
+	// The decision whether to capture was made in core.logResponse; here we
+	// only surface whatever the context holds. With logging disabled or an
+	// exclude-regexp hit no capture exists, so the field stays empty while
+	// forwarding itself is untouched.
+	if capture := getBodyCapture(response.Request.Context(), transport.ResponseBodyCaptureKey); capture != nil {
+		responseBodyString = capture.String()
+		truncated = capture.Truncated()
 	}
 
 	return responseData{
-		Headers: responseHeaders,
-		Body:    responseBodyString,
+		Headers:       responseHeaders,
+		Body:          responseBodyString,
+		BodyTruncated: truncated,
 	}
 }
 
-// extractResponseBody extracts the response body if logging is enabled.
-func (w Writer) extractResponseBody(response *http.Response) string {
-	if w.Config.ExcludeResponseBodyRegexp != nil && w.Config.ExcludeResponseBodyRegexp.MatchString(response.Request.URL.Path) {
-		return ""
+// getBodyCapture retrieves a *bodycapture.CapturedBody stored under key.
+func getBodyCapture(ctx context.Context, key transport.ProfilingContextKey) *bodycapture.CapturedBody {
+	if ctx == nil {
+		return nil
 	}
-
-	responseBodyBytes, err := io.ReadAll(response.Body)
-	if err != nil {
-		log.Print(err)
-		return ""
+	if val := ctx.Value(key); val != nil {
+		if capture, ok := val.(*bodycapture.CapturedBody); ok {
+			return capture
+		}
 	}
-	response.Body.Close()
-
-	response.Body = io.NopCloser(bytes.NewBuffer(responseBodyBytes))
-	return string(responseBodyBytes)
+	return nil
 }
 
 // extractTiming extracts and processes timing information from the request context.
