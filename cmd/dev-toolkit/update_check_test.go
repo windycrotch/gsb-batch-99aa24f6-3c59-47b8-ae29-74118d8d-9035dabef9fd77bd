@@ -1,10 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"strings"
 	"testing"
 
+	"github.com/rios0rios0/dev-toolkit/internal/repo"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,6 +77,35 @@ func TestChecksForUpdates(t *testing.T) {
 
 			// then
 			assert.False(t, checks)
+		})
+	}
+}
+
+func TestWorktreeExitCode(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{name: "should use 1 for a partial failure", err: repo.ErrWorktreePartial, want: 1},
+		{name: "should use 2 when the user aborted", err: repo.ErrWorktreeAborted, want: 2},
+		{name: "should use 2 when the abort is wrapped", err: fmt.Errorf("cleanup: %w", repo.ErrWorktreeAborted), want: 2},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// given
+			err := tc.err
+
+			// when
+			code := worktreeExitCode(err)
+
+			// then
+			assert.Equal(t, tc.want, code)
+			assert.NotEqual(t, 0, code, "a non-nil cleanup outcome must never look like success")
 		})
 	}
 }

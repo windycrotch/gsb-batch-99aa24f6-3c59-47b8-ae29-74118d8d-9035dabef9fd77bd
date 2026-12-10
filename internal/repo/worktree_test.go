@@ -15,9 +15,9 @@ import (
 	"github.com/rios0rios0/dev-toolkit/internal/testutil/doubles"
 )
 
+// goneRefFormat is the format ListGoneBranches reads, kept local to its direct test.
 const goneRefFormat = "--format=%(refname:short) %(upstream:track)"
 
-// worktreeEntry renders one `git worktree list --porcelain` record.
 func worktreeEntry(path, branch string, extra ...string) string {
 	lines := []string{"worktree " + path, "HEAD abc123"}
 	if branch == "" {
@@ -29,12 +29,87 @@ func worktreeEntry(path, branch string, extra ...string) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
-// worktreeRunner builds a stub answering the commands ScanWorktrees issues.
+// detectionArgs is the one command default-branch detection runs.
+func detectionArgs() []string {
+	lookup := repo.LocalDefaultBranchLookup()
+	return []string{"for-each-ref", lookup.Format, lookup.Pattern[0], lookup.Pattern[1]}
+}
+
+// detectionOutput renders a repository whose recorded origin/HEAD points at main, which
+// exists both as a remote-tracking ref and locally.
+func detectionOutput() string {
+	sep := repo.WorktreeSnapshotSeparator
+	return "refs/remotes/origin/HEAD" + sep + "refs/remotes/origin/main\n" +
+		"refs/remotes/origin/main" + sep + "\n" +
+		"refs/heads/main" + sep + "\n"
+}
+
+// snapshotArgs is the one command the branch snapshot runs for the given default branch.
+func snapshotArgs(defaultBranch string) []string {
+	return []string{"for-each-ref", repo.BranchSnapshotFormat(defaultBranch), "refs/heads"}
+}
+
+// snapshotLine renders one branch's snapshot record: name, upstream track, ahead-behind.
+func snapshotLine(name string, ahead int, gone bool) string {
+	sep := repo.WorktreeSnapshotSeparator
+	track := ""
+	if gone {
+		track = "[gone]"
+	}
+	return name + sep + track + sep + itoa(ahead) + " 0"
+}
+
+// snapshotFor reads the branches out of a porcelain listing and describes them the way a
+// scan-only fixture looks: the main branch is the default branch, a branch on a "stray" path
+// is merged, and every other linked branch holds one commit of its own (so it is active).
+func snapshotFor(porcelain string) string {
+	return renderSnapshot(porcelain, 1)
+}
+
+// mergedSnapshotFor is [snapshotFor] for fixtures whose linked branches are meant to be
+// merged, as the removal tests need: every branch is level with the default branch.
+func mergedSnapshotFor(porcelain string) string {
+	return renderSnapshot(porcelain, 0)
+}
+
+// renderSnapshot renders the snapshot with the given ahead count for linked branches; the
+// main branch and any branch on a "stray" path always count as level with the default.
+func renderSnapshot(porcelain string, linkedAhead int) string {
+	lines := make([]string, 0)
+	for _, entry := range strings.Split(porcelain, "worktree ") {
+		fields := strings.Split(strings.TrimSpace(entry), "\n")
+		if len(fields) < 3 {
+			continue
+		}
+		branch, found := strings.CutPrefix(strings.TrimSpace(fields[2]), "branch refs/heads/")
+		if !found {
+			continue
+		}
+		ahead := linkedAhead
+		if branch == "main" || strings.Contains(strings.TrimSpace(fields[0]), "stray") {
+			ahead = 0
+		}
+		lines = append(lines, snapshotLine(branch, ahead, false))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// worktreeRunner builds a stub answering the scan commands of the repository at repoPath.
 func worktreeRunner(porcelain string) *doubles.GitRunnerStub {
 	return doubles.NewGitRunnerStub().
 		WithOutput([]string{"worktree", "list", "--porcelain"}, porcelain).
-		WithRemoteHEAD("origin", "main").
-		WithOutput([]string{"branch", "--merged", "main"}, "* main")
+		WithOutput(detectionArgs(), detectionOutput()).
+		WithOutput(snapshotArgs("main"), snapshotFor(porcelain))
+}
+
+// worktreeStateRunner builds a stub that models repoPath's live registrations from blocks,
+// so removals it accepts are visible to the next scan, as they are with real git.
+func worktreeStateRunner(repoPath string, blocks ...string) *doubles.GitRunnerStub {
+	porcelain := strings.Join(blocks, "\n\n")
+	return doubles.NewGitRunnerStub().
+		WithOutput(detectionArgs(), detectionOutput()).
+		WithOutput(snapshotArgs("main"), mergedSnapshotFor(porcelain)).
+		WithWorktreeState(repoPath, blocks)
 }
 
 func TestParseWorktreeList(t *testing.T) {
@@ -184,7 +259,7 @@ func TestScanWorktrees(t *testing.T) {
 		// given
 		runner := worktreeRunner(
 			worktreeEntry("/root/repo", "main")+"\n"+worktreeEntry("/root/repo-wt", "feat/done"),
-		).WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done")
+		).WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false))
 
 		// when
 		candidates := repo.ScanWorktrees("/root/repo", "/root", runner)
@@ -203,7 +278,7 @@ func TestScanWorktrees(t *testing.T) {
 				[]string{"worktree", "list", "--porcelain"},
 				worktreeEntry("/root/repo", "main")+"\n"+worktreeEntry("/root/repo-wt", "feat/done"),
 			).
-			WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done")
+			WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false))
 
 		// when
 		candidates := repo.ScanWorktrees("/root/repo", "/root", runner)
@@ -219,10 +294,8 @@ func TestScanWorktrees(t *testing.T) {
 		// given
 		runner := worktreeRunner(
 			worktreeEntry("/root/repo", "main")+"\n"+worktreeEntry("/root/repo-wt", "feat/shipped"),
-		).WithOutput(
-			[]string{"for-each-ref", goneRefFormat, "refs/heads"},
-			"main [behind 1]\nfeat/shipped [gone]",
-		)
+		).WithOutput(snapshotArgs("main"),
+			snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/shipped", 1, true))
 
 		// when
 		candidates := repo.ScanWorktrees("/root/repo", "/root", runner)
@@ -291,7 +364,7 @@ func TestScanWorktrees(t *testing.T) {
 		runner := worktreeRunner(
 			worktreeEntry("/root/repo", "main")+"\n"+
 				worktreeEntry("/root/repo-wt", "feat/done", "locked in use"),
-		).WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done")
+		).WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false))
 
 		// when
 		candidates := repo.ScanWorktrees("/root/repo", "/root", runner)
@@ -308,7 +381,7 @@ func TestScanWorktrees(t *testing.T) {
 		runner := worktreeRunner(
 			worktreeEntry("/root/repo", "main")+"\n"+worktreeEntry("/root/repo-wt", "feat/done"),
 		).
-			WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done").
+			WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false)).
 			WithOutputForDir("/root/repo-wt", []string{"status", "--porcelain"}, " M internal/repo/clone.go")
 
 		// when
@@ -322,12 +395,12 @@ func TestScanWorktrees(t *testing.T) {
 
 	t.Run("should keep a worktree holding unpushed commits", func(t *testing.T) {
 		t.Parallel()
-		// given
+		// given a worktree outside the root, so a removal rule would take it, whose branch
+		// still holds commits the default branch lacks
 		runner := worktreeRunner(
-			worktreeEntry("/root/repo", "main")+"\n"+worktreeEntry("/root/repo-wt", "feat/done"),
+			worktreeEntry("/root/repo", "main")+"\n"+worktreeEntry("/tmp/stray/repo-wt", "feat/wip"),
 		).
-			WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done").
-			WithOutputForDir("/root/repo-wt", []string{"rev-list", "--count", "@{upstream}..HEAD"}, "3")
+			WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/wip", 3, false))
 
 		// when
 		candidates := repo.ScanWorktrees("/root/repo", "/root", runner)
@@ -344,8 +417,8 @@ func TestScanWorktrees(t *testing.T) {
 		runner := worktreeRunner(
 			worktreeEntry("/root/repo", "main")+"\n"+worktreeEntry("/root/repo-wt", "feat/done"),
 		).
-			WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done").
-			WithOutputForDir("/root/repo-wt", []string{"rev-list", "--count", "@{upstream}..HEAD"}, "0")
+			WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false)).
+			WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false))
 
 		// when
 		candidates := repo.ScanWorktrees("/root/repo", "/root", runner)
@@ -374,12 +447,11 @@ func TestScanWorktrees(t *testing.T) {
 
 	t.Run("should not treat a gone branch as holding unpushed commits", func(t *testing.T) {
 		t.Parallel()
-		// given a gone upstream makes `rev-list @{upstream}..HEAD` meaningless
+		// given a branch whose upstream was deleted on the remote
 		runner := worktreeRunner(
 			worktreeEntry("/root/repo", "main")+"\n"+worktreeEntry("/root/repo-wt", "feat/shipped"),
 		).
-			WithOutput([]string{"for-each-ref", goneRefFormat, "refs/heads"}, "feat/shipped [gone]").
-			WithOutputForDir("/root/repo-wt", []string{"rev-list", "--count", "@{upstream}..HEAD"}, "7")
+			WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/shipped", 0, true))
 
 		// when
 		candidates := repo.ScanWorktrees("/root/repo", "/root", runner)
@@ -388,39 +460,6 @@ func TestScanWorktrees(t *testing.T) {
 		require.Len(t, candidates, 2)
 		assert.False(t, candidates[1].Keep)
 		assert.Equal(t, repo.WorktreeReasonGone, candidates[1].Reason)
-	})
-}
-
-func TestListGoneBranches(t *testing.T) {
-	t.Parallel()
-
-	t.Run("should return only branches whose upstream is gone", func(t *testing.T) {
-		t.Parallel()
-		// given
-		runner := doubles.NewGitRunnerStub().WithOutput(
-			[]string{"for-each-ref", goneRefFormat, "refs/heads"},
-			"main \nfeat/a [gone]\nfeat/b [ahead 2]\nfeat/c [gone]",
-		)
-
-		// when
-		gone := repo.ListGoneBranches("/root/repo", runner)
-
-		// then
-		assert.Len(t, gone, 2)
-		assert.Contains(t, gone, "feat/a")
-		assert.Contains(t, gone, "feat/c")
-	})
-
-	t.Run("should return an empty set when there is no output", func(t *testing.T) {
-		t.Parallel()
-		// given
-		runner := doubles.NewGitRunnerStub()
-
-		// when
-		gone := repo.ListGoneBranches("/root/repo", runner)
-
-		// then
-		assert.Empty(t, gone)
 	})
 }
 
@@ -655,7 +694,7 @@ func TestRunWorktreePrune(t *testing.T) {
 		porcelain := worktreeEntry(root+"/repo-a", "main") + "\n" +
 			worktreeEntry(root+"/repo-a-wt", "feat/done")
 		runner := worktreeRunner(porcelain).
-			WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done").
+			WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false)).
 			WithRunError([]string{"worktree", "remove", root + "/repo-a-wt"}, errors.New("must not run"))
 		var buf bytes.Buffer
 		cfg := repo.WorktreePruneConfig{RootDir: root, DryRun: true, Runner: runner, Output: &buf}
@@ -676,10 +715,10 @@ func TestRunWorktreePrune(t *testing.T) {
 		// given
 		root := t.TempDir()
 		createGitRepo(t, root+"/repo-a")
-		porcelain := worktreeEntry(root+"/repo-a", "main") + "\n" +
-			worktreeEntry(root+"/repo-a-wt", "feat/done")
-		runner := worktreeRunner(porcelain).
-			WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done")
+		runner := worktreeStateRunner(root+"/repo-a",
+			worktreeEntry(root+"/repo-a", "main"),
+			worktreeEntry(root+"/repo-a-wt", "feat/done"),
+		).WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false))
 		var buf bytes.Buffer
 		cfg := repo.WorktreePruneConfig{RootDir: root, AssumeYes: true, Runner: runner, Output: &buf}
 
@@ -699,10 +738,11 @@ func TestRunWorktreePrune(t *testing.T) {
 		// given
 		root := t.TempDir()
 		createGitRepo(t, root+"/repo-a")
-		porcelain := worktreeEntry(root+"/repo-a", "main") + "\n" +
-			worktreeEntry(root+"/repo-a-wt", "feat/done")
-		runner := worktreeRunner(porcelain).
-			WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done").
+		runner := worktreeStateRunner(root+"/repo-a",
+			worktreeEntry(root+"/repo-a", "main"),
+			worktreeEntry(root+"/repo-a-wt", "feat/done"),
+		).
+			WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false)).
 			WithRunError(
 				[]string{"worktree", "remove", root + "/repo-a-wt"},
 				errors.New("contains modified files"),
@@ -714,7 +754,7 @@ func TestRunWorktreePrune(t *testing.T) {
 		err := repo.RunWorktreePrune(cfg)
 
 		// then
-		require.NoError(t, err)
+		require.ErrorIs(t, err, repo.ErrWorktreePartial)
 		output := buf.String()
 		assert.Contains(t, output, "could not remove worktree")
 		assert.Contains(t, output, "failed=1")
@@ -729,7 +769,7 @@ func TestRunWorktreePrune(t *testing.T) {
 		porcelain := worktreeEntry(root+"/repo-a", "main") + "\n" +
 			worktreeEntry(root+"/repo-a-wt", "feat/done")
 		runner := worktreeRunner(porcelain).
-			WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done").
+			WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false)).
 			WithRunError([]string{"worktree", "remove", root + "/repo-a-wt"}, errors.New("must not run"))
 		var buf bytes.Buffer
 		cfg := repo.WorktreePruneConfig{
@@ -758,7 +798,7 @@ func TestRunWorktreePrune(t *testing.T) {
 		porcelain := worktreeEntry(root+"/repo-a", "main") + "\n" +
 			worktreeEntry(root+"/repo-a-wt", "feat/done")
 		runner := worktreeRunner(porcelain).
-			WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done").
+			WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false)).
 			WithOutputForDir(root+"/repo-a-wt", []string{"status", "--porcelain"}, " M main.go")
 		var buf bytes.Buffer
 		cfg := repo.WorktreePruneConfig{RootDir: root, AssumeYes: true, Runner: runner, Output: &buf}
@@ -799,7 +839,7 @@ func TestRunWorktreeList(t *testing.T) {
 		porcelain := worktreeEntry(root+"/repo-a", "main") + "\n" +
 			worktreeEntry(root+"/repo-a-wt", "feat/done")
 		runner := worktreeRunner(porcelain).
-			WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done")
+			WithOutput(snapshotArgs("main"), snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false))
 		var buf bytes.Buffer
 
 		// when

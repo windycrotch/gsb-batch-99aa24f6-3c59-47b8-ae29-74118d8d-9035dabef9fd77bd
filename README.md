@@ -19,7 +19,7 @@ Dev-Toolkit is a developer workspace toolkit that manages Git repositories acros
 - **Gist Cloning & Syncing**: discovers GitHub gists for a user, clones missing ones via SSH using a description-derived slug, and syncs them with the same WIP-aware workflow as repos
 - **Fork Syncing**: detects forked repos via provider API, syncs with upstream parent, and handles conflicts by creating reference branches
 - **Branch Pruning**: deletes local branches merged into each repo's detected default branch
-- **Worktree Cleanup**: finds linked Git worktrees that outlived their purpose -- stale registrations, worktrees outside the root, merged branches, deleted upstreams -- and clears them through Git itself (`git worktree prune` for stale registrations, `git worktree remove` for the rest), protecting anything locked, detached, dirty, or unpushed
+- **Worktree Cleanup**: finds linked Git worktrees that outlived their purpose -- stale registrations, worktrees outside the root, merged branches, deleted upstreams -- and clears them through Git itself (`git worktree prune` for stale registrations, `git worktree remove` for the rest), protecting anything locked, detached, dirty, or unpushed. Scanning is parallel across every repository and each removal is judged again just before it runs, so a whole workspace is cleaned in one pass whose counts match the disk; a repository that cannot be scanned is reported by name and changes the exit status rather than passing as empty
 - **Docker Management**: lists container IPs and resets the Docker environment (stop, prune)
 - **System Cleanup**: reclaims disk space by clearing caches across Go, Node, Python, Gradle, JetBrains, Terra, and SDKMAN, pruning obsolete CLI-agent binary versions, and wiping transient state -- credentials, SDKs, and shell history are preserved
 - **Multi-Provider Support**: automatic provider detection from directory path, authenticating through an exported token or, failing that, an already authenticated `gh` or `az` CLI
@@ -67,6 +67,9 @@ dev repo worktree list [root-dir]
 dev repo worktree prune [root-dir]           # confirm each removal interactively
 dev repo worktree prune ~/Development/github.com/rios0rios0 --dry-run
 dev repo worktree prune ~/Development/github.com/rios0rios0 --yes  # no prompts
+# "worktree prune" exits 0 when everything was scanned and removed, 1 when some
+# repositories could not be scanned or some removals failed (reported by name),
+# and 2 when you stopped answering the prompts; its summary always matches the disk
 
 # Clone all GitHub gists for a user (slug derived from description; falls back to gist ID)
 dev gist clone <ssh-alias> [root-dir]

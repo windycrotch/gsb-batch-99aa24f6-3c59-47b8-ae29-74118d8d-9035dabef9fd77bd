@@ -68,10 +68,22 @@ func scanProjectRepos(rootDir, projectName string) []string {
 
 // FindAllRepos walks the directory tree and returns all paths containing .git directories.
 func FindAllRepos(rootDir string) []string {
+	repos, _ := FindAllReposWithErrors(rootDir)
+	return repos
+}
+
+// FindAllReposWithErrors walks the directory tree like [FindAllRepos] and also reports the
+// path of a directory the walk could not read, so a batch command can say which part of the
+// workspace it never scanned instead of silently treating an unreadable subtree as empty.
+func FindAllReposWithErrors(rootDir string) ([]string, []RepoFailure) {
 	var repos []string
-	_ = filepath.Walk(rootDir, func(path string, info os.FileInfo, _ error) error {
-		if info == nil {
-			return filepath.SkipDir
+	var failures []RepoFailure
+	_ = filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			if info == nil {
+				failures = append(failures, RepoFailure{Repo: path, Err: err})
+			}
+			return nil
 		}
 		if info.IsDir() && info.Name() == ".git" {
 			repoPath := filepath.Dir(path)
@@ -82,5 +94,5 @@ func FindAllRepos(rootDir string) []string {
 		}
 		return nil
 	})
-	return repos
+	return repos, failures
 }

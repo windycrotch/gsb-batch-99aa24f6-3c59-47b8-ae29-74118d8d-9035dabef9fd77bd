@@ -937,8 +937,9 @@ func TestRunCloneWithPruneWorktrees(t *testing.T) {
 			"worktree " + root + "/repo-a-wt\nHEAD def\nbranch refs/heads/feat/done\n"
 		runner := doubles.NewGitRunnerStub().
 			WithOutput([]string{"worktree", "list", "--porcelain"}, porcelain).
-			WithRemoteHEAD("origin", "main").
-			WithOutput([]string{"branch", "--merged", "main"}, "* main\n+ feat/done")
+			WithOutput(detectionArgs(), detectionOutput()).
+			WithOutput(snapshotArgs("main"),
+				snapshotLine("main", 0, false)+"\n"+snapshotLine("feat/done", 0, false))
 		provider := doubles.NewForgeProviderStub().WithRepos([]globalEntities.Repository{
 			builders.NewRepositoryBuilder().WithName("repo-a").Build(),
 		})

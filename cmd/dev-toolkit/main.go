@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,13 @@ import (
 	"github.com/rios0rios0/dev-toolkit/internal/system"
 	logger "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+)
+
+// Process exit statuses for the worktree commands, so a whole batch is scriptable: a
+// partial failure and a user abort are told apart from total success.
+const (
+	exitCodePartial = 1
+	exitCodeAborted = 2
 )
 
 //nolint:gochecknoglobals // build-time variables set via ldflags
@@ -123,8 +131,23 @@ func main() {
 	rootCmd.AddCommand(newSelfUpdateCmd())
 
 	if err := rootCmd.Execute(); err != nil {
+		// Worktree cleanup distinguishes its outcomes by exit status: 0 when everything
+		// succeeded, 2 when the user stopped confirming, and 1 (every other error) when
+		// some repositories or worktrees failed.
+		if errors.Is(err, repo.ErrWorktreeAborted) || errors.Is(err, repo.ErrWorktreePartial) {
+			logger.Error(err)
+			os.Exit(worktreeExitCode(err))
+		}
 		logger.Fatal(err)
 	}
+}
+
+// worktreeExitCode maps a cleanup outcome onto the process exit status.
+func worktreeExitCode(err error) int {
+	if errors.Is(err, repo.ErrWorktreeAborted) {
+		return exitCodeAborted
+	}
+	return exitCodePartial
 }
 
 func newCloneCmd() *cobra.Command {
@@ -285,7 +308,9 @@ func newWorktreeListCmd() *cobra.Command {
 		Short: "List linked worktrees and whether they are disposable",
 		Long: `For each repository found under the root directory, lists every linked
 worktree together with the reason it is either disposable or protected.`,
-		Args: cobra.MaximumNArgs(1),
+		Args:          cobra.MaximumNArgs(1),
+		SilenceUsage:  true,
+		SilenceErrors: true,
 		RunE: func(_ *cobra.Command, args []string) error {
 			return repo.RunWorktreeList(rootDirFromArgs(args), &repo.DefaultGitRunner{}, os.Stderr)
 		},
@@ -302,13 +327,27 @@ func newWorktreePruneCmd() *cobra.Command {
 		Long: `For each repository found under the root directory, removes linked worktrees
 that are no longer useful: stale registrations whose directory is gone, worktrees
 living outside the root directory, worktrees whose branch is merged into the
-default branch, and worktrees whose upstream branch was deleted on the remote.
+detected default branch, and worktrees whose upstream branch was deleted on the
+remote. The default branch is detected from the local clone only -- the recorded
+origin/HEAD while the branch it names exists, then main or master when present --
+so scanning many repositories never waits on the network, and a repository whose
+default cannot be detected is simply not treated as merged.
 
 Removal always goes through "git worktree remove", so the parent repository's
 metadata stays consistent. Worktrees that are locked, on a detached HEAD, hold
 uncommitted changes, or hold unpushed commits are never removed. Each removal is
-confirmed interactively unless --yes is given.`,
-		Args: cobra.MaximumNArgs(1),
+confirmed interactively unless --yes is given.
+
+Every candidate is judged again right before it is removed, and every removal is
+verified afterwards, so the summary always matches the disk. Repositories that
+cannot be scanned are reported individually rather than counted as empty.
+
+Exit status: 0 when every repository was scanned and every removal succeeded, 1
+when some repositories could not be scanned or some worktrees could not be
+removed, and 2 when the user stopped answering the prompts.`,
+		Args:          cobra.MaximumNArgs(1),
+		SilenceUsage:  true,
+		SilenceErrors: true,
 		RunE: func(_ *cobra.Command, args []string) error {
 			return repo.RunWorktreePrune(repo.WorktreePruneConfig{
 				RootDir:   rootDirFromArgs(args),

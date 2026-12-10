@@ -55,6 +55,67 @@ func DetectDefaultBranch(repoPath string, runner GitRunner) (string, error) {
 	return detectDefaultBranch(repoPath, originRemote, repositoryDefaultBranchRules, runner)
 }
 
+// DetectDefaultBranchLocal returns the default branch of the repository using only what is
+// already on disk: the recorded origin/HEAD while the branch it names still exists, then
+// main/master among the remote-tracking and local branches. It answers from a single
+// `for-each-ref` over the relevant refs, so scanning many repositories costs no network
+// call and no chain of failed lookups. It returns [ErrDefaultBranchNotFound] instead of
+// guessing.
+func DetectDefaultBranchLocal(repoPath string, runner GitRunner) (string, error) {
+	names, symrefs := localRefNames(repoPath, runner)
+	remotePrefix := remoteRefPrefix(originRemote)
+	if target, found := symrefs[remotePrefix+"HEAD"]; found {
+		if branch, ok := strings.CutPrefix(target, remotePrefix); ok {
+			if _, exists := names[remotePrefix+branch]; exists && branch != "" {
+				return branch, nil
+			}
+		}
+	}
+	for _, refPrefix := range []string{remotePrefix, localBranchRefPrefix} {
+		for _, name := range conventionalDefaultBranches {
+			if _, exists := names[refPrefix+name]; exists {
+				return name, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("%w for remote %s", ErrDefaultBranchNotFound, originRemote)
+}
+
+// localRefNames lists origin's remote-tracking refs and the local branches together with
+// their symbolic targets, in a single `for-each-ref`.
+func localRefNames(repoPath string, runner GitRunner) (map[string]struct{}, map[string]string) {
+	names := make(map[string]struct{})
+	symrefs := make(map[string]string)
+	format := "--format=%(refname)" + WorktreeSnapshotSeparator + "%(symref)"
+	output := runner.Output(repoPath, "for-each-ref", format, "refs/remotes/"+originRemote, localBranchRefPrefix)
+	for line := range strings.SplitSeq(output, "\n") {
+		name, target, found := strings.Cut(line, WorktreeSnapshotSeparator)
+		if name == "" {
+			continue
+		}
+		names[name] = struct{}{}
+		if found && target != "" {
+			symrefs[name] = target
+		}
+	}
+	return names, symrefs
+}
+
+// DefaultBranchRefsLookup describes the one command [DetectDefaultBranchLocal] runs, so a
+// test double can answer it exactly.
+type DefaultBranchRefsLookup struct {
+	Format  string
+	Pattern []string
+}
+
+// LocalDefaultBranchLookup returns the command shape [DetectDefaultBranchLocal] issues.
+func LocalDefaultBranchLookup() DefaultBranchRefsLookup {
+	return DefaultBranchRefsLookup{
+		Format:  "--format=%(refname)" + WorktreeSnapshotSeparator + "%(symref)",
+		Pattern: []string{"refs/remotes/" + originRemote, localBranchRefPrefix},
+	}
+}
+
 // DetectRemoteDefaultBranch returns the default branch of the named remote. Unlike
 // [DetectDefaultBranch] it never falls back to local branches, which say nothing about a
 // remote such as a fork's upstream.

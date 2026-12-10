@@ -18,6 +18,10 @@ const gitExecutable = "git"
 type GitRunner interface {
 	Run(dir string, args ...string) error
 	Output(dir string, args ...string) string
+	// OutputErr is Output with the command's failure preserved, for callers that must
+	// tell "the command said nothing" apart from "the command failed" -- a failed
+	// worktree scan must be reported, never mistaken for a repository without worktrees.
+	OutputErr(dir string, args ...string) (string, error)
 	Clone(url, target string) error
 }
 
@@ -38,15 +42,23 @@ func (r *DefaultGitRunner) Run(dir string, args ...string) error {
 }
 
 func (r *DefaultGitRunner) Output(dir string, args ...string) string {
+	output, _ := r.OutputErr(dir, args...)
+	return output
+}
+
+// OutputErr runs the command and returns its trimmed stdout together with the error
+// that prevented it from succeeding, so a caller can distinguish a failing git
+// invocation from one that legitimately printed nothing.
+func (r *DefaultGitRunner) OutputErr(dir string, args ...string) (string, error) {
 	cmd, err := r.command(dir, args...)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	output, err := cmd.Output()
 	if err != nil {
-		return ""
+		return strings.TrimSpace(string(output)), fmt.Errorf("%s: %w", strings.Join(args, " "), err)
 	}
-	return strings.TrimSpace(string(output))
+	return strings.TrimSpace(string(output)), nil
 }
 
 func (r *DefaultGitRunner) Clone(url, target string) error {
