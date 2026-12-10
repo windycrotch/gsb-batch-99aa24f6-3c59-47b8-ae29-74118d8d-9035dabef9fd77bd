@@ -28,12 +28,21 @@ type Err struct {
 	err error
 }
 
+// ScrapeErrors collects the error counters of a single scrape.  A new instance
+// is created for every HTTP request, so counters can never leak into or get
+// incremented by a concurrent scrape: every response only ever reports the
+// events that happened while that request was being served.  All netns/cause
+// combinations are pre-initialized with zero, which keeps the set of emitted
+// series stable and reproducible across scrapes.
 type ScrapeErrors struct {
 	mu sync.Mutex
 
 	counts map[string]map[op]uint64
 }
 
+// Count increments the counter for netns/op and returns a typed Err describing
+// the event.  It is safe to call concurrently; each scrape owns its own
+// ScrapeErrors instance.
 func (s *ScrapeErrors) Count(netns string, op op, err error) Err {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -48,13 +57,17 @@ func (s *ScrapeErrors) Count(netns string, op op, err error) Err {
 	}
 }
 
+// Samples returns all pre-initialized counter samples, including the ones that
+// stayed at zero.  The output order is fully deterministic: the samples are
+// sorted by labels and value, so identical scrape outcomes always render the
+// same response bytes.
 func (s *ScrapeErrors) Samples() Samples {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	samples := make(Samples, 0, len(s.counts))
+	samples := make(Samples, 0, len(s.counts)*len(allOps))
 
-	for netns, causes := range s.counts {
+	for netnsName, causes := range s.counts {
 		for cause, count := range causes {
 			samples = append(
 				samples,
@@ -62,7 +75,7 @@ func (s *ScrapeErrors) Samples() Samples {
 					Labels: Labels{
 						Label{
 							Key:   "netns",
-							Value: netns,
+							Value: netnsName,
 						},
 						Label{
 							Key:   "cause",
@@ -80,32 +93,25 @@ func (s *ScrapeErrors) Samples() Samples {
 	return samples
 }
 
-func (s *ScrapeErrors) init(netns string, cause op) {
-	if s.counts[netns] == nil {
-		s.counts[netns] = make(map[op]uint64)
+func (s *ScrapeErrors) init(netnsName string, cause op) {
+	if s.counts[netnsName] == nil {
+		s.counts[netnsName] = make(map[op]uint64)
 	}
 
-	if _, ok := s.counts[netns][cause]; !ok {
-		s.counts[netns][cause] = 0
+	if _, ok := s.counts[netnsName][cause]; !ok {
+		s.counts[netnsName][cause] = 0
 	}
 }
 
-func NewScrapeErrors(netns []string) *ScrapeErrors {
+// NewScrapeErrors creates a per-scrape counter set with every netns/cause
+// combination pre-initialized to zero.
+func NewScrapeErrors(netnsList []string) *ScrapeErrors {
 	s := &ScrapeErrors{
-		counts: make(map[string]map[op]uint64, len(netns)),
+		counts: make(map[string]map[op]uint64, len(netnsList)),
 	}
 
-	for _, ns := range netns {
-		for _, cause := range []op{
-			OpNetnsRestore,
-			OpNetnsEnter,
-			OpNetnsCleanup,
-			OpNetnsPrepare,
-			OpExecTool,
-			OpToolOutputNoMatch,
-			OpTimeout,
-			OpClientGone,
-		} {
+	for _, ns := range netnsList {
+		for _, cause := range allOps {
 			s.init(ns, cause)
 		}
 	}
@@ -127,27 +133,19 @@ const (
 	OpClientGone        op = "client_gone"
 )
 
-func (e Err) OpPriority(other *Err) bool {
-	prior := func(e Err) int {
-		switch e.op {
-		case OpNetnsRestore:
-			return 1
-		case OpNetnsEnter:
-			return 2
-		case OpNetnsCleanup:
-			return 3
-		case OpNetnsPrepare:
-			return 4
-		default:
-			return 5
-		}
-	}
-
-	return prior(e) < prior(*other)
+// allOps is the fixed cause vocabulary, in a defined order.  Pre-initializing
+// every scrape with the full set makes the emitted series independent of which
+// errors actually occur.
+var allOps = []op{
+	OpNetnsRestore,
+	OpNetnsEnter,
+	OpNetnsCleanup,
+	OpNetnsPrepare,
+	OpExecTool,
+	OpToolOutputNoMatch,
+	OpTimeout,
+	OpClientGone,
 }
 
 func (e Err) Error() string { return fmt.Sprintf("op(%s): %v", e.op, e.err) }
 func (e Err) Unwrap() error { return e.err }
-func (e Err) label() Label  { return Label{Key: "cause", Value: string(e.op)} }
-
-var _ = Err.label // TODO remove

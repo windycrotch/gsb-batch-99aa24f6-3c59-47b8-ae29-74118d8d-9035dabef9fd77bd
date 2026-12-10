@@ -29,12 +29,14 @@
 
             src = self;
 
-            # `go test ./...` executes a mocked conntrack script via a
-            # `#!/bin/sh` shebang, which does not exist inside the Nix build
-            # sandbox. Tests are run by CI instead.
+            # `go test ./...` spawns a mocked conntrack program compiled from
+            # ./exporter/internal/mocktool as a subprocess, which the Nix build
+            # sandbox cannot do. Tests are run by CI instead.
             doCheck = false;
 
-            vendorHash = "sha256-6aZIN8cVbG3NYBFrd1NOIEDWd5cgWPxGl2HyyDGQrRM=";
+            # The module has no third-party dependencies, so the vendored
+            # dependency set is empty.
+            vendorHash = lib.fakeHash;
 
             env.CGO_ENABLED = "0";
 

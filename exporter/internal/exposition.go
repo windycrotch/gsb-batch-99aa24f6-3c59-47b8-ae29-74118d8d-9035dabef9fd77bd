@@ -7,11 +7,14 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"text/template"
 )
 
 type (
 	Metrics struct {
+		mu sync.Mutex
+
 		metrics        metrics
 		fixMetricNames bool
 	}
@@ -49,9 +52,15 @@ func NewMetrics(fixMetricNames bool) Metrics {
 	}
 }
 
-func (mm Metrics) GetOrInit(prefix, metricType, metricName string) *Metric {
-	if _, ok := mm.metrics[metricName]; ok {
-		return mm.metrics[metricName]
+// GetOrInit returns the metric for metricName, creating it on first use.  It is
+// safe for concurrent use: within one scrape every per-netns worker goroutine
+// appends to the same Metrics set.
+func (mm *Metrics) GetOrInit(prefix, metricType, metricName string) *Metric {
+	mm.mu.Lock()
+	defer mm.mu.Unlock()
+
+	if m, ok := mm.metrics[metricName]; ok {
+		return m
 	}
 
 	var suffix string
@@ -74,7 +83,24 @@ func (mm Metrics) GetOrInit(prefix, metricType, metricName string) *Metric {
 	return m
 }
 
-func (mm Metrics) GatherScrapeErrors(prefix string, scrapeErrors *ScrapeErrors) {
+// AddSample appends a sample to the named metric, creating it on first use.
+// Safe for concurrent use.
+func (mm *Metrics) AddSample(prefix, metricType, metricName string, labels Labels, value string) {
+	m := mm.GetOrInit(prefix, metricType, metricName)
+
+	mm.mu.Lock()
+	defer mm.mu.Unlock()
+
+	m.Samples = append(m.Samples, Sample{Labels: labels, Value: value})
+
+	// Keep each metric's sample order independent of goroutine scheduling.
+	slices.SortFunc(m.Samples, SamplesCmp)
+}
+
+// GatherScrapeErrors appends the scrape's error counter metric.  The scrape
+// owns both objects, so the counter set is only read after every per-netns
+// worker has finished.
+func (mm *Metrics) GatherScrapeErrors(prefix string, scrapeErrors *ScrapeErrors) {
 	var suffix string
 
 	if mm.fixMetricNames {
@@ -88,10 +114,20 @@ func (mm Metrics) GatherScrapeErrors(prefix string, scrapeErrors *ScrapeErrors) 
 		Samples: scrapeErrors.Samples(),
 	}
 
+	mm.mu.Lock()
+	defer mm.mu.Unlock()
+
 	mm.metrics["scrape_error"] = m
 }
 
-func (mm Metrics) WriteTo(w io.Writer) (int64, error) { return mm.metrics.WriteTo(w) }
+// WriteTo renders the exposition in a stable order, so identical scrape inputs
+// always produce identical response bytes.
+func (mm *Metrics) WriteTo(w io.Writer) (int64, error) {
+	mm.mu.Lock()
+	defer mm.mu.Unlock()
+
+	return mm.metrics.WriteTo(w)
+}
 
 func (mm metrics) WriteTo(w io.Writer) (n int64, err error) {
 	// Write out metrics sorted, because that generates less
@@ -119,19 +155,6 @@ func (mm metrics) WriteTo(w io.Writer) (n int64, err error) {
 	}
 
 	return n, err
-}
-
-func (m *Metric) AddSample(labels Labels, value string) {
-	m.Samples = append(
-		m.Samples,
-		Sample{
-			Labels: labels,
-			Value:  value,
-		},
-	)
-
-	// TODO: this is doing nothing
-	slices.SortFunc(m.Samples, SamplesCmp)
 }
 
 func (m *Metric) WriteTo(w io.Writer) (n int64, err error) {

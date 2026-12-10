@@ -21,97 +21,87 @@ import (
 	"fmt"
 	"runtime"
 
-	"github.com/vishvananda/netns"
-
-	"github.com/jwkohnen/conntrack-stats-exporter/exporter/internal"
+	"github.com/jwkohnen/conntrack-stats-exporter/exporter/internal/netns"
 )
 
-func (e *exporter) execInNetns(name string, fn func()) (err error) {
-	if name == "" {
-		fn()
+// Namespace lifecycle sentinels.  Every error returned by execInNetns wraps
+// exactly one of them, so the scrape's single classification point can map the
+// failure onto the matching scrape_error cause through errors.Is.
+var (
+	errNetnsPrepare = errors.New("netns prepare failed")
+	errNetnsEnter   = errors.New("netns enter failed")
+	errNetnsRestore = errors.New("netns restore failed")
+	errNetnsCleanup = errors.New("netns cleanup failed")
+)
 
-		return nil
+// execInNetns runs fn while the calling OS thread is switched into the named
+// network namespace, restoring the original namespace before returning.
+//
+// Correctness guarantees:
+//
+//   - For the empty ("") namespace nothing is switched and fn runs directly, so
+//     the common single-netns deployment pays no setns/thread-lock cost.
+//   - Every enter -> fn -> restore sequence holds both an OS-thread lock and
+//     the package-global netns.Lock.  setns(2) is per-thread and a locked
+//     goroutine keeps running on that thread; the global lock additionally
+//     serializes switches, so no concurrent scrape can ever execute its
+//     conntrack process while another namespace is active.  This is what makes
+//     netns labels trustworthy under concurrent scrapes.
+//   - The original namespace is always restored and every file descriptor is
+//     always closed, even on failure, so OS threads and fds cannot leak as
+//     scrape counts grow.
+//   - Errors from fn itself are returned unwrapped; only namespace lifecycle
+//     failures get a lifecycle sentinel.
+func (e *exporter) execInNetns(name string, fn func() error) error {
+	if name == "" {
+		return fn()
 	}
 
-	var (
-		targetNs   netns.NsHandle
-		originalNs netns.NsHandle
-	)
-
-	targetNs, err = netns.GetFromName(name)
+	targetNs, err := netns.GetFromName(name)
 	if err != nil {
-		return e.scrapeErrors.Count(
-			name,
-			internal.OpNetnsPrepare,
-			fmt.Errorf("failed to open fd of target netns %q: %w", name, err),
-		)
+		return fmt.Errorf("%w: open target netns %q: %w", errNetnsPrepare, name, err)
 	}
 
 	defer func() {
-		if errClose := targetNs.Close(); errClose != nil {
-			errCleanup := e.scrapeErrors.Count(name, internal.OpNetnsCleanup, errClose)
-
-			var errNs *internal.Err
-			if err == nil || errors.As(err, &errNs) && errCleanup.OpPriority(errNs) {
-				err = errCleanup
-			}
+		if closeErr := targetNs.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("%w: %w", errNetnsCleanup, closeErr)
 		}
 	}()
 
-	if targetNs > 0 {
-		runtime.LockOSThread()
+	// Hold the global switch lock for the entire sequence and pin the goroutine
+	// to one OS thread: setns(2) affects only that thread, and unlocking the
+	// thread before restoring would let another goroutine inherit the switched
+	// namespace.
+	netns.Lock()
+	defer netns.Unlock()
 
-		originalNs, err = netns.Get()
-		if err != nil {
-			return e.scrapeErrors.Count(
-				name,
-				internal.OpNetnsPrepare,
-				fmt.Errorf("failed to open fd of original netns: %w", err),
-			)
-		}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
-		defer func() {
-			if errSetOrig := netns.Set(originalNs); errSetOrig != nil {
-				errRestore := e.scrapeErrors.Count(
-					name,
-					internal.OpNetnsRestore,
-					fmt.Errorf("failed to restore original netns: %w", errSetOrig),
-				)
-
-				var errNs *internal.Err
-				if err == nil || errors.As(err, &errNs) && errRestore.OpPriority(errNs) {
-					err = errRestore
-				}
-			}
-
-			runtime.UnlockOSThread()
-
-			if errClose := originalNs.Close(); errClose != nil {
-				errCleanup := e.scrapeErrors.Count(
-					name,
-					internal.OpNetnsCleanup,
-					fmt.Errorf("failed to close fd of original netns: %w", errClose),
-				)
-
-				var errNs *internal.Err
-				if err == nil || errors.As(err, &errNs) && errCleanup.OpPriority(errNs) {
-					// FIXME: handle non-myErr errors
-					err = errCleanup
-				}
-			}
-		}()
-
-		err = netns.Set(targetNs)
-		if err != nil {
-			return e.scrapeErrors.Count(
-				name,
-				internal.OpNetnsEnter,
-				fmt.Errorf("failed to enter target netns: %w", err),
-			)
-		}
+	originalNs, err := netns.Get()
+	if err != nil {
+		return fmt.Errorf("%w: open original netns fd: %w", errNetnsPrepare, err)
 	}
 
-	fn()
+	defer func() {
+		if restoreErr := netns.Set(originalNs); restoreErr != nil && err == nil {
+			err = fmt.Errorf("%w: %w", errNetnsRestore, restoreErr)
+		}
+
+		if closeErr := originalNs.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("%w: %w", errNetnsCleanup, closeErr)
+		}
+	}()
+
+	if err = netns.Set(targetNs); err != nil {
+		return fmt.Errorf("%w: %w", errNetnsEnter, err)
+	}
+
+	// Run the tool.  Its own errors (exec failure, context deadline, ...) are
+	// passed through untouched so the caller can classify them by cause.
+	if err = fn(); err != nil {
+		return err
+	}
 
 	return nil
 }

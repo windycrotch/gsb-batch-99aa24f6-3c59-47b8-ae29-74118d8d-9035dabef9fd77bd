@@ -20,12 +20,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
 	"runtime/debug"
-	"sync"
 	"syscall"
 
 	"github.com/jwkohnen/conntrack-stats-exporter/exporter"
@@ -56,50 +56,102 @@ func main() {
 	mux := http.NewServeMux()
 	mux.Handle(cfg.path, newAbortHandler(exporter.Handler(opts...)))
 
+	// baseCtx is canceled once the configured shutdown budget elapses after
+	// SIGTERM.  It feeds http.Server.BaseContext, so every in-flight request's
+	// context (and therefore every conntrack tool process spawned for it) is
+	// canceled at the same moment the budget runs out.  Nothing cancels it
+	// during normal operation, so it never interferes with a live scrape.
+	baseCtx, cancelBaseCtx := context.WithCancel(context.Background())
+	defer cancelBaseCtx()
+
 	srv := &http.Server{
-		Addr:         cfg.addr,
-		Handler:      mux,
-		ReadTimeout:  cfg.timeoutHTTP,
-		WriteTimeout: cfg.timeoutHTTP,
+		Addr:    cfg.addr,
+		Handler: mux,
+
+		// ReadHeaderTimeout limits slowloris-style slow headers without bounding
+		// the body phase of a legitimate scrape.
+		ReadHeaderTimeout: cfg.timeoutHTTP,
+		ReadTimeout:       cfg.timeoutHTTP,
+		WriteTimeout:      cfg.timeoutHTTP,
+
+		BaseContext: func(_ net.Listener) context.Context { return baseCtx },
 	}
 
 	shutdown := make(chan os.Signal, 1)
 
-	var (
-		receivedSignal os.Signal
-		wg             sync.WaitGroup
-	)
+	var receivedSignal os.Signal
 
-	wg.Go(func() {
-		// Sadly Kubernetes sends SIGTERM, not SIGINT.  CTRL+C on a TTY sends SIGINT.
-		signal.Notify(shutdown, os.Interrupt)
-		signal.Notify(shutdown, syscall.SIGTERM)
+	// Sadly Kubernetes sends SIGTERM, not SIGINT.  CTRL+C on a TTY sends SIGINT.
+	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
 
-		receivedSignal = <-shutdown
+	serveErr := make(chan error, 1)
 
-		signal.Stop(shutdown)
+	go func() {
+		cfg.logf("listening on %s with endpoint %q\n", cfg.addr, cfg.path)
 
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.timeoutShutdown)
-		defer cancel()
+		serveErr <- srv.ListenAndServe()
+	}()
 
-		if err := srv.Shutdown(shutdownCtx); err != nil {
+	select {
+	case err := <-serveErr:
+		// The server stopped without a signal (unexpected).  Preserve the
+		// historical behavior of aborting with exit code 1.
+		if !errors.Is(err, http.ErrServerClosed) && err != nil {
+			abort(err)
+		}
+
+		return
+
+	case receivedSignal = <-shutdown:
+	}
+
+	signal.Stop(shutdown)
+
+	cfg.logf("received %s, shutting down within %s\n", receivedSignal, cfg.timeoutShutdown)
+
+	// Stop accepting new connections immediately and let in-flight scrapes
+	// finish, but no longer than the shutdown budget.
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.timeoutShutdown)
+	defer cancelShutdown()
+
+	shutdownDone := make(chan error, 1)
+
+	go func() {
+		shutdownDone <- srv.Shutdown(shutdownCtx)
+	}()
+
+	select {
+	case err := <-shutdownDone:
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 			abort(fmt.Errorf("error shutting down server: %w", err))
 		}
-	})
 
-	cfg.logf("listening on %s with endpoint %q\n", cfg.addr, cfg.path)
+	case <-shutdownCtx.Done():
+		// Budget exhausted: cancel every in-flight request's context so the
+		// conntrack child processes are killed (their exec.Cmd Cancel/WaitDelay
+		// reaps them) and the handler goroutines wind down.  Server.Close then
+		// closes all remaining connections immediately.
+		cancelBaseCtx()
 
-	err := srv.ListenAndServe()
+		if err := <-shutdownDone; err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			abort(fmt.Errorf("error shutting down server after budget: %w", err))
+		}
 
-	wg.Wait()
-
-	if errors.Is(err, http.ErrServerClosed) {
-		const signaledExitCodeBase = 128
-
-		os.Exit(signaledExitCodeBase + int(receivedSignal.(syscall.Signal)))
+		if err := srv.Close(); err != nil {
+			cfg.logf("error closing server connections: %v\n", err)
+		}
 	}
 
-	if err != nil {
+	// Shutdown/Close always stops ListenAndServe; its return is now available.
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		abort(err)
 	}
+
+	const signaledExitCodeBase = 128
+
+	if sig, ok := receivedSignal.(syscall.Signal); ok {
+		os.Exit(signaledExitCodeBase + int(sig))
+	}
+
+	os.Exit(1)
 }

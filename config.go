@@ -11,30 +11,32 @@ import (
 )
 
 type config struct {
-	addr             string
-	path             string
-	netns            []string
-	prefix           string
-	quiet            bool
-	timeoutGathering time.Duration
-	timeoutShutdown  time.Duration
-	timeoutHTTP      time.Duration
-	fixMetricNames   bool
-	logf             func(string, ...any)
+	addr                 string
+	path                 string
+	netns                []string
+	prefix               string
+	quiet                bool
+	timeoutGathering     time.Duration
+	timeoutShutdown      time.Duration
+	timeoutHTTP          time.Duration
+	fixMetricNames       bool
+	maxConcurrentScrapes int
+	logf                 func(string, ...any)
 }
 
 func configure() (config, []exporter.Option) {
 	// default values
 	c := config{
-		addr:             ":9371",
-		path:             "/metrics",
-		prefix:           "conntrack_stats",
-		quiet:            false,
-		timeoutGathering: time.Second * 5,
-		timeoutShutdown:  time.Second * 3,
-		timeoutHTTP:      time.Second * 10,
-		fixMetricNames:   false,
-		logf:             func(string, ...any) {},
+		addr:                 ":9371",
+		path:                 "/metrics",
+		prefix:               "conntrack_stats",
+		quiet:                false,
+		timeoutGathering:     time.Second * 5,
+		timeoutShutdown:      time.Second * 3,
+		timeoutHTTP:          time.Second * 10,
+		fixMetricNames:       false,
+		maxConcurrentScrapes: 16,
+		logf:                 func(string, ...any) {},
 	}
 
 	var (
@@ -51,6 +53,12 @@ func configure() (config, []exporter.Option) {
 	fs.DurationVar(&c.timeoutShutdown, "timeout-shutdown", c.timeoutShutdown, "timeout for graceful shutdown")
 	fs.DurationVar(&c.timeoutHTTP, "timeout-http", c.timeoutHTTP, "timeout for HTTP requests")
 	fs.BoolVar(&c.fixMetricNames, "fix-metric-names", c.fixMetricNames, "fix historic metric name choices")
+	fs.IntVar(
+		&c.maxConcurrentScrapes,
+		"max-concurrent-scrapes",
+		c.maxConcurrentScrapes,
+		"maximum number of scrapes gathering tool data concurrently; 0 disables the limit",
+	)
 	fs.StringVar(&tmpNetns, "netns", "", "List of netns names separated by comma")
 
 	_ = fs.Parse(os.Args[1:])
@@ -66,6 +74,7 @@ func configure() (config, []exporter.Option) {
 		exporter.WithTimeout(c.timeoutGathering),
 		exporter.WithPrefix(c.prefix),
 		exporter.WithErrorLogger(c.logf),
+		exporter.WithMaxConcurrentScrapes(c.maxConcurrentScrapes),
 	}
 
 	if c.fixMetricNames {
