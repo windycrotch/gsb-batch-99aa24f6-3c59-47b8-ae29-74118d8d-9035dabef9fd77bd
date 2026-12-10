@@ -1,310 +1,319 @@
+// Command engine is the KaflowSQL real-time join service. It loads pipeline
+// definitions, wires the Kafka sources/sink to the crash-consistent join
+// runtime (pkg/join via pkg/engine facade) and runs the ordered lifecycle:
+//
+//	start:  load plan/state/schema/producer -> open durable WAL -> start
+//	        per-topic runners -> health becomes healthy;
+//	stop:   on SIGINT/SIGTERM the health probe flips to unhealthy FIRST, then
+//	        new events are stopped (context cancel), in-flight batches finish,
+//	        pending outputs are drained/acked, and state/producer/consumer
+//	        resources close. A 5s watchdog guarantees process exit within the
+//	        acceptance budget.
 package main
 
 import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
-	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
-	"github.com/riferrei/srclient"
-
-	"github.com/siqueiraa/KaflowSQL/pkg/avro"
 	"github.com/siqueiraa/KaflowSQL/pkg/config"
 	"github.com/siqueiraa/KaflowSQL/pkg/duck"
 	"github.com/siqueiraa/KaflowSQL/pkg/engine"
+	"github.com/siqueiraa/KaflowSQL/pkg/join"
 	"github.com/siqueiraa/KaflowSQL/pkg/kafka"
 	"github.com/siqueiraa/KaflowSQL/pkg/pipeline"
-	"github.com/siqueiraa/KaflowSQL/pkg/schema"
 	"github.com/siqueiraa/KaflowSQL/pkg/state"
+	"github.com/siqueiraa/KaflowSQL/pkg/transport/kafka"
 )
 
-// Constants for directory creation
 const (
-	defaultDirMode = 0o755 // Standard directory permissions
+	defaultDirMode     = 0o755
+	shutdownBudget     = 5 * time.Second
+	shutdownDrainWait  = 3500 * time.Millisecond
+	healthShutdownWait = 500 * time.Millisecond
+	defaultHealthAddr  = ":8080"
 )
+
+// healthState is the process-wide probe state shared by all pipelines.
+type healthState struct {
+	status atomic.Int32 // 0 starting, 1 healthy, 2 draining
+}
+
+func (h *healthState) handler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if h.status.Load() == 1 {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"healthy"}`))
+		return
+	}
+	w.WriteHeader(http.StatusServiceUnavailable)
+	state := "starting"
+	if h.status.Load() == 2 {
+		state = "draining"
+	}
+	_, _ = fmt.Fprintf(w, `{"status":%q}`, state)
+}
+
+func (h *healthState) markHealthy() { h.status.Store(1) }
+func (h *healthState) beginDrain()  { h.status.Store(2) }
+
+// managedPipeline holds everything that must be stopped for one pipeline.
+type managedPipeline struct {
+	name      string
+	topics    []string
+	eng       *engine.Engine
+	runners   []*join.Runner
+	consumers []*kafka.Consumer
+	producer  *kafka.Producer
+	state     *state.RocksDBState
+	duck      *duck.DBEngine
+}
 
 func main() {
-	log.Println("[Engine] Starting KaflowSQL...")
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.Println("[Engine] Starting KaflowSQL join service...")
 
-	cfg := config.Load("config.yaml")
+	cfg := loadConfig()
 
 	pipelines, err := loadPipelines("pipelines")
 	if err != nil {
 		log.Fatalf("[Engine] Failed to load pipelines: %v", err)
 	}
+	if len(pipelines) == 0 {
+		log.Fatalf("[Engine] No pipeline YAML files found under pipelines/")
+	}
+	log.Printf("[Engine] Loaded %d pipeline(s)", len(pipelines))
 
-	log.Printf("[Engine] Loaded %d pipeline(s):\n", len(pipelines))
-	for _, p := range pipelines {
-		runPipeline(&p, &cfg)
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
+	defer cancelRoot()
+
+	health := &healthState{}
+	healthSrv := startHealthServer(envOr("HEALTH_ADDR", defaultHealthAddr), health.handler)
+
+	var managed []*managedPipeline
+	for i := range pipelines {
+		p := &pipelines[i]
+		mp, err := startPipeline(rootCtx, p, &cfg)
+		if err != nil {
+			log.Fatalf("[Engine] Pipeline %s failed to start: %v", p.Name, err)
+		}
+		managed = append(managed, mp)
+		log.Printf("[Engine] Pipeline %s is running (topics=%v)", p.Name, mp.topics)
+	}
+	health.markHealthy()
+	log.Printf("[Engine] All pipelines healthy; health endpoint on %s/healthz", envOr("HEALTH_ADDR", defaultHealthAddr))
+
+	// ---- termination handling: ordered shutdown within 5s ----------------
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	sig := <-sigCh
+	signalAt := time.Now()
+	log.Printf("[Engine] Received signal %v; beginning ordered shutdown", sig)
+
+	// 1) Health becomes unhealthy immediately — before any drain work.
+	health.beginDrain()
+	for _, mp := range managed {
+		mp.eng.Runtime().BeginDrain()
 	}
 
-	select {}
-}
-
-// loadPipelines loads all pipeline YAML files from the specified directory.
-func loadPipelines(dir string) ([]pipeline.Pipeline, error) {
-	var pipelines []pipeline.Pipeline
-
-	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if info.IsDir() || filepath.Ext(path) != ".yaml" {
-			return nil
-		}
-
-		p, err := pipeline.LoadFromFile(path)
-		if err != nil {
-			log.Printf("[Engine] Failed to load pipeline from %s: %v", path, err)
-			return nil
-		}
-
-		pipelines = append(pipelines, p)
-		return nil
+	// Hard backstop: never let the process exceed the 5s exit budget.
+	watchdog := time.AfterFunc(shutdownBudget, func() {
+		log.Printf("[Engine] shutdown exceeded %v; forcing exit", shutdownBudget)
+		os.Exit(1)
 	})
+	defer watchdog.Stop()
 
-	return pipelines, err
+	// 2) Stop accepting new events: cancel source reads / runner loops.
+	cancelRoot()
+
+	// 3) Drain in-flight batches, flush pending outputs, close sources.
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), shutdownDrainWait)
+	defer stopCancel()
+	var wg sync.WaitGroup
+	for _, mp := range managed {
+		wg.Add(1)
+		go func(mp *managedPipeline) {
+			defer wg.Done()
+			mp.shutdown(stopCtx)
+		}(mp)
+	}
+	wg.Wait()
+
+	// 4) Close HTTP server.
+	shutdownHTTP(healthSrv)
+
+	elapsed := time.Since(signalAt)
+	log.Printf("[Engine] Shutdown complete in %v (budget %v)", elapsed, shutdownBudget)
+	if elapsed > shutdownBudget {
+		os.Exit(1)
+	}
 }
 
-// runPipeline initializes and starts processing for a single pipeline definition.
-func runPipeline(p *pipeline.Pipeline, cfg *config.AppConfig) {
-	fmt.Printf("→ Pipeline: %s\n", p.Name)
-	ctx := context.Background()
+// loadConfig resolves CONFIG_PATH (default config.yaml); when the default file
+// is absent it falls back to built-in local defaults so the binary can start
+// for local verification without a mounted config.
+func loadConfig() config.AppConfig {
+	path := envOr("CONFIG_PATH", "config.yaml")
+	if _, err := os.Stat(path); err != nil {
+		if path == "config.yaml" {
+			log.Printf("[Config] %s not found; using built-in defaults (Kafka localhost:9092, JSON)", path)
+			return defaultConfig()
+		}
+		log.Fatalf("[Config] config file not found: %s", path)
+	}
+	return config.Load(path)
+}
 
-	// Parse query plan
+func defaultConfig() config.AppConfig {
+	cfg := config.AppConfig{}
+	cfg.Kafka.Brokers = []string{"localhost:9092"}
+	cfg.Kafka.SchemaRegistry = "http://localhost:8081"
+	cfg.Kafka.UseAvro = false
+	cfg.State.TTL = time.Hour
+	cfg.State.RocksDB.Path = filepath.Join(".state", "rocksdb")
+	cfg.State.RocksDB.Checkpoint.Enabled = false
+	cfg.Emitter.Interval = time.Second
+	return cfg
+}
+
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func startHealthServer(addr string, handler http.HandlerFunc) *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", handler)
+	mux.HandleFunc("/readyz", handler)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("[Health] server on %s stopped: %v", addr, err)
+		}
+	}()
+	return srv
+}
+
+func shutdownHTTP(srv *http.Server) {
+	ctx, cancel := context.WithTimeout(context.Background(), healthShutdownWait)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+}
+
+// startPipeline wires one pipeline definition into the running service.
+func startPipeline(ctx context.Context, p *pipeline.Pipeline, cfg *config.AppConfig) (*managedPipeline, error) {
 	plan, err := pipeline.NewQueryPlan(p.Query)
 	if err != nil {
-		log.Fatalf("Failed to parse query: %v", err)
+		return nil, fmt.Errorf("parse query: %w", err)
 	}
 	p.Query = plan.SQL
 
-	// Configure pipeline settings and dimensions
 	ttlByTopic, slowDims, fastDims := configurePipelineSettings(p, plan)
-
-	// Initialize core components
 	stateManager := initializeStateManager(p.Name, cfg, ttlByTopic)
 	schemaManager, duckEngine := initializeComponents(p.Name)
-	schemaRegistryClient := setupSchemaRegistry(ctx, cfg, plan, schemaManager, duckEngine, p)
+	srClient := setupSchemaRegistry(ctx, cfg, plan, schemaManager, duckEngine, p)
 
-	// Create producer and engine
 	producer, err := kafka.NewProducer(ctx, cfg.Kafka)
 	if err != nil {
-		log.Fatalf("[Kafka] Failed to create producer: %v", err)
+		_ = stateManager.Close()
+		return nil, fmt.Errorf("create producer: %w", err)
 	}
 
 	buffer := duck.NewBuffer(p.Name)
 	eng, err := engine.NewEngine(
 		*p, plan, stateManager, buffer, schemaManager, duckEngine,
-		producer, plan.Tables, slowDims, fastDims, schemaRegistryClient,
+		producer, plan.Tables, slowDims, fastDims, srClient,
 	)
 	if err != nil {
-		log.Fatalf("[Engine] Failed to initialize engine: %v", err)
+		_ = producer.Close()
+		_ = stateManager.Close()
+		return nil, err
 	}
 
-	// Start background services and consumers
-	startBackgroundServices(cfg, stateManager, eng, buffer, p.Name)
-	startKafkaConsumers(ctx, cfg, plan.Tables, p.Name, stateManager, eng)
-}
-
-// configurePipelineSettings sets up TTL configuration and dimensions for topics
-func configurePipelineSettings(p *pipeline.Pipeline, plan *pipeline.QueryPlan) (
-	ttlByTopic map[string]time.Duration, slowDims []string, fastDims []string) {
-	defaultTTL, err := time.ParseDuration(p.State.Events.DefaultTTL)
-	if err != nil {
-		log.Fatalf("invalid default TTL %q: %v", p.State.Events.DefaultTTL, err)
+	mp := &managedPipeline{
+		name:     p.Name,
+		topics:   append([]string(nil), plan.Tables...),
+		eng:      eng,
+		producer: producer,
+		state:    stateManager,
+		duck:     duckEngine,
 	}
 
-	ttlByTopic = map[string]time.Duration{}
-	slowDims = make([]string, 0) // "dimension" topics
-	fastDims = make([]string, 0) // everything else
-
+	// One consumer + runner per input topic. The WAL checkpoint is the
+	// authoritative seek position on rebalance; the Kafka group commit is a
+	// secondary progress marker.
 	for _, topic := range plan.Tables {
-		if slices.Contains(p.State.Dimensions, topic) {
-			ttlByTopic[topic] = 0 // never expire
-			slowDims = append(slowDims, topic)
-		} else {
-			if raw, ok := p.State.Events.Overrides[topic]; ok {
-				d, parseErr := time.ParseDuration(raw)
-				if parseErr != nil {
-					log.Fatalf("invalid override TTL for %s: %v", topic, parseErr)
-				}
-				ttlByTopic[topic] = d
-			} else {
-				ttlByTopic[topic] = defaultTTL
+		groupID := p.Name + "-" + sanitizeGroup(topic)
+		reader := kafka.NewConsumer(
+			ctx,
+			cfg.Kafka.Brokers,
+			topic,
+			groupID,
+			cfg.Kafka,
+			stateManager,
+		)
+		reader.SetOffsetResolver(eng.Runtime().NextOffset)
+		src := kafkatransport.NewSource(reader, topic)
+		runner := join.NewRunner(
+			eng.Runtime(), src,
+			join.WithBatchSize(100),
+			join.WithBatchWait(10*time.Millisecond),
+		)
+		mp.consumers = append(mp.consumers, reader)
+		mp.runners = append(mp.runners, runner)
+
+		go func(r *join.Runner, t string) {
+			if err := r.Run(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("[Kafka] runner for %s exited: %v", t, err)
 			}
-			fastDims = append(fastDims, topic)
-		}
+		}(runner, topic)
 	}
-	return ttlByTopic, slowDims, fastDims
+	return mp, nil
 }
 
-// initializeStateManager creates and initializes the RocksDB state manager
-func initializeStateManager(pipelineName string, cfg *config.AppConfig, ttlByTopic map[string]time.Duration) *state.RocksDBState {
-	stateManager, err := state.NewRocksDBState(pipelineName, cfg, ttlByTopic)
-	if err != nil {
-		log.Fatalf("[Pipeline] Failed to init RocksDB: %v", err)
+// shutdown runs the ordered resource teardown for one pipeline.
+func (mp *managedPipeline) shutdown(ctx context.Context) {
+	for _, r := range mp.runners {
+		// Drain waits for the Run loop, flushes pending outputs and closes
+		// the source consumer.
+		_ = r.Drain(ctx)
 	}
-
-	stats, err := stateManager.StatsByTopic()
-	if err != nil {
-		log.Printf("[State] Error getting RocksDB statistics: %v", err)
-	} else {
-		log.Println("[State] RocksDB initialized:")
-		for topic, count := range stats {
-			log.Printf("[State] Topic: %s | Records: %d", topic, count)
+	if mp.eng != nil {
+		_ = mp.eng.Close()
+	}
+	if mp.producer != nil {
+		// Flush/close the downstream writer (bounded by the process watchdog).
+		if err := mp.producer.Close(); err != nil {
+			log.Printf("[Engine] producer close for %s: %v", mp.name, err)
 		}
 	}
-	return stateManager
+	if mp.state != nil {
+		if err := mp.state.Close(); err != nil {
+			log.Printf("[State] close for %s: %v", mp.name, err)
+		}
+	}
+	if mp.duck != nil {
+		_ = mp.duck.Cleanup()
+	}
+	log.Printf("[Engine] pipeline %s resources closed", mp.name)
 }
 
-// initializeComponents creates schema manager and DuckDB engine
-func initializeComponents(pipelineName string) (*schema.Manager, *duck.DBEngine) {
-	schemaManager := schema.NewSchemaManager()
-
-	duckDir := filepath.Join(os.TempDir(), "kaflowsql", pipelineName, "duckdb")
-	if mkdirErr := os.MkdirAll(duckDir, defaultDirMode); mkdirErr != nil {
-		log.Fatalf("[DuckDB] Failed to create directory: %v", mkdirErr)
-	}
-
-	duckPath := filepath.Join(duckDir, fmt.Sprintf("%s.duckdb", pipelineName))
-	duckEngine, err := duck.NewDuckDBEngine(duckPath)
-	if err != nil {
-		log.Fatalf("[DuckDB] Failed to init DuckDB: %v", err)
-	}
-
-	return schemaManager, duckEngine
-}
-
-// setupSchemaRegistry configures Avro schema registry if enabled
-func setupSchemaRegistry(ctx context.Context, cfg *config.AppConfig, plan *pipeline.QueryPlan,
-	schemaManager *schema.Manager, duckEngine *duck.DBEngine, p *pipeline.Pipeline) *srclient.SchemaRegistryClient {
-	var schemaRegistryClient *srclient.SchemaRegistryClient
-
-	if cfg.Kafka.UseAvro {
-		schemaRegistryClient = srclient.CreateSchemaRegistryClient(cfg.Kafka.SchemaRegistry)
-		for _, topic := range plan.Tables {
-			// Convert Avro schema to TableSchema
-			tableSchema, schemaErr := avro.SchemaToTableSchema(topic, schemaRegistryClient)
-			if schemaErr != nil {
-				log.Fatalf("[Init] Failed to get table schema for topic %s: %v", topic, schemaErr)
-			}
-			schemaManager.Update(topic, tableSchema)
-			// Create table in DuckDB from the schema
-			if createErr := duckEngine.CreateTableFromSchema(topic, tableSchema); createErr != nil {
-				log.Fatalf("[Init] Failed to create table for %s: %v", topic, createErr)
-			}
-		}
-		subject := fmt.Sprintf("%s-value", p.Output.Topic)
-		avroJSON, schemaErr := duckEngine.GenerateAvroSchema(ctx, p.Output.Topic, plan.SQL)
-		if schemaErr != nil {
-			log.Fatalf("[Init] Failed to create avro schema %v", schemaErr)
-		}
-
-		regSchema, regErr := avro.CreateSchemaIfNotExists(schemaRegistryClient, subject, avroJSON, srclient.Avro)
-		if regErr != nil {
-			log.Fatalf("[SchemaRegistry] Failed to register schema for %s: %v", subject, regErr)
-		}
-		log.Printf("[SchemaRegistry] Subject=%s | ID=%d | Version=%d",
-			subject, regSchema.ID(), regSchema.Version())
-	}
-	return schemaRegistryClient
-}
-
-// startBackgroundServices starts checkpoint and buffer processing routines
-func startBackgroundServices(cfg *config.AppConfig, stateManager *state.RocksDBState,
-	eng *engine.Engine, buffer *duck.Buffer, pipelineName string) {
-	// Start checkpoint routine if enabled
-	if cfg.State.RocksDB.Checkpoint.Enabled {
-		go func() {
-			ticker := time.NewTicker(cfg.State.RocksDB.Checkpoint.Interval)
-			defer ticker.Stop()
-
-			for range ticker.C {
-				if checkpointErr := stateManager.CreateCheckpointIfEnabled(); checkpointErr != nil {
-					log.Printf("[Checkpoint] Error creating checkpoint for %s: %v", pipelineName, checkpointErr)
-				} else {
-					log.Printf("[Checkpoint] Snapshot created for %s", pipelineName)
-				}
-			}
-		}()
-	}
-
-	// Start periodic flush routine
-	go func() {
-		lastProcessed := time.Now() // Tracks last processing timestamp
-
-		for {
-			// Check size or time condition
-			if buffer.Size() > 10000 || time.Since(lastProcessed) > 10*time.Second {
-				log.Printf("[Engine] Buffer is ready to be processed (Size: %d bytes / Time: %v)", buffer.Size(), time.Since(lastProcessed))
-
-				// Process buffer
-				if err := eng.ProcessBufferToDuckDB(); err != nil {
-					log.Printf("[Engine] Failed to process buffer for %s: %v", pipelineName, err)
-				} else {
-					log.Printf("[Engine] Buffer flushed to DuckDB for %s", pipelineName)
-				}
-
-				lastProcessed = time.Now()
-				buffer.Metrics()
-			}
-
-			// Prevent tight loop with small sleep
-			time.Sleep(1 * time.Second)
-		}
-	}()
-}
-
-// startKafkaConsumers launches consumer goroutines for all topics
-func startKafkaConsumers(ctx context.Context, cfg *config.AppConfig, topics []string,
-	pipelineName string, stateManager *state.RocksDBState, eng *engine.Engine) {
-	for _, topic := range topics {
-		go func(topic string) {
-			reader := kafka.NewConsumer(
-				ctx,
-				cfg.Kafka.Brokers,
-				topic,
-				pipelineName,
-				cfg.Kafka,
-				stateManager,
-			)
-
-			lastLog := time.Now()
-			var batch []*kafka.DecodedMessage
-			lastCommit := time.Now()
-
-			for {
-				if time.Since(lastLog) >= 15*time.Second {
-					reader.LogStats()
-					lastLog = time.Now()
-				}
-
-				msg, err := reader.Read()
-				if err != nil {
-					log.Printf("[Kafka] Read error on topic %s: %v", topic, err)
-					continue
-				}
-
-				if err := eng.ProcessIncomingEvent(topic, msg.Value, msg.Time, msg.Partition, msg.Offset); err != nil {
-					log.Printf("[Engine] Error processing event: %v", err)
-				}
-
-				batch = append(batch, msg)
-
-				if len(batch) >= 100 || time.Since(lastCommit) > 5*time.Second {
-					if err := reader.CommitBatch(batch); err != nil {
-						log.Printf("commit batch error: %v", err)
-					}
-					for _, m := range batch {
-						m.Release()
-					}
-					batch = batch[:0]
-					lastCommit = time.Now()
-				}
-			}
-		}(topic)
-	}
+func sanitizeGroup(topic string) string {
+	r := strings.NewReplacer(".", "_", "/", "_", "-", "_")
+	return r.Replace(topic)
 }

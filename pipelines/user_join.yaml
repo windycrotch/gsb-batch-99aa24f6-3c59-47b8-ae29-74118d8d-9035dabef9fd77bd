@@ -1,0 +1,53 @@
+# Canonical two-topic user-key time-window join for the KaflowSQL
+# consistency work. Consumed by `cmd/engine` and used as the shape of the
+# offline acceptance harness (`cmd/acceptance` + `pkg/join`).
+#
+# Run without a Kafka cluster for verification:
+#   go run ./cmd/acceptance selftest
+#   go run ./cmd/acceptance bench
+#
+# Run the real service (needs Kafka + the topics below):
+#   CONFIG_PATH=configs/local.yaml HEALTH_ADDR=:8080 go run ./cmd/engine
+name: user_join
+
+window: 2h
+
+query: |
+  SELECT
+    ue.event_id,
+    ue.user_id,
+    ue.event_type,
+    ue.event_time,
+    ue.session_id,
+    ue.page_url,
+    up.email,
+    up.first_name,
+    up.last_name,
+    up.plan,
+    up.signup_date,
+    up.country
+  FROM user_events ue
+  LEFT JOIN user_profiles up ON ue.user_id = up.user_id
+
+output:
+  topic: user_enriched
+  format: json
+  key: user_id
+
+emission:
+  type: smart
+  # A result is emitted only once the merged pair carries the join key and
+  # the dimension plan field. Each (event, profile) pair has a deterministic
+  # result id derived from its input coordinates.
+  require:
+    - user_id
+    - plan
+
+state:
+  events:
+    default_ttl: 2h
+    overrides:
+      user_events: 1h
+      user_profiles: 24h
+  dimensions:
+    - user_profiles

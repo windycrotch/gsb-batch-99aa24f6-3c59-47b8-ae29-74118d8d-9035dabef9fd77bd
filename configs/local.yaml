@@ -1,0 +1,23 @@
+# Local development / verification configuration for the KaflowSQL engine.
+# The acceptance harness (cmd/acceptance) does not use this file and needs no
+# Kafka cluster; this config is for running cmd/engine against a local
+# docker-compose Kafka or for smoke-testing the lifecycle/health endpoint.
+kafka:
+  brokers:
+    - localhost:9092
+  schemaRegistry: http://localhost:8081
+  useAvro: false
+
+emitter:
+  interval: 1s
+
+state:
+  ttl: 1h
+  rocksdb:
+    # Relative to the working directory; kept out of git via .gitignore (.state/).
+    path: .state/rocksdb
+    checkpoint:
+      enabled: false
+      interval: 1m
+      s3:
+        enabled: false

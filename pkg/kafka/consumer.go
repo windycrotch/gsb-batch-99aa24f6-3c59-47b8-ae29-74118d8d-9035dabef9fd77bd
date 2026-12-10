@@ -36,6 +36,19 @@ type Consumer struct {
 	useAvro        bool
 	schemaRegistry string
 	stateManager   *state.RocksDBState
+
+	// resolveOffset, when set, supplies the starting NEXT offset for an
+	// assigned partition. The lifecycle wiring points it at the durable join
+	// checkpoint so recovery seeks from the same commit boundary that was
+	// used for state/output durability. When nil, the legacy RocksDB offset
+	// path is used.
+	resolveOffset func(topic string, partition int) (nextOffset int64, ok bool)
+}
+
+// SetOffsetResolver installs the durable checkpoint resolver. It must be
+// called before the first Read triggers the rebalance callback.
+func (c *Consumer) SetOffsetResolver(fn func(topic string, partition int) (int64, bool)) {
+	c.resolveOffset = fn
 }
 
 type DecodedMessage struct {
@@ -91,28 +104,9 @@ func NewConsumer(
 		stateManager:   stateManager,
 	}
 
-	// Subscribe with onRebalance callback to set initial offsets from RocksDB
-	err = c.SubscribeTopics([]string{topic}, func(con *ck.Consumer, ev ck.Event) error {
-		switch e := ev.(type) {
-		case ck.AssignedPartitions:
-			parts := e.Partitions
-			for i := range parts {
-				off, offsetErr := stateManager.GetOffset(topic, int(parts[i].Partition))
-				if offsetErr != nil {
-					log.Printf("Offset not found for topic: %s partition: %d", topic, int(parts[i].Partition))
-					parts[i].Offset = ck.OffsetBeginning
-				} else {
-					log.Printf("Offset found for topic: %s partition: %d offset: %d", topic, int(parts[i].Partition), off)
-					parts[i].Offset = ck.Offset(off + 1)
-				}
-			}
-			return con.Assign(parts)
-		case ck.RevokedPartitions:
-			return con.Unassign()
-		default:
-			return nil
-		}
-	})
+	// Subscribe with the rebalance callback that restores the initial offset
+	// from the durable join checkpoint (or the legacy RocksDB offset store).
+	err = c.SubscribeTopics([]string{topic}, cons.onRebalance)
 	if err != nil {
 		log.Fatalf("subscribe failed: %v", err)
 	}
@@ -120,7 +114,38 @@ func NewConsumer(
 	return cons
 }
 
-// ReadMessage mirrors old behavior but uses Confluent ReadMessage(timeout).
+// onRebalance applies the recovered starting offsets on partition assignment.
+func (c *Consumer) onRebalance(con *ck.Consumer, ev ck.Event) error {
+	switch e := ev.(type) {
+	case ck.AssignedPartitions:
+		parts := e.Partitions
+		for i := range parts {
+			part := int(parts[i].Partition)
+			if c.resolveOffset != nil {
+				if next, ok := c.resolveOffset(c.topic, part); ok {
+					log.Printf("[Kafka] Resolved checkpoint for topic: %s partition: %d nextOffset: %d", c.topic, part, next)
+					parts[i].Offset = ck.Offset(next)
+					continue
+				}
+			}
+			off, offsetErr := c.stateManager.GetOffset(c.topic, part)
+			if offsetErr != nil {
+				log.Printf("Offset not found for topic: %s partition: %d", c.topic, part)
+				parts[i].Offset = ck.OffsetBeginning
+			} else {
+				log.Printf("Offset found for topic: %s partition: %d offset: %d", c.topic, part, off)
+				parts[i].Offset = ck.Offset(off + 1)
+			}
+		}
+		return con.Assign(parts)
+	case ck.RevokedPartitions:
+		return con.Unassign()
+	default:
+		return nil
+	}
+}
+
+// ReadMessage mirrors old behavior but uses Confluent ReadMessage(-1).
 func (c *Consumer) Read() (*DecodedMessage, error) {
 	msg, err := c.c.ReadMessage(-1)
 	if err != nil {
@@ -130,7 +155,32 @@ func (c *Consumer) Read() (*DecodedMessage, error) {
 		}
 		return nil, err
 	}
+	return c.decode(msg)
+}
 
+// ReadContext performs one bounded poll (100ms) and returns nil, nil on
+// timeout or when ctx is canceled. It lets the lifecycle runner stop within
+// the shutdown budget instead of blocking forever in ReadMessage(-1).
+func (c *Consumer) ReadContext(ctx context.Context) (*DecodedMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	msg, err := c.c.ReadMessage(100)
+	if err != nil {
+		var ke ck.Error
+		if errors.As(err, &ke) && ke.Code() == ck.ErrTimedOut {
+			return nil, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	return c.decode(msg)
+}
+
+// decode converts a confluent message into a pooled DecodedMessage.
+func (c *Consumer) decode(msg *ck.Message) (*DecodedMessage, error) {
 	dm := decodedMsgPool.Get().(*DecodedMessage)
 	dm.Topic = *msg.TopicPartition.Topic
 	dm.Partition = int(msg.TopicPartition.Partition)
@@ -190,6 +240,30 @@ func (c *Consumer) CommitBatch(dms []*DecodedMessage) error {
 	_, err := c.c.CommitOffsets(tps)
 	if err != nil {
 		return fmt.Errorf("commit batch failed: %w", err)
+	}
+	return nil
+}
+
+// CommitCoordinates commits the given NEXT offsets (offset+1 semantics) for
+// partitions of this consumer's topic in one RPC. It is used by the lifecycle
+// Source adapter after the durable runtime batch has committed.
+func (c *Consumer) CommitCoordinates(nextByPartition map[int]int64) error {
+	if len(nextByPartition) == 0 {
+		return nil
+	}
+	tps := make([]ck.TopicPartition, 0, len(nextByPartition))
+	for p, next := range nextByPartition {
+		if p > maxInt32 {
+			return fmt.Errorf("partition %d exceeds int32 limit", p)
+		}
+		tps = append(tps, ck.TopicPartition{
+			Topic:     &c.topic,
+			Partition: int32(p), //nolint:gosec // Bounded by the maxInt32 check above
+			Offset:    ck.Offset(next),
+		})
+	}
+	if _, err := c.c.CommitOffsets(tps); err != nil {
+		return fmt.Errorf("commit coordinates failed: %w", err)
 	}
 	return nil
 }

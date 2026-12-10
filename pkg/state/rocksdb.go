@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	// -------------------------------------------------------------------------
@@ -55,6 +56,25 @@ type RocksDBState struct {
 	basePath   string
 	name       string
 	cfg        config.AppConfig
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// BasePath returns the on-disk directory owned by this state instance.
+func (r *RocksDBState) BasePath() string { return r.basePath }
+
+// Close flushes and closes the underlying Badger database exactly once. It is
+// safe to call concurrently and repeatedly; the first call wins. Closing is
+// required on Windows so the value-log files are released before test temp
+// directories are removed and before the process exits.
+func (r *RocksDBState) Close() error {
+	r.closeOnce.Do(func() {
+		if r.db != nil {
+			r.closeErr = r.db.Close()
+		}
+	})
+	return r.closeErr
 }
 
 // storedValue remains to preserve disk-format compatibility for pre-existing
@@ -215,7 +235,11 @@ func (r *RocksDBState) CreateCheckpointIfEnabled() error {
 		return nil
 	}
 
-	cpPath := filepath.Join(r.basePath, "checkpoint")
+	// Stage the copy as a SIBLING of the Badger directory. Staging inside
+	// r.basePath (the previous layout, r.basePath/checkpoint) made the
+	// filepath.Walk descend into the destination while copying, recursively
+	// duplicating the checkpoint and eventually exhausting disk/path limits.
+	cpPath := r.basePath + ".checkpoint-stage"
 	_ = os.RemoveAll(cpPath)
 	if err := copyDir(r.basePath, cpPath); err != nil {
 		return err
@@ -357,7 +381,9 @@ func tarGz(source, target string) error {
 
 // copyDir recursively copies the directory tree from src to dst,
 // skipping any files or directories whose names start with "._"
-// or are exactly ".DS_Store".
+// or are exactly ".DS_Store", and the Badger LOCK file (held open by the
+// live database with exclusive sharing on Windows; copying it is useless
+// anyway).
 func copyDir(src, dst string) error {
 	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -370,6 +396,10 @@ func copyDir(src, dst string) error {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !info.IsDir() && strings.EqualFold(name, "LOCK") {
+			// Badger lock file is locked by the open DB on Windows.
 			return nil
 		}
 

@@ -3,6 +3,7 @@ package state
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -30,7 +31,7 @@ func TestRocksDBStateManager(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create RocksDBState: %v", err)
 	}
-	// Note: RocksDBState uses BadgerDB which is closed automatically
+	t.Cleanup(func() { _ = sm.Close() })
 
 	// Test basic put/get operations
 	t.Run("BasicOperations", func(t *testing.T) {
@@ -149,7 +150,7 @@ func TestRocksDBStateTTL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create RocksDBState: %v", err)
 	}
-	// Note: RocksDBState uses BadgerDB which is closed automatically
+	t.Cleanup(func() { _ = sm.Close() })
 
 	// Test TTL enforcement
 	t.Run("TTLEnforcement", func(t *testing.T) {
@@ -197,10 +198,11 @@ func TestRocksDBStateCheckpointing(t *testing.T) {
 	cfg := createBasicCheckpointConfig(t)
 	ttlByTopic := createTestTTLConfig()
 
-	_, err := NewRocksDBState("checkpoint_test", &cfg, ttlByTopic)
+	sm, err := NewRocksDBState("checkpoint_test", &cfg, ttlByTopic)
 	if err != nil {
 		t.Fatalf("Failed to create RocksDBState: %v", err)
 	}
+	t.Cleanup(func() { _ = sm.Close() })
 }
 
 func TestCheckpointCreation(t *testing.T) {
@@ -329,6 +331,7 @@ func createStateManager(t *testing.T, name string, cfg *config.AppConfig, ttlByT
 	if err != nil {
 		t.Fatalf("Failed to create state manager: %v", err)
 	}
+	t.Cleanup(func() { _ = stateManager.Close() })
 	return stateManager
 }
 
@@ -424,8 +427,17 @@ func simulateRestoreAndVerify(t *testing.T, stateManager *RocksDBState) {
 func TestRocksDBStateError(t *testing.T) {
 	// Test error cases
 	t.Run("InvalidPath", func(t *testing.T) {
+		tempDir := t.TempDir()
+		// Place a regular file where a parent directory is expected; opening
+		// a DB under "<file>/sub" fails with ENOTDIR on every platform
+		// (unlike a Unix-style "/invalid/..." path, which an admin user on
+		// Windows can create on the current drive).
+		blocker := filepath.Join(tempDir, "not-a-directory")
+		if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+			t.Fatalf("create blocker file: %v", err)
+		}
 		cfg := config.AppConfig{}
-		cfg.State.RocksDB.Path = "/invalid/path/that/does/not/exist"
+		cfg.State.RocksDB.Path = filepath.Join(blocker, "db")
 
 		_, err := NewRocksDBState("error_test", &cfg, nil)
 		if err == nil {
@@ -440,11 +452,13 @@ func TestRocksDBStateError(t *testing.T) {
 		cfg := config.AppConfig{}
 		cfg.State.RocksDB.Path = dbPath
 
-		_, err := NewRocksDBState("nil_ttl_test", &cfg, nil)
+		sm, err := NewRocksDBState("nil_ttl_test", &cfg, nil)
 		if err != nil {
 			t.Errorf("Should handle nil TTL map gracefully: %v", err)
 		}
-		// Note: RocksDBState uses BadgerDB which is closed automatically
+		if sm != nil {
+			t.Cleanup(func() { _ = sm.Close() })
+		}
 	})
 }
 
@@ -463,7 +477,7 @@ func TestRocksDBStateConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create RocksDBState: %v", err)
 	}
-	// Note: RocksDBState uses BadgerDB which is closed automatically
+	t.Cleanup(func() { _ = sm.Close() })
 
 	// Test concurrent operations
 	t.Run("ConcurrentPuts", func(t *testing.T) {

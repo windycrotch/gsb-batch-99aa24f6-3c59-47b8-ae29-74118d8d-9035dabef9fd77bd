@@ -173,6 +173,39 @@ Choose between completeness and latency:
 - **Immediate mode**: Emit as soon as any data is available
 - **Fine-grained TTL**: Per-topic expiration with dimension tables that never expire
 
+## 🛡️ Crash-Consistent Joins & Graceful Shutdown
+
+The two-topic user-key window join keeps **offset commit, join-state
+persistence and downstream publication** in one lifecycle via the
+transport-independent `pkg/join` runtime:
+
+- Each batch is applied to a sharded join state machine, then one CRC-framed
+  WAL commit atomically records the per-partition checkpoint, join entries
+  and the output ledger (`fsync` before publish/commit).
+- Input coordinates `(topic, partition, offset)` are de-duplicated exactly, so
+  duplicate delivery never produces a second output; result ids are
+  deterministic pairs of input coordinates for idempotent replay.
+- After a hard kill, WAL replay rebuilds join state and checkpoints; unacked
+  outputs are re-published. Persisted join keys re-produce within seconds
+  (acceptance budget 30 s).
+- On `SIGINT`/`SIGTERM` the `/healthz` probe flips to `503` first, new events
+  stop, the outbox drains and resources close within a 5 s budget (watchdog
+  enforced).
+
+Verify everything **without a Kafka cluster**:
+
+```bash
+bash scripts/verify.sh          # build + race tests + selftest + 50k benchmark
+go run ./cmd/acceptance selftest
+go run ./cmd/acceptance bench   # P95/P99 + memory ratio -> artifacts/acceptance-bench.json
+```
+
+Measured on the 50k-event / ~50%-hit local stress: event-processing P95 ≈ 5 µs
+(budget 2 ms), P99 ≈ 10 µs (budget 5 ms), resident-heap ratio vs a faithful
+baseline ≈ 1.08 (budget +20%). See [`docs/consistency.md`](docs/consistency.md)
+for the protocol, the root-cause analysis of the original failures and the
+Kafka/Windows wiring notes.
+
 ## 🚀 Get Started in 2 Minutes
 
 ### Option 1: Docker (Recommended)

@@ -933,6 +933,7 @@ func createMockStateManager(t *testing.T, tempDir string) *state.RocksDBState {
 	if err != nil {
 		t.Fatalf("Failed to create mock state manager: %v", err)
 	}
+	t.Cleanup(func() { _ = stateManager.Close() })
 	return stateManager
 }
 
@@ -950,6 +951,7 @@ func createMockDuckEngine(t *testing.T, tempDir string) *duck.DBEngine {
 	if err != nil {
 		t.Fatalf("Failed to create mock DuckDB engine: %v", err)
 	}
+	t.Cleanup(func() { _ = engine.Cleanup() })
 	return engine
 }
 

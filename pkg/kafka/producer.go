@@ -105,10 +105,31 @@ func (p *Producer) Publish(
 	return nil
 }
 
+// Available reports whether the underlying writer was constructed. It lets
+// callers (and the engine facade) distinguish a real producer from the zero
+// value used by unit tests without touching the nil writer.
+func (p *Producer) Available() bool {
+	return p != nil && p.writer != nil
+}
+
 // PublishBatch serializes every record, builds the kafka.Message slice with
-// minimal allocations and writes the batch with a context that can be
-// canceled by the caller.
+// minimal allocations and writes the batch with a default timeout context.
 func (p *Producer) PublishBatch(
+	topic string,
+	records []map[string]any,
+	keyField string,
+) error {
+	ctx, cancel := context.WithTimeout(p.ctx, batchTimeoutSecs*time.Second)
+	defer cancel()
+	return p.PublishBatchCtx(ctx, topic, records, keyField)
+}
+
+// PublishBatchCtx is the context-aware form of PublishBatch. The lifecycle
+// runtime passes a shutdown-bounded context so a stalled broker cannot blow the
+// 5s termination budget; durable outbox state retries any unacknowledged
+// result after restart.
+func (p *Producer) PublishBatchCtx(
+	ctx context.Context,
 	topic string,
 	records []map[string]any,
 	keyField string,
@@ -164,9 +185,9 @@ func (p *Producer) PublishBatch(
 	}
 
 	//------------------- write batch --------------------------------//
-	ctx, cancel := context.WithTimeout(p.ctx, batchTimeoutSecs*time.Second)
-	defer cancel()
-
+	if len(msgs) == 0 {
+		return nil
+	}
 	return p.writer.WriteMessages(ctx, msgs...)
 }
 

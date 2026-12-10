@@ -73,3 +73,7 @@ coverage.out
 # Lock files
 *.lock
 
+
+# Local runtime state and verification artifacts
+.state/
+artifacts/
