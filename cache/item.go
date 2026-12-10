@@ -45,6 +45,7 @@ type Item struct {
 	object          *sourceObject
 	downloaders     *scheduler.Downloaders
 	loaded          bool
+	metaSaved       bool
 	opens           int
 	graceTimer      *time.Timer
 	closing         chan struct{}
@@ -140,8 +141,14 @@ func (item *Item) openLocked(origin source.Object, meta source.Metadata) error {
 	item.info.Fingerprint = fingerprint
 	item.info.ATime = time.Now()
 	item.createDownloadersLocked()
-	if err := item.saveLocked(); err != nil {
-		return err
+	// Repeated opens of an already persisted, unchanged representation do not
+	// need a synchronous metadata write (range metadata is persisted by
+	// close/reset). Skipping it keeps concurrent Open calls from serializing
+	// on metadata fsync/rename, which matters for a burst of range reads.
+	if !item.metaSaved {
+		if err := item.saveLocked(); err != nil {
+			return err
+		}
 	}
 	item.opens++
 	return nil
@@ -161,8 +168,8 @@ func (item *Item) loadLocked() error {
 	var info itemInfo
 	if err := json.NewDecoder(in).Decode(&info); err != nil {
 		// A corrupt metadata file must never make sparse bytes trusted.
-		_ = os.Remove(item.metaPath)
-		_ = os.Remove(item.dataPath)
+		_ = removeFileRetry(item.metaPath)
+		_ = removeFileRetry(item.dataPath)
 		item.info = itemInfo{Key: item.key, ATime: time.Now()}
 		return nil
 	}
@@ -170,6 +177,7 @@ func (item *Item) loadLocked() error {
 		return fmt.Errorf("metadata key %q does not match %q", info.Key, item.key)
 	}
 	item.info = info
+	item.metaSaved = true
 	return nil
 }
 
@@ -209,6 +217,7 @@ func (item *Item) saveLocked() error {
 		return fmt.Errorf("cache: replace metadata: %w", err)
 	}
 	ok = true
+	item.metaSaved = true
 	return nil
 }
 
@@ -234,6 +243,7 @@ func (item *Item) resetLocked() error {
 	}
 	item.info = itemInfo{Key: item.key, ATime: time.Now()}
 	item.object = nil
+	item.metaSaved = false
 	return nil
 }
 
@@ -260,6 +270,7 @@ func (item *Item) resetForSpace() (removed bool, spaceFreed int64, err error) {
 		_ = os.Remove(item.metaPath)
 		item.info = itemInfo{}
 		item.loaded = false
+		item.metaSaved = false
 		item.object = nil
 		return true, spaceFreed, nil
 	}
@@ -303,6 +314,7 @@ func (item *Item) resetForSpace() (removed bool, spaceFreed int64, err error) {
 	_ = os.Remove(item.dataPath)
 	_ = os.Remove(item.metaPath)
 	item.info.Rs = nil
+	item.metaSaved = false
 
 	if err = os.MkdirAll(filepath.Dir(item.dataPath), 0o700); err != nil {
 		finishReset(!ioerrors.IsNoSpace(err))
@@ -353,6 +365,11 @@ func (item *Item) release() error {
 		return nil
 	}
 	if item.c.opt.HandleCaching > 0 {
+		// Persist the accumulated range metadata immediately so the fragments
+		// survive a restart or a prompt cache reopen; the file handle and
+		// scheduler stay alive for the handle-caching grace window and are
+		// torn down (and saved again) when it expires.
+		_ = item.saveLocked()
 		item.graceTimer = time.AfterFunc(item.c.opt.HandleCaching, item.closeAfterGrace)
 		return nil
 	}
@@ -417,6 +434,15 @@ func (item *Item) readAt(ctx context.Context, b []byte, off int64) (n int, err e
 		item.postAccess()
 		if err == nil || errors.Is(err, io.EOF) {
 			break
+		}
+		// A quota reset or teardown closed the coordinator this read was
+		// waiting on. The reset replaces ranges/state and broadcasts when it
+		// finishes; preAccess on the next attempt waits for beingReset to
+		// clear, so retry against the fresh coordinator instead of returning
+		// a spurious error or reading zero-filled holes.
+		if errors.Is(err, scheduler.ErrDownloadersClosed) {
+			time.Sleep(time.Duration(1<<uint(retries)) * time.Millisecond)
+			continue
 		}
 		if !ioerrors.IsNoSpace(err) && err.Error() != "no space left on device" {
 			break
@@ -542,8 +568,10 @@ type Reader struct {
 	item *Item
 	meta source.Metadata
 
-	mu  sync.Mutex
-	off int64
+	mu        sync.Mutex
+	off       int64
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Read implements io.Reader using a per-reader offset starting at zero.
@@ -577,10 +605,14 @@ func (r *Reader) Size() int64 { return r.meta.Size }
 // Metadata returns the source metadata observed when this reader was opened.
 func (r *Reader) Metadata() source.Metadata { return r.meta }
 
-// Close releases this reader. The underlying file handle may remain alive for
-// Options.HandleCaching.
+// Close releases this reader. It is idempotent: repeated calls return the
+// result of the first release and never decrement the item open accounting
+// twice. The underlying file handle may remain alive for Options.HandleCaching.
 func (r *Reader) Close() error {
-	return r.item.release()
+	r.closeOnce.Do(func() {
+		r.closeErr = r.item.release()
+	})
+	return r.closeErr
 }
 
 var _ io.ReaderAt = (*Reader)(nil)

@@ -574,8 +574,13 @@ func TestHandleCachingDisabledClosesImmediately(t *testing.T) {
 	if alive {
 		t.Fatal("disabled handle caching left file, scheduler, or timer alive")
 	}
-	if err := r.Close(); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("second Close = %v, want os.ErrClosed", err)
+	// Closing a reader is idempotent: repeated Close returns nil and must not
+	// release the item open accounting twice (task boundary A7).
+	if err := r.Close(); err != nil {
+		t.Fatalf("second Close = %v, want nil (idempotent)", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("third Close = %v, want nil (idempotent)", err)
 	}
 }
 

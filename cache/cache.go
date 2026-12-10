@@ -113,7 +113,12 @@ func (c *Cache) loadExisting() error {
 			return nil
 		}
 		if filepath.Ext(metaPath) != ".json" {
-			return os.Remove(metaPath)
+			// Stray temp metadata (e.g. ".meta-*" left by an interrupted
+			// atomic replace) is never loaded. Removal may transiently fail on
+			// Windows when an indexer or antivirus still holds the freshly
+			// created file; retry so startup is not blocked and the next
+			// cleaning pass reclaims it.
+			return removeFileRetry(metaPath)
 		}
 		metaPaths = append(metaPaths, metaPath)
 		return nil
@@ -142,7 +147,7 @@ func (c *Cache) loadExisting() error {
 		if _, ok := knownData[dataPath]; ok {
 			return nil
 		}
-		return os.Remove(dataPath)
+		return removeFileRetry(dataPath)
 	})
 }
 
@@ -156,7 +161,7 @@ func (c *Cache) loadExistingMeta(metaPath string) (string, error) {
 	}
 	var info itemInfo
 	if err := json.Unmarshal(encoded, &info); err != nil || info.Key == "" || info.Size < 0 {
-		return "", os.Remove(metaPath)
+		return "", removeFileRetry(metaPath)
 	}
 
 	relMeta, err := filepath.Rel(c.meta, metaPath)
@@ -166,16 +171,16 @@ func (c *Cache) loadExistingMeta(metaPath string) (string, error) {
 	actualDataPath := filepath.Join(c.data, relMeta[:len(relMeta)-len(".json")])
 	stat, err := os.Stat(actualDataPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", os.Remove(metaPath)
+		return "", removeFileRetry(metaPath)
 	}
 	if err != nil {
 		return "", err
 	}
 	if !stat.Mode().IsRegular() || stat.Size() != info.Size {
-		if err := os.Remove(metaPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeFileRetry(metaPath); err != nil {
 			return "", err
 		}
-		if err := os.Remove(actualDataPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeFileRetry(actualDataPath); err != nil {
 			return "", err
 		}
 		return "", nil
@@ -221,6 +226,7 @@ func (c *Cache) loadExistingMeta(metaPath string) (string, error) {
 	item := newItem(c, info.Key)
 	item.info = info
 	item.loaded = true
+	item.metaSaved = true
 	c.items[info.Key] = item
 	return actualDataPath, nil
 }
@@ -381,13 +387,23 @@ func (c *Cache) retryFailedResets() {
 
 	for _, retry := range retries {
 		removed, _, err := retry.item.resetForSpace()
+		retry.item.mu.Lock()
+		stuck := retry.item.beingReset
+		retry.item.mu.Unlock()
 		c.mu.Lock()
 		if removed && c.items[retry.key] == retry.item {
 			delete(c.items, retry.key)
 		}
-		if err == nil || !ioerrors.IsNoSpace(err) {
+		// A reset that still leaves beingReset set (e.g. a repeated ENOSPC
+		// abort) is not complete even when the skip path returned nil; keep
+		// the record so a later cleaning pass retries and the item can never
+		// stick forever.
+		if err == nil && !stuck {
 			delete(c.failedResets, retry.key)
 		} else {
+			if err == nil {
+				err = fmt.Errorf("cache: reset of %q is still pending", retry.key)
+			}
 			c.failedResets[retry.key] = err
 		}
 		c.mu.Unlock()
@@ -579,4 +595,21 @@ func shardedPath(root, name string, depth int) string {
 	}
 	parts = append(parts, name)
 	return filepath.Join(parts...)
+}
+
+// removeFileRetry removes path with bounded retries for transient sharing
+// failures. On Windows a freshly created metadata temp file can briefly be
+// held by an indexer or antivirus scanner, and deleting an open file fails
+// with a sharing violation. Treating those as fatal would make cache startup
+// fail even though the file is stale; retrying lets the cleanup converge.
+func removeFileRetry(path string) error {
+	var err error
+	for attempt := 0; attempt < 10; attempt++ {
+		err = os.Remove(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
+	}
+	return err
 }
