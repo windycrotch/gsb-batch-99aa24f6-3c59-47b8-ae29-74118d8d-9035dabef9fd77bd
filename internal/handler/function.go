@@ -155,7 +155,16 @@ func HandleFunction(pool *tenant.PoolManager) http.HandlerFunc {
 
 		err = pipeline.Execute(execCtx, matchedFunc.Steps, pCtx, deps)
 		if errors.Is(err, pipeline.ErrResponseSent) {
-			return // Response already written by the response step
+			return // Response already written by the response/settlement step
+		}
+		if errors.Is(err, pipeline.ErrSettlementInProgress) {
+			// Another request is advancing the same order. The client retries
+			// and then replays the winner's result or takes over after failure.
+			w.Header().Set("Retry-After", "1")
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error": "settlement in progress; retry the same request",
+			})
+			return
 		}
 		var fail *pipeline.FailError
 		if errors.As(err, &fail) {

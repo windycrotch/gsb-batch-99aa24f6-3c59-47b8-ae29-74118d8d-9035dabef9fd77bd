@@ -158,4 +158,45 @@ type FunctionStep struct {
 	QueryParams StringMap `json:"query,omitempty"`
 	Body        StringMap `json:"body,omitempty"`
 	BodyRaw     string    `json:"body_raw,omitempty"` // raw templated request body (nested JSON ok); takes precedence over Body
+	// Timeout bounds one HTTP attempt in whole seconds (0 = the default:
+	// 10s for a plain step, 2s inside a settlement). Retries is how many
+	// additional attempts a transient failure (timeout, connection error,
+	// 5xx, 429) gets; at most 3. RetryDelay is the base backoff in seconds
+	// (default 0.25s; it doubles between attempts).
+	Timeout    any `json:"timeout,omitempty"`
+	Retries    any `json:"retries,omitempty"`
+	RetryDelay any `json:"retry_delay,omitempty"`
+	// IdempotencyKey is sent as the Idempotency-Key header so a provider
+	// applies one logical call once however often the step retries it. A
+	// non-GET without a key is never retried (a timeout retry could submit
+	// the charge twice); inside a settlement the key is minted, recorded and
+	// reused automatically.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+
+	// settlement: an idempotent, single-flight, recoverable block keyed by
+	// Key (typically {{request.order_id}}). At most one attempt advances the
+	// key at a time; concurrent callers wait and replay the winner's result or
+	// take over after a failure/expired lease.
+	Key string `json:"key,omitempty"`
+	// Lease (whole seconds, default 30) bounds one attempt and lets a later
+	// request take over when its owner stopped without releasing the key.
+	// Wait (default 5) is how long a concurrent request polls for the owner
+	// before answering "settlement in progress" (HTTP 503). Deadline (0 =
+	// none) bounds the whole attempt body in seconds.
+	Lease    any `json:"lease,omitempty"`
+	Wait     any `json:"wait,omitempty"`
+	Deadline any `json:"deadline,omitempty"`
+	// The attempt body is the existing "steps" list (SubSteps): external
+	// calls and reads only. It must not write tables, send email or write an
+	// HTTP response, because a failure here leaves the database untouched.
+	// Commit steps apply every database write (stock deduction, order status,
+	// settlement record) in ONE transaction together with the stored result,
+	// so order/stock and the replayable outcome commit atomically.
+	Commit []FunctionStep `json:"commit,omitempty"`
+	// After steps run once the commit succeeded (e.g. receipts/webhooks);
+	// their failure is swallowed because the settlement is already durable.
+	After []FunctionStep `json:"after,omitempty"`
+	// Result is the response body every caller replays on success; templates
+	// resolve against the attempt's variables (e.g. {{charge.id}}).
+	Result map[string]any `json:"result,omitempty"`
 }

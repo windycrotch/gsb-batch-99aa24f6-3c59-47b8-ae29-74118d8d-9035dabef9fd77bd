@@ -601,6 +601,61 @@ Runs a `PRIVATE` function later, in the background, without making the request w
 
 The response is stored under `assign`: a JSON object response as itself plus `__status` (so `{{charge.id}}`, `{{charge.__status}}`); any other body (array, text) under `__body` next to `__status`.
 
+Resilience fields (all optional; seconds are whole numbers or `{{template}}`):
+
+- `timeout`: per-attempt timeout in seconds (default 10 outside a settlement, 2 inside one). A slow endpoint fails the attempt instead of holding the request until the function's 30s deadline.
+- `retries`: extra attempts for transient failures (timeout, connection reset, HTTP 5xx, 429), at most 3 (default 0 outside a settlement, 2 inside one — three attempts total). Backoff starts at `retry_delay` (default 0.25s; 0.1s inside a settlement) and doubles.
+- `retry_delay`: base backoff in seconds.
+- `idempotency_key`: sent as the `Idempotency-Key` header. A non-GET call without a key is never retried, because a retry after an ambiguous timeout could submit the same charge twice. Inside a `settlement` step the key is minted once per logical call, persisted in the settlement ledger before the request leaves, and reused by retries and takeovers.
+
+Every attempt closes its response body, so a timed-out call releases its connection.
+
+### settlement
+
+An idempotent, single-flight, recoverable block for one business key (usually an order id):
+
+```json
+{
+  "type": "settlement",
+  "key": "{{request.order_id}}",
+  "lease": 30,
+  "wait": 5,
+  "deadline": 10,
+  "status_code": 200,
+  "result": { "ok": true, "order": "{{request.order_id}}", "charge": "{{charge.id}}" },
+  "steps": [
+    { "type": "db.select", "table": "products", "where": { "id": "{{request.product_id}}" }, "single": true, "assign": "product" },
+    { "type": "if", "condition": "{{product.stock}} < {{request.qty}}", "then": [
+      { "type": "fail", "status_code": 409, "message": "out of stock" }
+    ] },
+    { "type": "http.request", "url": "https://pay.example.com/charge", "method": "POST",
+      "body": { "order": "{{request.order_id}}", "amount": "{{request.qty}}" }, "assign": "charge" },
+    { "type": "transform.math", "expression": "{{product.stock}} - {{request.qty}}", "assign": "left" }
+  ],
+  "commit": [
+    { "type": "db.update", "table": "orders", "where": { "id": "{{request.order_id}}" },
+      "data": { "status": "settled", "charge_id": "{{charge.id}}" } },
+    { "type": "db.update", "table": "products", "where": { "id": "{{request.product_id}}" },
+      "data": { "stock": "{{left}}" } },
+    { "type": "db.insert", "table": "settlement_records",
+      "data": { "id": "rec-{{request.order_id}}", "order_id": "{{request.order_id}}", "charge_id": "{{charge.id}}" } }
+  ],
+  "after": [
+    { "type": "email.send", "mode": "raw", "to": ["buyer@example.com"], "subject": "Receipt",
+      "text": "Order {{request.order_id}} paid as {{charge.id}}" }
+  ]
+}
+```
+
+Protocol and guarantees (the coordination state lives in the tenant's `_supacraft_settlements` ledger table):
+
+- **One advance at a time per key.** Ownership is a compare-and-set lease in the ledger (with a background lease renewal). Concurrent requests for the same key either poll and replay the winner's stored `result`, or — when the owner failed, was cancelled, or its lease expired — take over. A request that cannot wait out the owner gets HTTP 503 `settlement in progress; retry the same request` (`Retry-After: 1`).
+- **Success replays.** Once a key is `succeeded`, every later submission returns the stored `result` (the `result` template resolved at commit time) without running the body again: a client timeout retry never deducts stock or charges twice.
+- **Failure/cancel leaves no half update.** The `steps` body may only read and call external services — database writes, `email.send` and `response` are rejected there at validation and runtime. All business writes are in `commit`, which runs in one SQLite transaction together with the ledger's success row; any commit error rolls every write back and releases the key. A cancelled request (client disconnect) releases the lease with a detached write, so the order is never stuck in an intermediate state and a retry can advance it.
+- **External payments are recovered, not repeated.** The body's `http.request` gets a stable `Idempotency-Key`; the key and the provider's answer are durably recorded in the ledger `progress` before/after the call. A takeover or retry reuses a recorded answer, or re-sends the same key so an idempotent provider returns the original payment. Three consecutive gateway timeouts exhaust the bounded attempts (default 3 × 2s with backoff, or explicit `timeout`/`retries`) and the settlement fails fast, releasing the HTTP connection and any transaction.
+- `lease` (default 30s, max 600) bounds one attempt and lets a crashed owner be taken over; `wait` (default 5s) bounds how long a late request polls; `deadline` (optional) bounds the whole body. `after` steps run only after the commit succeeds and their failures are swallowed (receipts must not undo a settled order).
+- The HTTP entry wraps every function in a 30s deadline; settlement-internal budgets are far tighter so payment slowness cannot drag the API to tens of seconds.
+
 ### email.send (raw mode)
 ```json
 {

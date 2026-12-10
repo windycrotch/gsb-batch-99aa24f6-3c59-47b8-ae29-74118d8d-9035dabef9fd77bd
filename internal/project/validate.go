@@ -62,7 +62,8 @@ var (
 	stepTypes     = setOf("db.select", "db.aggregate", "db.insert", "db.update", "db.delete", "if", "foreach",
 		"transaction", "try", "fail",
 		"set_variable", "transform.sum", "transform.count", "transform.map", "transform.filter",
-		"transform.math", "transform.datetime", "response", "function.call", "job.enqueue", "http.request", "email.send")
+		"transform.math", "transform.datetime", "response", "function.call", "job.enqueue", "http.request", "email.send",
+		"settlement")
 	storageDrivers = setOf("local", "s3", "ftp", "sftp", "gcs", "azure")
 )
 
@@ -687,6 +688,9 @@ func (v *validator) input(path string, input map[string]any) {
 // stepScope is where a list of steps runs.
 type stepScope struct {
 	inCron, inTx bool
+	// inSettlement marks a settlement's attempt body: only reads and external
+	// calls are allowed there; database writes belong to commit steps.
+	inSettlement bool
 }
 
 func (v *validator) cronjobs(jobs map[string]any) {
@@ -733,6 +737,21 @@ func (v *validator) steps(path string, steps []any, scope stepScope) {
 		}
 		if scope.inTx && !pipeline.StepAllowedInTransaction(typ) {
 			v.errorf(p, "%s is not allowed inside a transaction (it can't be rolled back); move it after the transaction step", typ)
+		}
+		if typ == "settlement" && scope.inTx {
+			v.errorf(p, "settlement cannot run inside a transaction step; it opens its own transaction for the commit")
+		}
+		if scope.inSettlement {
+			switch typ {
+			case "settlement":
+				v.errorf(p, "settlement cannot be nested inside another settlement")
+			case "db.insert", "db.update", "db.delete", "transaction":
+				v.errorf(p, "%s is not allowed in a settlement's attempt body: a failure could not undo it. Do the writes in \"commit\" steps, which run in one transaction with the stored result", typ)
+			case "email.send":
+				v.errorf(p, "email.send is not allowed in a settlement's attempt body; send it from the \"after\" steps once the commit succeeded")
+			case "response":
+				v.errorf(p, "response is not allowed in a settlement's attempt body; set the settlement step's \"result\" instead, which every caller replays")
+			}
 		}
 		if a := str("assign"); a != "" && !assignRe.MatchString(a) {
 			v.errorf(p+".assign", "%q is not a valid variable name", a)
@@ -856,6 +875,68 @@ func (v *validator) steps(path string, steps []any, scope stepScope) {
 			}
 		case "http.request":
 			require("url")
+			for _, f := range []string{"timeout", "retry_delay"} {
+				if raw, set := sm[f]; set && raw != nil {
+					if n, isNum := raw.(float64); isNum {
+						if n < 0 || n != float64(int(n)) || n > 3600 {
+							v.errorf(p+"."+f, "must be whole seconds from 0 to 3600")
+						}
+					} else if s, isStr := raw.(string); !isStr || !strings.Contains(s, "{{") {
+						v.errorf(p+"."+f, "must be a number of seconds or a {{template}}")
+					}
+				}
+			}
+			if r, set := sm["retries"]; set && r != nil {
+				if n, isNum := r.(float64); isNum {
+					if n < 0 || n != float64(int(n)) {
+						v.errorf(p+".retries", "must be a whole number of retries")
+					} else if n > 3 {
+						v.errorf(p+".retries", "must be at most 3")
+					}
+				} else if s, isStr := r.(string); !isStr || !strings.Contains(s, "{{") {
+					v.errorf(p+".retries", "must be a number or a {{template}}")
+				}
+			}
+			if k, set := sm["idempotency_key"]; set && k != nil {
+				if s, isStr := k.(string); !isStr || s == "" {
+					v.errorf(p+".idempotency_key", "must be a non-empty string (a value or a {{template}})")
+				}
+			}
+			if !scope.inSettlement && !strings.EqualFold(str("method"), "GET") && sm["idempotency_key"] == nil {
+				if _, set := sm["retries"]; set {
+					v.warnf(p+".retries", "retrying a non-GET http.request without \"idempotency_key\" can submit the call twice; the provider must support Idempotency-Key (inside a settlement the key is minted and remembered for you)")
+				}
+			}
+		case "settlement":
+			require("key")
+			if k := str("key"); k == "" {
+				v.errorf(p+".key", "must be a non-empty settlement key (usually {{request.order_id}} so retries share it)")
+			}
+			for _, f := range []string{"lease", "wait", "deadline"} {
+				if raw, set := sm[f]; set && raw != nil {
+					if n, isNum := raw.(float64); isNum {
+						if n <= 0 {
+							v.errorf(p+"."+f, "must be a positive number of seconds")
+						} else if n > 600 {
+							v.errorf(p+"."+f, "must be at most 600 seconds")
+						}
+					} else if s, isStr := raw.(string); !isStr || !strings.Contains(s, "{{") {
+						v.errorf(p+"."+f, "must be a number of seconds or a {{template}}")
+					}
+				}
+			}
+			if code, ok := sm["status_code"].(float64); ok && (code < 200 || code > 599) {
+				v.errorf(p+".status_code", "must be between 200 and 599")
+			}
+			if len(asSlice(sm["commit"])) == 0 && len(asSlice(sm["steps"])) > 0 {
+				v.warnf(p+".commit", "a settlement without commit steps settles nothing in the database; put the order/stock writes in \"commit\"")
+			}
+			// Attempt body: reads and external calls only.
+			v.steps(p+".steps", asSlice(sm["steps"]), stepScope{inCron: inCron, inSettlement: true})
+			// Commit steps run in one transaction with the stored result, so
+			// the ordinary transaction rules apply to them.
+			v.steps(p+".commit", asSlice(sm["commit"]), stepScope{inCron: inCron, inTx: true})
+			v.steps(p+".after", asSlice(sm["after"]), stepScope{inCron: inCron})
 		case "email.send":
 			if len(asSlice(sm["to"])) == 0 {
 				v.errorf(p+".to", "email.send requires at least one recipient")

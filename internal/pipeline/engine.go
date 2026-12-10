@@ -41,6 +41,19 @@ type StepDeps struct {
 	// (function.call). When ResponseWriter is nil, the response step stores
 	// its data here instead of writing HTTP.
 	CapturedResponse map[string]any
+
+	// Settlement is set while a settlement's attempt body runs. Its steps use
+	// it to reuse external side effects (idempotency keys, provider answers)
+	// a previous attempt already committed instead of repeating them.
+	Settlement *SettlementRun
+	// StepIndex is the index of the step executing inside its list; a
+	// settlement names per-step progress records by it (or the step assign
+	// name) so the same http.request reuses its key across attempts even
+	// through if/foreach wrappers.
+	StepIndex int
+	// StepPrefix namespaces StepIndex inside a function.call, whose steps
+	// start again at 0.
+	StepPrefix string
 }
 
 // Execute runs a pipeline function's steps sequentially.
@@ -50,7 +63,13 @@ func Execute(ctx context.Context, steps []tenant.FunctionStep, pCtx *PipelineCon
 			return fmt.Errorf("pipeline timed out at step %d", i)
 		}
 
+		// Remember the index for steps that name things by position (a
+		// settlement's per-call ledger records). Nested lists track their own
+		// index and restore this one when they return.
+		prevIndex := deps.StepIndex
+		deps.StepIndex = i
 		err := executeStep(ctx, &step, pCtx, deps)
+		deps.StepIndex = prevIndex
 		if errors.Is(err, ErrResponseSent) {
 			return ErrResponseSent
 		}
@@ -64,6 +83,23 @@ func Execute(ctx context.Context, steps []tenant.FunctionStep, pCtx *PipelineCon
 func executeStep(ctx context.Context, step *tenant.FunctionStep, pCtx *PipelineContext, deps *StepDeps) error {
 	if deps.InTransaction && !StepAllowedInTransaction(step.Type) {
 		return fmt.Errorf("%s is not allowed inside a transaction; move it after the transaction step", step.Type)
+	}
+	// A settlement's attempt body must leave the database as it was if it
+	// fails: its writes belong to the commit steps, which run in one
+	// transaction with the stored result. Validation rejects these shapes;
+	// this is the runtime guard for configs that reached the engine another
+	// way.
+	if deps.Settlement != nil && !deps.InTransaction {
+		switch step.Type {
+		case "settlement":
+			return fmt.Errorf("settlement cannot be nested inside a settlement attempt")
+		case "db.insert", "db.update", "db.delete", "transaction":
+			return fmt.Errorf("%s is not allowed in a settlement's attempt body; put the write in the settlement's commit steps", step.Type)
+		case "email.send":
+			return fmt.Errorf("email.send is not allowed in a settlement's attempt body; send it from the after steps")
+		case "response":
+			return fmt.Errorf("response is not allowed in a settlement's attempt body; set the settlement step's result instead")
+		}
 	}
 	switch step.Type {
 	case "db.select":
@@ -106,6 +142,8 @@ func executeStep(ctx context.Context, step *tenant.FunctionStep, pCtx *PipelineC
 		return ExecuteFunctionCall(ctx, step, pCtx, deps)
 	case "job.enqueue":
 		return ExecuteJobEnqueue(ctx, step, pCtx, deps)
+	case "settlement":
+		return ExecuteSettlement(ctx, step, pCtx, deps)
 	case "http.request":
 		return ExecuteHTTPRequest(ctx, step, pCtx, deps)
 	case "email.send":
