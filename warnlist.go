@@ -1,6 +1,7 @@
 package warnlist
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -16,6 +17,17 @@ type Warnlist interface {
 	Close() error
 	Len() int
 	Open()
+}
+
+// snapshot is one complete, immutable version of the warnlist. A refresh builds
+// a brand new snapshot off to the side and only publishes it through an atomic
+// pointer after the whole build (including Close) succeeded. Queries load the
+// pointer once and then read only that snapshot, so they can never observe a
+// half-built or empty list.
+type snapshot struct {
+	warnlist Warnlist
+	size     int
+	gen      int64
 }
 
 func NewWarnlist() Warnlist {
@@ -36,20 +48,17 @@ type RadixWarnlist struct {
 
 func (r *RadixWarnlist) Add(key string) {
 	// Add the domain in reverse so we can pretend it's a prefix.
-	key = reverseString(key)
-
-	b, _, _ := r.warnlist.Insert([]byte(key), 1)
-	r.warnlist = b
+	r.warnlist, _, _ = r.warnlist.Insert(reverseDomainBytes(key), 1)
 }
 
 func (r *RadixWarnlist) Contains(key string) bool {
-	keyR := reverseString(key)
+	keyR := reverseDomainBytes(key)
 
-	m, _, ok := r.warnlist.Root().LongestPrefix([]byte(keyR))
+	m, _, ok := r.warnlist.Root().LongestPrefix(keyR)
 	if !ok {
 		return false
 	}
-	return isFullPrefixMatch(keyR, string(m))
+	return isFullPrefixMatchBytes(keyR, m)
 }
 
 func (r *RadixWarnlist) Close() error {
@@ -135,40 +144,78 @@ func (m *MPHWarnlist) Open() {
 	m.builder = mph.Builder()
 }
 
-func buildCacheFromFile(options PluginOptions) (Warnlist, error) {
+// buildCacheFromSource parses the configured source and builds a complete
+// warnlist snapshot. It never touches published state: the caller atomically
+// publishes the returned snapshot only after success. An error is returned when
+// the source cannot be opened, returns a non-200 status, the read fails part
+// way through, building the backend fails, or ctx is cancelled.
+func buildCacheFromSource(ctx context.Context, options PluginOptions) (*snapshot, error) {
 	// Print a log message with the time it took to build the cache
 	defer logTime("Building warnlist cache took %s", time.Now())
 
 	var warnlist Warnlist
-	{
-		if options.MatchSubdomains {
-			warnlist = NewRadixWarnlist()
-		} else {
-			warnlist = NewWarnlist()
-		}
+	if options.MatchSubdomains {
+		// Label-boundary suffix map: same subdomain semantics as the radix
+		// backend but linear build with far fewer allocations, which is what
+		// makes the 50k-entry full-refresh budget robust.
+		warnlist = NewSuffixMapWarnlist()
+	} else {
+		warnlist = NewWarnlist()
 	}
 
-	domains, err := domainsFromSource(options.DomainSource, options.DomainSourceType, options.FileFormat)
+	reader, closer, err := openDomainSource(ctx, options.DomainSource, options.DomainSourceType)
 	if err != nil {
 		return nil, err
 	}
-	for domain := range domains {
+	defer closer.Close() //nolint:errcheck
+
+	err = scanDomains(ctx, reader, options.FileFormat, func(domain string) error {
 		warnlist.Add(domain)
+		// Stop adding as soon as the refresh is cancelled; the partially built
+		// list is discarded and never published.
+		return ctx.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	err = warnlist.Close()
-	if err == nil {
-		log.Infof("added %d domains to warnlist", warnlist.Len())
+	if err := warnlist.Close(); err != nil {
+		return nil, err
 	}
 
-	return warnlist, err
+	log.Infof("added %d domains to warnlist", warnlist.Len())
+	return &snapshot{warnlist: warnlist, size: warnlist.Len()}, nil
+}
+
+// buildCacheFromFile preserves the baseline builder signature for callers and
+// tests that only need the built Warnlist.
+func buildCacheFromFile(options PluginOptions) (Warnlist, error) {
+	snap, err := buildCacheFromSource(context.Background(), options)
+	if err != nil {
+		return nil, err
+	}
+	return snap.warnlist, nil
+}
+
+// rebuildWarnlist is the baseline one-shot reload entry point, now backed by
+// the atomic refresh coordinator. It builds a complete new version off to the
+// side and swaps it in only on success; on failure the currently served
+// snapshot and all its metrics stay consistent.
+func rebuildWarnlist(wp *WarnlistPlugin) {
+	wp.ensureRuntime()
+	wp.refresh()
 }
 
 // isFullPrefixMatch is a radix helper to determine if the prefix match is valid.
 func isFullPrefixMatch(input string, match string) bool {
 	// Either we matched the full input,
-	// or this is a subdomain, so the next character should be "."
+	// or this is a subdomain, so the next character should be ".".
 	return len(input) == len(match) || string(input[len(match)]) == "."
+}
+
+// isFullPrefixMatchBytes is the allocation-free variant used on the query path.
+func isFullPrefixMatchBytes(input, match []byte) bool {
+	return len(input) == len(match) || input[len(match)] == '.'
 }
 
 // Prints the elapsed time in the pre-formatted message
@@ -178,32 +225,9 @@ func logTime(msg string, since time.Time) {
 	log.Info(msg)
 }
 
-func rebuildWarnlist(wp *WarnlistPlugin) {
-	// Rebuild the cache for the warnlist
-	warnlist, err := buildCacheFromFile(wp.Options)
-	if err != nil {
-		log.Errorf("error rebuilding warnlist: %v#", err)
-
-		if wp.serverName != "" {
-			reloadsFailedCount.WithLabelValues(wp.serverName).Inc()
-		}
-
-		// Don't update the existing warnlist
-	} else {
-		reloadTime := time.Now()
-		wp.warnlist = warnlist
-		wp.lastReloadTime = reloadTime
-	}
-	if wp.serverName != "" {
-		warnlistSize.WithLabelValues(wp.serverName).Set(float64(wp.warnlist.Len()))
-	}
-
-}
-
 // reverseString returns a reversed representation of the input, including unicode.
 // Shamelessly taken from https://stackoverflow.com/a/34521190
 func reverseString(s string) string {
-	// It may be necessary to handle punycode in here at some point.
 	size := len(s)
 	buf := make([]byte, size)
 	for start := 0; start < size; {
@@ -212,4 +236,17 @@ func reverseString(s string) string {
 		utf8.EncodeRune(buf[size-start:], r)
 	}
 	return string(buf)
+}
+
+// reverseDomainBytes is the byte-slice form of reverseString, avoiding the
+// intermediate string and the string-to-[]byte conversion on the hot query path.
+func reverseDomainBytes(s string) []byte {
+	size := len(s)
+	buf := make([]byte, size)
+	for start := 0; start < size; {
+		r, n := utf8.DecodeRuneInString(s[start:])
+		start += n
+		utf8.EncodeRune(buf[size-start:], r)
+	}
+	return buf
 }

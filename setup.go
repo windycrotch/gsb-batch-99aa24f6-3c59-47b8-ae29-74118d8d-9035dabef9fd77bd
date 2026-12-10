@@ -1,8 +1,10 @@
 package warnlist
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
+	"net"
 	"strconv"
 	"time"
 
@@ -36,65 +38,82 @@ func setup(c *caddy.Controller) error {
 		return err
 	}
 
-	// Build the cache for the warnlist
-	warnlist, err := buildCacheFromFile(options)
-	reloadTime := time.Now()
+	// Build the initial cache before registering the plugin: the first list
+	// must be complete or the server must not start with an empty warnlist.
+	initial, err := buildCacheFromSource(context.Background(), options)
 	if err != nil {
-		// Require the first build to succeed
 		return err
 	}
 
-	// Add the Plugin to CoreDNS, so Servers can use it in their plugin chain.
-	q := make(chan bool)
-	wp := WarnlistPlugin{warnlist: warnlist, lastReloadTime: reloadTime, Options: options, quit: q}
+	config := dnsserver.GetConfig(c)
+	wp := newWarnlistPlugin(options, initial, serverLabelsFromConfig(config))
 
-	var tick *time.Ticker
-	{
-		// If our ReloadPeriod is configured, set up the reload hook
-		if options.ReloadPeriod > 0*time.Second {
-			tick = time.NewTicker(options.ReloadPeriod)
-			reloadHook(&wp, tick)
-		}
-	}
+	// Start the single reload loop when the server starts (including Corefile
+	// restarts). A configuration that is parsed but never started leaves no
+	// background goroutine behind.
+	c.OnStartup(func() error {
+		wp.start()
+		return nil
+	})
 
+	// Stop the reload loop and wait for an in-flight refresh on every shutdown,
+	// including a Corefile reload where a fresh plugin instance takes over.
+	// Shutdown is idempotent, so registering it on both hooks is safe.
+	c.OnShutdown(func() error {
+		wp.Shutdown()
+		return nil
+	})
 	c.OnFinalShutdown(func() error {
-		// log.Info("Final Shutdown")
-
-		// If our ReloadPeriod is configured, tear down the reload hook
-		if options.ReloadPeriod > 0*time.Second {
-			tick.Stop()
-			wp.quit <- true
-		}
-
+		wp.Shutdown()
 		return nil
 	})
 
 	dnsserver.GetConfig(c).AddPlugin(func(next plugin.Handler) plugin.Handler {
 		wp.Next = next
-		return &wp
+		return wp
 	})
 
 	// All OK, return a nil error.
 	return nil
 }
 
-func reloadHook(wp *WarnlistPlugin, tick *time.Ticker) {
-	go func() {
-		for {
-			// log.Info("loop iteration")
-			select {
-			case <-tick.C:
-				// log.Info("Hook ticked")
+// serverLabelsFromConfig derives the Prometheus server labels used by
+// metrics.WithServer on the query path, which is the server's listening
+// address in the form "<transport>://<host>:<port>" (for example
+// "dns://:53" or "dns://127.0.0.1:53"). Deriving them up front lets periodic
+// reload bookkeeping report on the exact same series even before the first
+// query arrives. The formatting mirrors dnsserver.groupConfigsByListenAddr.
+func serverLabelsFromConfig(config *dnsserver.Config) []string {
+	if config == nil {
+		return nil
+	}
 
-				rebuildWarnlist(wp)
+	hosts := config.ListenHosts
+	if len(hosts) == 0 {
+		hosts = []string{""}
+	}
 
-			case <-wp.quit:
-				// log.Info("Stopping hook")
-				tick.Stop()
-				return
-			}
+	port := config.Port
+	if port == "" {
+		port = dnsserver.Port
+	}
+
+	transport := config.Transport
+	if transport == "" {
+		transport = "dns"
+	}
+
+	labels := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		addr, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(host, port))
+		if err != nil {
+			// Fall back to the plain joined form rather than dropping the label.
+			labels = append(labels, transport+"://"+net.JoinHostPort(host, port))
+			continue
 		}
-	}()
+		labels = append(labels, transport+"://"+addr.String())
+	}
+	return dedupeLabels(labels)
 }
 
 func parseArguments(c *caddy.Controller) (PluginOptions, error) {

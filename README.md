@@ -10,7 +10,15 @@ CoreDNS plugin which periodically updates a cache of domains, and exposes metric
 
 This plugin was previously referred to as `malicious-domains`.
 
-**This project is under development and has not been tested for heavy production workloads.**
+## Refresh semantics
+
+Every refresh builds a **complete new list** from the configured source off to the side (including parsing and building the matching index). The new version is published with a single atomic pointer swap only after the whole build succeeds. Queries load the published pointer once and then look up that immutable version, so a query always sees exactly one complete list — the previous version or the new one — never a half-built or empty list.
+
+If the source is unreachable, returns a non-200 status, the read fails part way through, or the build fails, the refresh is counted as a failure and the previous list keeps serving. The failure counter, the current size gauge and the last-success timestamp always describe the version actually in service; a failed refresh does not move the last-success timestamp or the last-refresh status.
+
+On process shutdown (SIGTERM/SIGINT or a Corefile reload), the reload loop is stopped: an in-flight refresh is cancelled through its context (the HTTP request and the line scan abort) and the loop waits for it to exit before shutdown completes. Shutdown is idempotent, and no metric writes or list swaps happen after shutdown has started. Repeated failures never create extra goroutines: a single background loop performs refreshes one at a time.
+
+The default `match_subdomains true` index is a label-boundary suffix map with the same matching semantics as the radix tree (a look-alike suffix such as `devil.com` for a listed `evil.com` does not match). Its linear build keeps a 50,000-domain full refresh well below two seconds; the radix implementation remains available in the package.
 
 ## Usage
 
@@ -100,7 +108,7 @@ onlydanger.us
 
 This plugin can optionally check requests for subdomains of those explicitly listed on the warnlist. For example, using a warnlist containing `very.evil`, requesting `something.very.evil` would also trigger a match.
 
-This feature (enabled by default) uses a [radix tree][iradix] to attempt to reduce the complexity of finding matches. This might affect the performance of the plugin more than the alternative Go map implementation (which can not match subdomains), but we don't yet have enough data to report how much impact can be expected.
+This feature (enabled by default) uses a label-boundary suffix index: each listed domain is stored in a map and a query matches on an exact name or one of its label-boundary parent domains. This gives the same boundary-correct semantics as a radix tree while building in linear time with far fewer allocations, which keeps refresh and query latency low at 50,000 entries. A copy-on-write radix backend (`NewRadixWarnlist`) is still part of the package and covered by tests.
 
 ## Compilation
 
@@ -146,7 +154,9 @@ All names carry the CoreDNS namespace and this plugin's subsystem, `coredns_warn
 * `coredns_warnlist_warnlist_hits_total{server, requestor, domain}` - counts requests for warnlisted domains
 * `coredns_warnlist_warnlist_failed_reloads_count{server}` - counts failed warnlist reloads (a counter despite the `_count` suffix, kept for compatibility)
 * `coredns_warnlist_warnlist_cache_check_duration_seconds{server}` - summary of the time taken to check the warnlist
-* `coredns_warnlist_warnlist_warnlisted_items_count{server}` - current number of domains in the warnlist
+* `coredns_warnlist_warnlist_warnlisted_items_count{server}` - current number of domains in the warnlist version being served
+* `coredns_warnlist_warnlist_last_successful_reload_timestamp_seconds{server}` - Unix timestamp of the most recent fully successful refresh; unchanged by failed refreshes and initialised by the successful startup build
+* `coredns_warnlist_warnlist_last_reload_successful{server}` - `1` if the most recent refresh attempt built and published a complete list, `0` if it failed and the previous list was retained
 
 The `server` label indicates which server handled the request, `requestor` contains client IP, and `domain` the requested name.
 Both `requestor` and `domain` are unbounded label sets; on a busy resolver facing many distinct malicious names, expect the hits series to grow accordingly.
