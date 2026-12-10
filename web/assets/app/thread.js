@@ -18,6 +18,9 @@ export const TOOL_STATE_LABELS = {
   running: "interrupted",
   approved: "ran",
   pending_approval: "approval expired",
+  // The durable verdict a startup recovery sweep writes for a call whose
+  // process died mid-flight: an explainable terminal state, never a spinner.
+  interrupted: "interrupted",
 };
 
 export function toolStateLabel(status) {

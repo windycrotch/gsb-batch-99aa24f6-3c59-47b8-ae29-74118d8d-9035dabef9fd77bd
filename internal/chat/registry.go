@@ -29,6 +29,137 @@ type Generation struct {
 	// approvals tracks outstanding awaiting_approval requests (§6.1 step 5):
 	// approval id → decision channel the tool loop waits on.
 	approvals map[string]chan ApprovalDecision
+	// callApprovals maps the model's tool-call id to its live approval id,
+	// so a reconnected stream can re-announce the SAME approval prompt with
+	// the id the parked decision channel still answers.
+	callApprovals map[string]string
+
+	// replay fans every emitted event out to reconnected SSE streams. A
+	// generation owns the map for its whole lifetime; AttachReplay creates it
+	// lazily so the common no-reconnect path allocates nothing. Each channel
+	// is buffered: a slow or dead replay reader can never stall the primary
+	// stream, and a full channel drops that subscriber instead of blocking
+	// the write (the client simply reconnects again).
+	//
+	// seq is the generation's monotonically increasing event clock. Every
+	// emitted event (including the ones only a primary stream observes when
+	// no replay subscriber exists) advances it, so the durable snapshot a
+	// replay rebuilds from can fence off events the rows already cover: the
+	// replay tail starts AFTER the fence and can never duplicate a frame the
+	// snapshot just rendered.
+	replayMu sync.Mutex
+	replays  map[uint64]replaySub
+	replayID uint64
+	seq      uint64
+}
+
+// replaySub is one reconnected stream: its event channel plus the sequence
+// number at which it attached. Events at or below that fence belong to the
+// durable snapshot the HTTP handler reads next, not to the live tail.
+type replaySub struct {
+	ch    chan Event
+	fence uint64
+}
+
+// replayBuffer bounds one replay subscriber's backlog. It only has to absorb
+// events produced between two reads of the same goroutine; a client that
+// cannot keep up is disconnected by its own write deadline and retries the
+// GET, re-snapshotting from durable rows.
+const replayBuffer = 256
+
+// AttachReplay registers a reconnected stream's event channel for the
+// remainder of this generation's life. Returns false when the generation is
+// gone (the handler then answers 404 and the client falls back to history).
+// The returned fence is the current event sequence: events at or below it
+// must be covered by the durable snapshot the caller reads immediately
+// after, and are therefore suppressed on this channel to avoid duplicates.
+// The returned id unsubscribes via DropReplay.
+func (r *Registry) AttachReplay(genID, userID string) (id uint64, events <-chan Event, fence uint64, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g, exists := r.byID[genID]
+	if !exists || g.UserID != userID {
+		return 0, nil, 0, false
+	}
+	g.replayMu.Lock()
+	defer g.replayMu.Unlock()
+	if g.replays == nil {
+		g.replays = map[uint64]replaySub{}
+	}
+	g.replayID++
+	id = g.replayID
+	ch := make(chan Event, replayBuffer)
+	g.replays[id] = replaySub{ch: ch, fence: g.seq}
+	return id, ch, g.seq, true
+}
+
+// DropReplay unsubscribes one reconnected stream.
+func (r *Registry) DropReplay(genID string, id uint64) {
+	r.mu.Lock()
+	g, ok := r.byID[genID]
+	r.mu.Unlock()
+	if !ok {
+		return
+	}
+	g.replayMu.Lock()
+	delete(g.replays, id)
+	g.replayMu.Unlock()
+}
+
+// BroadcastReplay fans one event out to every attached replay stream,
+// assigning it the next sequence number. Events at or below a subscriber's
+// attach fence are skipped: the durable snapshot already rendered them, so
+// emitting them again would duplicate cards. A full subscriber is dropped
+// then and there — its reader is already too slow, and blocking here would
+// make a dead browser slow the generation it is observing. The primary
+// stream never participates — it owns the emit.
+func (r *Registry) BroadcastReplay(genID string, ev Event) {
+	r.mu.Lock()
+	g, ok := r.byID[genID]
+	r.mu.Unlock()
+	if !ok {
+		return
+	}
+	g.replayMu.Lock()
+	defer g.replayMu.Unlock()
+	g.seq++
+	seq := g.seq
+	for id, sub := range g.replays {
+		if seq <= sub.fence {
+			continue // covered by the snapshot this subscriber is rebuilding from
+		}
+		select {
+		case sub.ch <- ev:
+		default:
+			delete(g.replays, id) // backpressure: let the client re-snapshot
+		}
+	}
+}
+
+// ApprovalForCall looks up the live approval id registered for one tool call
+// of a generation the caller owns. Empty string means nothing is pending for
+// that call (it timed out, was answered, or the generation is gone).
+func (r *Registry) ApprovalForCall(genID, userID, callID string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g, ok := r.byID[genID]
+	if !ok || g.UserID != userID {
+		return ""
+	}
+	return g.callApprovals[callID]
+}
+
+// LiveGeneration reports whether a generation still exists and is owned by
+// userID. Replay uses it to distinguish "still running — reconnect" from
+// "finished or foreign — read history / 404".
+func (r *Registry) LiveGeneration(genID, userID string) (convID string, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g, exists := r.byID[genID]
+	if !exists || g.UserID != userID {
+		return "", false
+	}
+	return g.ConvID, true
 }
 
 // ApprovalDecision is the user's answer to one tool approval; Remember
@@ -39,8 +170,10 @@ type ApprovalDecision struct {
 	Remember bool
 }
 
-// AddApproval registers a pending approval for a live Generation.
-func (r *Registry) AddApproval(genID string) (string, <-chan ApprovalDecision, bool) {
+// AddApproval registers a pending approval for a live Generation, binding it
+// to the model's tool-call id so a reconnecting stream can re-announce the
+// identical prompt.
+func (r *Registry) AddApproval(genID, callID string) (string, <-chan ApprovalDecision, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	g, ok := r.byID[genID]
@@ -49,10 +182,12 @@ func (r *Registry) AddApproval(genID string) (string, <-chan ApprovalDecision, b
 	}
 	if g.approvals == nil {
 		g.approvals = map[string]chan ApprovalDecision{}
+		g.callApprovals = map[string]string{}
 	}
 	id := id.New()
 	ch := make(chan ApprovalDecision, 1)
 	g.approvals[id] = ch
+	g.callApprovals[callID] = id
 	return id, ch, true
 }
 
@@ -68,6 +203,11 @@ func (r *Registry) ResolveApproval(genID, approvalID, userID string, approve, re
 	ch, open := g.approvals[approvalID]
 	if open {
 		delete(g.approvals, approvalID)
+		for callID, apID := range g.callApprovals {
+			if apID == approvalID {
+				delete(g.callApprovals, callID)
+			}
+		}
 	}
 	r.mu.Unlock()
 	if !open {
@@ -79,11 +219,14 @@ func (r *Registry) ResolveApproval(genID, approvalID, userID string, approve, re
 
 // RemoveApproval drops an unresolved approval when the loop gives up
 // (timeout or abort) so late POSTs cannot fill a dead channel.
-func (r *Registry) RemoveApproval(genID, approvalID string) {
+func (r *Registry) RemoveApproval(genID, approvalID, callID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if g, ok := r.byID[genID]; ok {
 		delete(g.approvals, approvalID)
+		if callID != "" {
+			delete(g.callApprovals, callID)
+		}
 	}
 }
 
@@ -133,7 +276,8 @@ func (r *Registry) Start(convID, userID string, maxUser, maxGlobal int, cancel c
 }
 
 // Finish removes the Generation (idempotent, only if it is still the same
-// one for the conversation).
+// one for the conversation). Every replay subscriber is closed so a
+// reconnected stream's range loop ends exactly when the generation does.
 func (r *Registry) Finish(g *Generation) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -141,6 +285,13 @@ func (r *Registry) Finish(g *Generation) {
 		delete(r.byConv, g.ConvID)
 	}
 	delete(r.byID, g.ID)
+
+	g.replayMu.Lock()
+	for id, sub := range g.replays {
+		close(sub.ch)
+		delete(g.replays, id)
+	}
+	g.replayMu.Unlock()
 }
 
 // Abort cancels the Generation when id matches and the caller owns it.

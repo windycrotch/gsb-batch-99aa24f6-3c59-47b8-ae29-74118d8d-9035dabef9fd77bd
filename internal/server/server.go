@@ -186,6 +186,9 @@ func New(cfg *config.Config, db *store.DB, logger *slog.Logger, appVer string,
 	mux.Handle("POST /api/v1/messages/{id}/regenerate", s.authRequired(s.handleRegenerate))
 	mux.Handle("POST /api/v1/generations/{id}/abort", s.authRequired(s.handleAbort))
 	mux.Handle("POST /api/v1/generations/{id}/approvals", s.authRequired(s.handleApproval))
+	// Reconnect a dropped/refresh-closed SSE stream to a live generation:
+	// durable snapshot then the live event tail, one consistent view.
+	mux.Handle("GET /api/v1/generations/{id}/events", s.authRequired(s.handleGenerationEvents))
 	mux.Handle("POST /api/v1/files", s.authRequired(s.handleFileUpload))
 	mux.Handle("GET /api/v1/files", s.authRequired(s.handleFileList))
 	mux.Handle("GET /api/v1/files/download", s.authRequired(s.handleFileDownload))

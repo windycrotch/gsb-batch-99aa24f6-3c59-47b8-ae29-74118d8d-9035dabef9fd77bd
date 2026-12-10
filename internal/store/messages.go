@@ -448,15 +448,12 @@ func (d *DB) SetStatusNote(ctx context.Context, msgID, note string) error {
 	return nil
 }
 
-// SweepStreaming marks rows orphaned by a crash as aborted; run at startup.
-func (d *DB) SweepStreaming(ctx context.Context) (int64, error) {
-	res, err := d.sqlDB.ExecContext(ctx,
-		`UPDATE messages SET status = 'aborted' WHERE status = 'streaming'`)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
-}
+// SweepStreaming marked rows orphaned by a crash as aborted. Its behavior now
+// lives in SweepInterruptedToolCalls (recovery.go), which closes the whole
+// tool-call lifecycle — audit rows, reserved tool results and streaming
+// drafts — in one transaction at startup. Keeping the two steps separate
+// could expose an aborted draft next to a card still spinning in a
+// non-terminal tool status.
 
 // ContextHistoryRows exposes the runaway row cap so admission can account
 // for the incoming turn BEFORE persisting it (the cap itself lives with

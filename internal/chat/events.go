@@ -6,6 +6,15 @@ import "mullsmith/internal/tools"
 // into an SSE frame; consumers can inspect its concrete payload type.
 type Event interface{ Kind() string }
 type Emit func(Event) error
+
+// emitter is the sink surface the orchestrator and tool loop write events to.
+// Both the plain one-connection sink and the fan-out replaySink implement it,
+// so a generation can transparently mirror every event to reconnected
+// streams without the call sites knowing which one they hold.
+type emitter interface {
+	Send(Event) error
+}
+
 type sink struct{ emit Emit }
 
 func (s sink) Send(event Event) error { return s.emit(event) }

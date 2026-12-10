@@ -1139,6 +1139,7 @@ details.tool-card summary::-webkit-details-marker { display: none; }
 .tool-card.st-awaiting .tool-state { color: #b8860b; font-weight: 600; }
 .tool-card.st-denied { border-left-color: var(--fg-muted); }
 .tool-card.st-lost { border-left-color: var(--fg-muted); } /* retired without an outcome */
+.tool-card.st-interrupted { border-left-color: var(--fg-muted); } /* startup-recovered terminal state */
 .tool-card.st-error { border-left-color: var(--danger); }
 .tool-card.st-error .tool-state { color: var(--danger); }
 

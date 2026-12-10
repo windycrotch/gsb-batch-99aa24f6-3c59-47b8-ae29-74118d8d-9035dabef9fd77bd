@@ -133,6 +133,10 @@ const navigation = createNavigationController({
   abandon: () => generation.abandonInflight(), renderConversation,
   syncComposerButtons, markActive, focusComposer, showAuth, toast, handleErr,
   recoverMissingConversation: firstConversationAfterRefresh,
+  // Reconnect streams a refresh or a dropped POST left live. The function
+  // reference is read at call time (after the const initializes), so the
+  // circular wiring stays safe.
+  recoverOrphans: (convId) => generation && generation.recoverOrphans(convId),
 });
 generation = createGenerationController({
   navigation, view: renderer, getMeta: () => state.meta, syncComposerButtons,

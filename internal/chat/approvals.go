@@ -47,6 +47,19 @@ func (m *Approvals) Forget(convID string) {
 	delete(m.byConv, convID)
 }
 
+// ForgetUser removes every remembered consent one account holds. The
+// account-delete path supplies the account's conversation ids; account
+// deletion must not leave approvals behind that anything could later
+// address — the in-memory map is keyed by conversation, and the rows
+// themselves go with the user, so the consent dies here too.
+func (m *Approvals) ForgetUser(convIDs []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, convID := range convIDs {
+		delete(m.byConv, convID)
+	}
+}
+
 // approvalKey uses the adapter's server identity rather than parsing tool names:
 // server IDs and function names can both contain underscores.
 func approvalKey(tool tools.Tool) string {

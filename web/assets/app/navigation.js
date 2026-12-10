@@ -3,7 +3,7 @@ import { api, ApiError } from "/assets/app/api.js";
 import { LatestWins } from "/assets/app/ownership.js";
 export function createNavigationController({
   view, getGeneration, abandon, renderConversation, syncComposerButtons, markActive, focusComposer,
-  showAuth, toast, handleErr, recoverMissingConversation
+  showAuth, toast, handleErr, recoverMissingConversation, recoverOrphans,
 }) {
   const state = {
     currentId: "", currentConv: null, navPendingId: "", reconcileId: "",
@@ -69,6 +69,10 @@ export function createNavigationController({
       markActive();
       renderConversation();
       renderThread(page);
+      // A page that vanished while a generation was live reconnects here:
+      // durable rows are now on screen, and the replay tail adopts their
+      // bubbles instead of repainting them.
+      if (recoverOrphans) recoverOrphans(id);
       if (state.focusOnOpen) {
         state.focusOnOpen = false;
         focusComposer();
@@ -120,6 +124,10 @@ export function createNavigationController({
     if (!navOwner.isCurrent(tok) || state.currentId !== convId) return;
     if (state.threadRev !== rev) return;
     renderThread(data);
+    // Reconcile may have been triggered by the orphaned stream itself: once
+    // the durable rows paint, reconnect to the still-live tail if the
+    // generation survived.
+    if (recoverOrphans) recoverOrphans(convId);
   }
 
   function beginReconcile(convId, view) {

@@ -834,7 +834,8 @@ func TestChatRequiresCSRF(t *testing.T) {
 }
 
 func TestSweepStreamingHelper(t *testing.T) {
-	// Store-level: rows stuck in streaming become aborted exactly once.
+	// Store-level: rows stuck in streaming become aborted exactly once, via
+	// the combined startup recovery pass that also closes tool calls.
 	fake := newFakeLLM(t, scriptReply("x"))
 	a := signedInChat(t, chatCfg(t, fake.URL))
 	c := createConv(t, a, map[string]any{"title": "Sweep"})
@@ -844,16 +845,16 @@ func TestSweepStreamingHelper(t *testing.T) {
 	if err := a.db.AddMessage(context.Background(), u.ID, m); err != nil {
 		t.Fatal(err)
 	}
-	n, err := a.db.SweepStreaming(context.Background())
-	if err != nil || n != 1 {
-		t.Fatalf("sweep = %d %v", n, err)
+	rep, err := a.db.SweepInterruptedToolCalls(context.Background())
+	if err != nil || rep.StreamingMessages != 1 {
+		t.Fatalf("sweep = %+v %v", rep, err)
 	}
 	got, err := a.db.GetMessageForUser(context.Background(), u.ID, m.ID)
 	if err != nil || got.Status != "aborted" {
 		t.Fatalf("after sweep = %+v %v", got, err)
 	}
-	if n, _ := a.db.SweepStreaming(context.Background()); n != 0 {
-		t.Errorf("second sweep touched %d rows", n)
+	if rep2, _ := a.db.SweepInterruptedToolCalls(context.Background()); rep2.StreamingMessages != 0 {
+		t.Errorf("second sweep touched %d rows", rep2.StreamingMessages)
 	}
 }
 

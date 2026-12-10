@@ -144,12 +144,19 @@ func run(args []string) int {
 	}
 	defer db.Close()
 
-	// A previous crash can leave messages stuck in "streaming"; mark them
-	// aborted before serving (spec §6.2).
-	if n, err := db.SweepStreaming(context.Background()); err != nil {
-		logger.Warn("startup streaming sweep failed", "error", err)
-	} else if n > 0 {
-		logger.Info("marked interrupted generations as aborted", "count", n)
+	// A previous crash can leave the tool-call state machine half-open:
+	// a call parked in pending_approval/approved/running, possibly with its
+	// result message already reserved, and assistant drafts stuck in
+	// streaming. One transactional recovery pass closes every such call into
+	// an explainable terminal error (with its result row) and aborts the
+	// drafts, BEFORE serving — so a reload never shows a permanently spinning
+	// card or an orphan protocol row (spec §6.2, tool-lifecycle recovery).
+	if rep, err := db.SweepInterruptedToolCalls(context.Background()); err != nil {
+		logger.Warn("startup tool-call recovery sweep failed", "error", err)
+	} else if rep.ToolCalls > 0 || rep.StreamingMessages > 0 {
+		logger.Info("recovered interrupted tool calls and generations",
+			"tool_calls", rep.ToolCalls, "tool_results", rep.ResultMessages,
+			"streaming_messages", rep.StreamingMessages)
 	}
 
 	ln, err := net.Listen("tcp", cfg.Server.Listen)

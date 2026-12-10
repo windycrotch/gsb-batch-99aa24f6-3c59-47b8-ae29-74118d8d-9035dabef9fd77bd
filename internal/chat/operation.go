@@ -20,7 +20,14 @@ func (op *Operation) Run(emit Emit) {
 	cmd := op.cmd
 	userID := op.userID
 	msgs, toolSpecs, visionOn := op.messages, op.specs, op.vision
-	conn := sink{emit: emit}
+	// Every event goes to the primary SSE stream AND to any reconnected
+	// replay subscriber, through one sink. The fan-out is non-blocking and
+	// cannot fail the generation, so the live path is unaffected.
+	conn := replaySink{
+		primary: sink{emit: emit},
+		gen:     g,
+		reg:     s.Generations,
+	}
 	// `start` is the acceptance signal AND round 1's identity (C7): its
 	// message_id is the row this round streams into and the bubble key the
 	// client keeps. Later rounds are announced by `round` events, so the

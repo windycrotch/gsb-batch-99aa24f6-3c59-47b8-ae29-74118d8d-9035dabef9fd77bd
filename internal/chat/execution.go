@@ -12,7 +12,7 @@ import (
 	"mullsmith/internal/tools"
 )
 
-func (s *Service) runModelRound(ctx context.Context, conn sink, model string,
+func (s *Service) runModelRound(ctx context.Context, conn emitter, model string,
 	msgs []llm.ChatMessage, toolSpecs []llm.ToolSpec, thinking map[string]any,
 ) agent.Result {
 	return s.generator.Round(ctx, model, msgs, toolSpecs, thinking, func(kind, text string) error {
@@ -28,7 +28,7 @@ func (s *Service) runModelRound(ctx context.Context, conn sink, model string,
 
 // announceToolCall exposes one complete, normalized call when sequential
 // execution reaches it. Endpoint argument fragments never cross this boundary.
-func (s *Service) announceToolCall(conn sink, userID, messageID string, call llm.ChatToolCall) {
+func (s *Service) announceToolCall(conn emitter, userID, messageID string, call llm.ChatToolCall) {
 	_ = conn.Send(ToolStarted{
 		CallID: call.ID, MessageID: messageID, Tool: call.Function.Name,
 		Arguments: call.Function.Arguments, StatusOnly: s.Tools.StatusOnlyFor(userID, call.Function.Name),
@@ -63,7 +63,7 @@ func (s *Service) execTimeout(tool string) time.Duration {
 // failed calls are reported as such, keeping the protocol intact) plus any
 // image path the result asks the loop to attach (view_image; "" otherwise).
 // call.ID is guaranteed non-empty by runModelRound.
-func (s *Service) runToolCall(ctx context.Context, g *Generation, conn sink,
+func (s *Service) runToolCall(ctx context.Context, g *Generation, conn emitter,
 	userID, convID, assistantMsgID string, call llm.ChatToolCall, visionOn bool, loaders ...*mcpLoader,
 ) (string, string, error) {
 	callID := call.ID
@@ -226,7 +226,7 @@ func (s *Service) runToolCall(ctx context.Context, g *Generation, conn sink,
 // rejectToolCall records a refused proposal and its model-facing answer
 // without looking up, approving or executing the tool. These error results
 // must replay from history just like the successful calls before the cap.
-func (s *Service) rejectToolCall(ctx context.Context, conn sink,
+func (s *Service) rejectToolCall(ctx context.Context, conn emitter,
 	userID, convID, messageID, genID string, call llm.ChatToolCall, reason string,
 ) (string, error) {
 	content := `{"error":` + jsonQuote(reason) + `}`
@@ -318,14 +318,14 @@ func isCancellation(err error, genCtx context.Context) bool {
 // awaitApproval parks the loop on the user's decision; abort or the
 // 10-minute timeout deny (spec §6.1 step 5). Code and MCP approvals advertise
 // rememberable so the UI can offer "always allow in this conversation".
-func (s *Service) awaitApproval(ctx context.Context, g *Generation, conn sink,
+func (s *Service) awaitApproval(ctx context.Context, g *Generation, conn emitter,
 	callID, name, args, msgID, key string,
 ) ApprovalDecision {
-	apID, decCh, ok := s.Generations.AddApproval(g.ID)
+	apID, decCh, ok := s.Generations.AddApproval(g.ID, callID)
 	if !ok {
 		return ApprovalDecision{} // generation gone: fail closed
 	}
-	defer s.Generations.RemoveApproval(g.ID, apID)
+	defer s.Generations.RemoveApproval(g.ID, apID, callID)
 	serverID := ""
 	if strings.HasPrefix(key, "mcp-server:") {
 		serverID = strings.TrimPrefix(key, "mcp-server:")
@@ -414,7 +414,7 @@ func (s *Service) attachImageView(userID, convID, rel, genID string) (llm.ChatMe
 // the conversation is still unnamed, and announces it over the live stream
 // when possible. Purely best-effort: every failure only means the chat
 // keeps its placeholder title and gets retried on the next message.
-func (s *Service) nameConversation(parent context.Context, conv *store.Conversation, firstUser string, conn sink) {
+func (s *Service) nameConversation(parent context.Context, conv *store.Conversation, firstUser string, conn emitter) {
 	// 30 s: an endpoint that thinks despite the disable needs room to
 	// reason out loud before the title (see Title's budget note).
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)

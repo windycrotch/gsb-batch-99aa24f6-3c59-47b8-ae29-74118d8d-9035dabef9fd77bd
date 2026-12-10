@@ -622,6 +622,19 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	// execution is still running when its owner's storage is removed, and
 	// a final write racing the delete reads as cancellation, not success.
 	s.chat.Generations.AbortUser(user.ID)
+	// Remembered consent is in-memory and conversation-scoped; it must not
+	// outlive the account any more than its rows do.
+	convs, _, err := s.store.ListConversations(r.Context(), user.ID, "", "", 100)
+	if err == nil {
+		ids := make([]string, 0, len(convs))
+		for i := range convs {
+			ids = append(ids, convs[i].ID)
+		}
+		s.chat.Approvals.ForgetUser(ids)
+	} else {
+		s.logger.Warn("account delete: conversation lookup for consent cleanup failed",
+			"error", err, "user", user.ID)
+	}
 	if s.mcpOAuth != nil {
 		s.mcpOAuth.CloseUser(user.ID)
 	}

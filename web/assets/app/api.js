@@ -107,6 +107,10 @@ export const api = {
       approve,
       remember,
     }),
+  // Reconnect to a still-running generation after a refresh or a dropped
+  // stream: same SSE frame contract as the POST, over GET.
+  generationEvents: (id) =>
+    fetchAPI(`/api/v1/generations/${encodeURIComponent(id)}/events`, { method: "GET" }),
 
   uploadFile,
   // Settings page: profile details + default prompt in one PATCH; the

@@ -484,8 +484,23 @@ rather than hiding them beneath the mount.
 When confirmation is configured for code execution or MCP functions, select **Always allow in this conversation**
 to skip later prompts for code execution or all functions from that MCP server
 in the chat. Other MCP servers and conversations still ask separately. Remembered approvals reset when Mullsmith
-restarts. Use an optional tool's `enabled` setting to disable it; `confirm` is
+restarts, and are dropped with the conversation (or account) that owns them — a
+deleted session can never keep consent on file. Use an optional tool's `enabled` setting to disable it; `confirm` is
 not a disable switch.
+
+If the browser tab refreshes or the connection drops while a generation is
+still running, the client reconnects to `GET /api/v1/generations/{id}/events`:
+the server rebuilds the view from durable rows (including a live approval
+prompt with its original decision id) and then streams the remaining events,
+so no card is rendered twice and no prompt gets stuck on a spinner. A
+generation that has already finished answers 404 there, and the ordinary
+history endpoint becomes the source of truth.
+
+After a hard process stop, the startup recovery sweep closes every tool call
+left in a non-terminal status (`pending_approval`/`approved`/`running`) as an
+explainable `error` card with its result row, and aborts streaming drafts — in
+one transaction, so a reloaded history never shows a permanently spinning
+card or an orphan protocol result.
 
 `tools.agent.tool_cards` accepts `useful` (the default) or `all`. `useful` hides
 successful status-only cards while retaining approvals, failures, search results,

@@ -2,7 +2,7 @@
 // lifecycle effects enter through explicit callbacks.
 import { renderMarkdown } from "/assets/app/markdown.js";
 import { humanSize, fileApiUrl } from "/assets/app/file-presenter.js";
-import { callFromStored, buildCallCard, toolCardsHost, sharedFileFor, displayedImageFor, roundStatusNote, paintToolArgs, syncAssistantVisibility } from "/assets/app/thread.js";
+import { callFromStored, buildCallCard, toolCardsHost, sharedFileFor, displayedImageFor, roundStatusNote, paintToolArgs, syncAssistantVisibility, paintCallOutcome } from "/assets/app/thread.js";
 import { performanceText } from "/assets/app/performance.js";
 
 export function createThreadRenderer({
@@ -332,6 +332,12 @@ export function createThreadRenderer({
   function attachRegen(el) {
     const regen = el.querySelector(".regen-btn");
     if (!regen || regen.dataset.bound) return;
+    // Test/stub DOMs may not implement addEventListener; in that case the
+    // binding simply cannot be attached (the real DOM always has it).
+    if (typeof regen.addEventListener !== "function") {
+      regen.dataset.bound = "1";
+      return;
+    }
     regen.dataset.bound = "1";
     regen.addEventListener("click", () => onRegenerate(el, el.dataset.id));
   }
@@ -456,6 +462,76 @@ export function createThreadRenderer({
     st.cur = r;
     st.nodes = nodes;
   }
+
+  // findRound locates a round bubble already rendered from stored history.
+  // A reconnected replay stream reuses these nodes instead of painting a
+  // second bubble for the same message id — that is what makes a refresh
+  // visually identical to an uninterrupted stream.
+  const cssEscape = (s) =>
+    typeof CSS !== "undefined" && CSS.escape ? CSS.escape(s) : String(s).replace(/["\\]/g, "\\$&");
+  // A history-rendered bubble always carries .msg plus its data-id; the
+  // dataset equality check keeps stub DOMs whose querySelector returns a
+  // generic element from being mistaken for a real round.
+  function findRound(msgId) {
+    if (!msgId) return null;
+    const el = document.querySelector(`#thread .msg[data-id="${cssEscape(msgId)}"]`);
+    // The data-id equality is the real discriminator. Stub DOMs return a
+    // fresh empty element for any selector, whose dataset carries no id; a
+    // genuine history bubble always has its id stamped there.
+    if (el && el.dataset && el.dataset.id === msgId) return el;
+    return null;
+  }
+
+  // adoptRound binds a history-rendered bubble into a live generation state:
+  // the existing .stream-text becomes the streaming target and the stored
+  // prose seeds the raw buffer, so later tokens continue the same node rather
+  // than replacing it. Returns null when no such bubble is on screen.
+  function adoptRound(st, msgId) {
+    const el = findRound(msgId);
+    if (!el) return null;
+    const body = el.querySelector(".msg-body");
+    let text = body && body.querySelector(".stream-text");
+    if (body && !text) {
+      text = document.createElement("div");
+      text.className = "stream-text";
+      body.append(text);
+    }
+    const r = {
+      id: msgId,
+      nodes: { el, body, text },
+      raw: text ? text.textContent : "",
+      reasoning: "",
+    };
+    st.rounds.push(r);
+    st.byId.set(msgId, r);
+    st.cur = r;
+    st.nodes = r.nodes;
+    return r;
+  }
+
+  // settleCard applies a terminal outcome to a card that history already
+  // rendered, through the same projection the live path uses. A no-op when
+  // the card has already settled (replay tail repeating the snapshot).
+  function settleCard(cardEl, view, cardMode) {
+    if (!cardEl || cardEl.dataset.settled === "1") return;
+    cardEl.dataset.settled = "1";
+    paintCallOutcome(cardEl, view, cardMode);
+  }
+
+  // findCallCard locates a history-rendered tool card inside one round.
+  // The dataset equality check rejects stub DOMs whose querySelector returns
+  // a generic element rather than a real card.
+  function findCallCard(roundEl, callId) {
+    if (!roundEl || !callId || typeof roundEl.querySelector !== "function") return null;
+    const el = roundEl.querySelector(`.tool-card[data-call="${cssEscape(callId)}"]`);
+    // Only a real .tool-card with the matching data-call counts: generic
+    // stub elements returned for any selector are rejected.
+    if (el && el.classList && typeof el.classList.contains === "function" &&
+        el.classList.contains("tool-card") && el.dataset && el.dataset.call === callId) {
+      return el;
+    }
+    return null;
+  }
   // Every tool event names the round that owns its card.
   function cardHost(st, d) {
     const r = st.byId.get(d.message_id);
@@ -490,5 +566,8 @@ export function createThreadRenderer({
     syncAssistantVisibility,
     scrollThreadToBottom, maybeScroll, renderThread, initialEmptyState,
     openRound, cardHost,
+    // Replay support: adopt bubbles/cards a history render already owns so a
+    // reconnected stream continues them instead of duplicating them.
+    findRound, adoptRound, findCallCard, settleCard,
   };
 }
