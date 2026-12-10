@@ -46,10 +46,54 @@ type Runner struct {
 	HTTP       *http.Client
 
 	locks sync.Map // cacheKey -> *sync.Mutex, serializing per-version extraction
+
+	// pinned holds absolute on-disk paths currently used by a download,
+	// extraction, or scan. The disk reaper never removes a pinned path, so an
+	// in-flight version can never be reclaimed underneath a running job.
+	pinned sync.Map // string(abs path) -> struct{}
+}
+
+// pin marks an absolute path as in use. Manager-level in-flight de-duplication
+// guarantees at most one Run per version, so each path is pinned at most once.
+func (r *Runner) pin(path string) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	r.pinned.Store(abs, struct{}{})
+}
+
+// unpin releases a path previously marked with pin.
+func (r *Runner) unpin(path string) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	r.pinned.Delete(abs)
+}
+
+// isPinned reports whether an absolute path is currently in use.
+func (r *Runner) isPinned(path string) bool {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	_, ok := r.pinned.Load(abs)
+	return ok
+}
+
+// versionPaths returns the extracted-source directory and zip path for a version.
+func (r *Runner) versionPaths(slug, version string) (srcDir, zipPath string) {
+	srcDir = filepath.Join(r.CacheDir, "src", slug, version)
+	zipPath = filepath.Join(r.CacheDir, "zips", slug+"."+version+".zip")
+	return srcDir, zipPath
 }
 
 // Run executes the full pipeline for slug@version. setStatus reports progress;
 // the validated, immutable Result is returned for the caller to apply.
+//
+// Both the extracted directory and the zip are pinned for the entire pipeline,
+// including the scan, so the reaper cannot reclaim either while it is in use.
 func (r *Runner) Run(ctx context.Context, slug, version string, setStatus func(Status)) (*Result, error) {
 	if !wporg.ValidSlug(slug) {
 		return nil, fmt.Errorf("invalid slug %q", slug)
@@ -58,14 +102,20 @@ func (r *Runner) Run(ctx context.Context, slug, version string, setStatus func(S
 		return nil, fmt.Errorf("invalid version %q", version)
 	}
 
+	srcDir, zipPath := r.versionPaths(slug, version)
+	r.pin(srcDir)
+	r.pin(zipPath)
+	defer r.unpin(srcDir)
+	defer r.unpin(zipPath)
+
 	setStatus(StatusDownloading)
-	srcDir, err := r.ensureExtracted(ctx, slug, version)
+	dir, err := r.ensureExtracted(ctx, slug, version)
 	if err != nil {
 		return nil, fmt.Errorf("download/extract: %w", err)
 	}
 
 	setStatus(StatusScanning)
-	return r.scan(ctx, srcDir)
+	return r.scan(ctx, dir)
 }
 
 func (r *Runner) keyLock(key string) *sync.Mutex {
@@ -82,13 +132,12 @@ func (r *Runner) ensureExtracted(ctx context.Context, slug, version string) (str
 	mu.Lock()
 	defer mu.Unlock()
 
-	srcDir := filepath.Join(r.CacheDir, "src", slug, version)
+	srcDir, zipPath := r.versionPaths(slug, version)
 	marker := filepath.Join(srcDir, ".extracted")
 	if _, err := os.Stat(marker); err == nil {
 		return srcDir, nil // cache hit (re-checked under the per-key lock)
 	}
 
-	zipPath := filepath.Join(r.CacheDir, "zips", slug+"."+version+".zip")
 	if _, err := os.Stat(zipPath); err != nil {
 		if err := r.download(ctx, slug, version, zipPath); err != nil {
 			return "", err
@@ -347,12 +396,23 @@ func (r *Runner) reapOnce(maxBytes int64) {
 			continue
 		}
 		for _, de := range dirEntries {
+			// Never touch in-progress extraction/download artifacts
+			// (.extract-*, .part-*) and never reclaim a pinned (in-use) path.
+			if strings.HasPrefix(de.Name(), ".") {
+				continue
+			}
 			// src is nested src/<slug>/<version>; zips is flat zips/<file>.
 			if sub == "src" && de.IsDir() {
 				slugDir := filepath.Join(root, de.Name())
 				vers, _ := os.ReadDir(slugDir)
 				for _, v := range vers {
+					if strings.HasPrefix(v.Name(), ".") {
+						continue
+					}
 					p := filepath.Join(slugDir, v.Name())
+					if r.isPinned(p) {
+						continue
+					}
 					sz, mod := dirSize(p)
 					entries = append(entries, entry{p, sz, mod})
 					total += sz
@@ -360,6 +420,9 @@ func (r *Runner) reapOnce(maxBytes int64) {
 				continue
 			}
 			p := filepath.Join(root, de.Name())
+			if r.isPinned(p) {
+				continue
+			}
 			info, err := de.Info()
 			if err != nil {
 				continue
@@ -375,6 +438,12 @@ func (r *Runner) reapOnce(maxBytes int64) {
 	for _, e := range entries {
 		if total <= maxBytes {
 			break
+		}
+		// Re-check under the pin: a scan may have started after enumeration.
+		// Pin/unpin are atomic, so if it is still unpinned here no concurrent
+		// Run can be using this path (Run pins before touching the directory).
+		if r.isPinned(e.path) {
+			continue
 		}
 		if err := os.RemoveAll(e.path); err == nil {
 			total -= e.size

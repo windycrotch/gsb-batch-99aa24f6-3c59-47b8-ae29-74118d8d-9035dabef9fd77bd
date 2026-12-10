@@ -157,9 +157,18 @@ Every scan runs in a **separate child process** (`taint-web -scan-worker …`) �
 | `GET /api/job?id=` | one job with findings |
 | `GET /api/job/export?id=&format=json\|md` | download a report |
 | `POST /api/cancel?id=` | cancel a queued/running job |
+| `POST /api/cancel-batch?batch=` | cancel a whole batch at once (queued jobs never start; running jobs stop) |
+| `GET /api/batch?id=` | batch handle + live per-status counts |
 | `GET /api/diff?slug=&a=&b=` | finding delta between two scanned versions |
 | `GET /api/stats` | aggregate counters |
 | `GET /api/events` | Server-Sent Events stream of job updates |
+
+Submitting the same plugin version more than once — including concurrent
+submissions — never runs two scans: a duplicate of an in-flight scan shares
+that job, and a duplicate of a completed scan reuses its immutable cached
+result, so every version has exactly one conclusion. The disk reaper never
+evicts a version directory or zip while a scan is using it, and a reaped
+version is simply re-downloaded on the next scan.
 
 ## Mass-scanning safely (memory)
 

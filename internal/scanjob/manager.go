@@ -46,6 +46,11 @@ type Manager struct {
 	cache      map[string]*Job // cacheKey -> completed job (immutable once stored)
 	cacheOrder []string
 	cancels    map[string]context.CancelFunc
+	// inflight holds the single live job for a cacheKey whose result is not yet
+	// terminal. Concurrent duplicate submissions share this job instead of
+	// running a second scan, so two contradictory conclusions can never exist.
+	inflight map[string]*Job
+	batches  map[string]*BatchInfo
 
 	qmu     sync.Mutex
 	qcond   *sync.Cond
@@ -79,6 +84,8 @@ func New(cfg Config) *Manager {
 		jobs:     make(map[string]*Job),
 		cache:    make(map[string]*Job),
 		cancels:  make(map[string]context.CancelFunc),
+		inflight: make(map[string]*Job),
+		batches:  make(map[string]*BatchInfo),
 		subs:     make(map[int]chan Event),
 		nowFn:    time.Now,
 	}
@@ -113,22 +120,34 @@ func cloneJob(j *Job) *Job {
 	return &c
 }
 
-// Enqueue schedules a scan. On a cache hit (same slug+version already scanned)
-// it returns a completed clone immediately unless force is set.
-func (m *Manager) Enqueue(slug, name, version, batchID string, force bool) *Job {
-	job := &Job{
-		ID:         m.nextID(),
-		BatchID:    batchID,
-		Slug:       slug,
-		PluginName: name,
-		Version:    version,
-		Status:     StatusQueued,
-		QueuedAt:   m.now(),
-	}
+// BatchInfo is the handle for a group of jobs submitted together. A batch is a
+// unit of control: CancelBatch stops every job still owned by the batch.
+type BatchInfo struct {
+	ID        string    `json:"id"`
+	Slug      string    `json:"slug"`
+	CreatedAt time.Time `json:"created_at"`
+	// JobIDs is every job submitted as part of the batch, in submission order,
+	// including jobs that were de-duplicated against an existing submission.
+	JobIDs []string `json:"job_ids"`
+}
 
+// Enqueue schedules a scan.
+//
+// De-duplication guarantees a single outcome per plugin version:
+//   - If a completed result is cached (and force is false), a fresh done job
+//     reusing that immutable result is returned immediately.
+//   - If an identical scan is already queued or running — including a
+//     concurrent submission — the caller gets the same in-flight job instead of
+//     a second scan. Both callers then observe one identical conclusion.
+//   - force only bypasses the completed-result cache; it never starts a second
+//     concurrent scan of the same version.
+func (m *Manager) Enqueue(slug, name, version, batchID string, force bool) *Job {
 	m.mu.Lock()
+	key := cacheKey(slug, version)
+
 	if !force {
-		if cached, ok := m.cache[cacheKey(slug, version)]; ok {
+		if cached, ok := m.cache[key]; ok {
+			job := m.newJobLocked(slug, name, version, batchID)
 			job.Status = StatusDone
 			job.Findings = cached.Findings
 			job.Counts = cached.Counts
@@ -138,13 +157,28 @@ func (m *Manager) Enqueue(slug, name, version, batchID string, force bool) *Job 
 			job.StartedAt = m.now()
 			job.FinishedAt = m.now()
 			m.store(job)
+			m.linkBatchLocked(batchID, job.ID)
 			snap := cloneJob(job)
 			m.mu.Unlock()
 			m.broadcast(snap)
 			return snap
 		}
 	}
+
+	// Same version already in flight: share that job rather than run twice.
+	if existing, ok := m.inflight[key]; ok {
+		if batchID != "" {
+			m.linkBatchLocked(batchID, existing.ID)
+		}
+		snap := cloneJob(existing)
+		m.mu.Unlock()
+		return snap
+	}
+
+	job := m.newJobLocked(slug, name, version, batchID)
+	m.inflight[key] = job
 	m.store(job)
+	m.linkBatchLocked(batchID, job.ID)
 	snap := cloneJob(job)
 	m.mu.Unlock()
 
@@ -153,9 +187,40 @@ func (m *Manager) Enqueue(slug, name, version, batchID string, force bool) *Job 
 	return snap
 }
 
+// newJobLocked allocates a queued Job without registering it (caller holds m.mu).
+func (m *Manager) newJobLocked(slug, name, version, batchID string) *Job {
+	return &Job{
+		ID:         m.nextID(),
+		BatchID:    batchID,
+		Slug:       slug,
+		PluginName: name,
+		Version:    version,
+		Status:     StatusQueued,
+		QueuedAt:   m.now(),
+	}
+}
+
+// linkBatchLocked records jobID under its batch (caller holds m.mu).
+func (m *Manager) linkBatchLocked(batchID, jobID string) {
+	if batchID == "" {
+		return
+	}
+	b, ok := m.batches[batchID]
+	if !ok {
+		return // unknown batch handle; the job still carries BatchID for filtering
+	}
+	b.JobIDs = append(b.JobIDs, jobID)
+}
+
 // EnqueueBatch schedules many versions of one plugin under a shared batch id.
+// The returned BatchInfo tracks every job actually associated with the batch,
+// including de-duplicated submissions, so CancelBatch covers the whole request.
 func (m *Manager) EnqueueBatch(slug, name string, versions []string, force bool) (string, []*Job) {
+	m.mu.Lock()
 	batchID := "b" + strconv.FormatUint(m.nextSeq(), 36) + strconv.FormatInt(m.now().Unix(), 36)
+	m.batches[batchID] = &BatchInfo{ID: batchID, Slug: slug, CreatedAt: m.now()}
+	m.mu.Unlock()
+
 	jobs := make([]*Job, 0, len(versions))
 	for _, v := range versions {
 		jobs = append(jobs, m.Enqueue(slug, name, v, batchID, force))
@@ -186,6 +251,25 @@ func (m *Manager) store(job *Job) {
 		kept = append(kept, id)
 	}
 	m.order = kept
+	m.pruneBatchesLocked()
+}
+
+// pruneBatchesLocked drops batch handles whose jobs have all been evicted, so
+// the batches map stays bounded alongside the job history (caller holds m.mu).
+func (m *Manager) pruneBatchesLocked() {
+	for id, b := range m.batches {
+		alive := b.JobIDs[:0]
+		for _, jid := range b.JobIDs {
+			if _, ok := m.jobs[jid]; ok {
+				alive = append(alive, jid)
+			}
+		}
+		if len(alive) == 0 {
+			delete(m.batches, id)
+			continue
+		}
+		b.JobIDs = alive
+	}
 }
 
 // cacheStore records a completed job's result (caller holds m.mu) with a cap.
@@ -209,6 +293,20 @@ func (m *Manager) dispatch(job *Job) {
 	m.qcond.Signal()
 }
 
+// removePending drops a still-queued job from the worker queue so it can never
+// start after cancellation. A running job is no longer in the queue and is
+// unaffected.
+func (m *Manager) removePending(id string) {
+	m.qmu.Lock()
+	for i, j := range m.pending {
+		if j.ID == id {
+			m.pending = append(m.pending[:i], m.pending[i+1:]...)
+			break
+		}
+	}
+	m.qmu.Unlock()
+}
+
 func (m *Manager) worker() {
 	for {
 		m.qmu.Lock()
@@ -226,9 +324,20 @@ func (m *Manager) worker() {
 	}
 }
 
+// releaseInflightLocked frees the in-flight slot for a version, but only while
+// it still points at this job (a de-duplicated slot must never be clobbered).
+// Idempotent and safe under both cancellation and normal completion.
+func (m *Manager) releaseInflightLocked(job *Job) {
+	key := cacheKey(job.Slug, job.Version)
+	if cur, ok := m.inflight[key]; ok && cur.ID == job.ID {
+		delete(m.inflight, key)
+	}
+}
+
 func (m *Manager) runJob(job *Job) {
 	m.mu.Lock()
-	if job.Status.Terminal() { // canceled while queued
+	if job.Status.Terminal() { // canceled while still queued
+		m.releaseInflightLocked(job)
 		m.mu.Unlock()
 		return
 	}
@@ -257,7 +366,7 @@ func (m *Manager) runJob(job *Job) {
 	job.DurationMS = job.FinishedAt.Sub(job.StartedAt).Milliseconds()
 	switch {
 	case job.Status == StatusCanceled:
-		// already canceled; keep terminal state
+		// canceled mid-run; the terminal state was already broadcast by Cancel
 	case err == context.Canceled:
 		job.Status = StatusCanceled
 	case err != nil:
@@ -276,10 +385,14 @@ func (m *Manager) runJob(job *Job) {
 		}
 		m.cacheStore(job)
 	}
+	m.releaseInflightLocked(job)
+	alreadyTerminal := job.Status == StatusCanceled
 	snap := cloneJob(job)
 	m.mu.Unlock()
 	cancel()
-	m.broadcast(snap)
+	if !alreadyTerminal { // Cancel already broadcast the terminal canceled snapshot
+		m.broadcast(snap)
+	}
 }
 
 // Get returns a snapshot of a job by id.
@@ -311,7 +424,10 @@ func (m *Manager) List(batchID string) []*Job {
 	return out
 }
 
-// Cancel cancels a queued or running job. Returns false if unknown/terminal.
+// Cancel cancels a queued or running job. The job is moved to the terminal
+// canceled state synchronously, so every subsequent Get/List/event already
+// shows a final state; the runner's context is cancelled so a running scan
+// stops promptly. Returns false if the job is unknown or already terminal.
 func (m *Manager) Cancel(id string) bool {
 	m.mu.Lock()
 	j, ok := m.jobs[id]
@@ -319,10 +435,17 @@ func (m *Manager) Cancel(id string) bool {
 		m.mu.Unlock()
 		return false
 	}
-	if j.Status == StatusQueued {
-		j.Status = StatusCanceled
-		j.FinishedAt = m.now()
+	wasQueued := j.Status == StatusQueued
+	j.Status = StatusCanceled
+	j.FinishedAt = m.now()
+	if wasQueued {
+		// Never started: free its slot immediately so a resubmission can run,
+		// and pull it from the worker queue so it never downloads/scans.
+		m.releaseInflightLocked(j)
+		m.removePending(id)
 	}
+	// A running job keeps its inflight slot until the worker unwinds, preventing
+	// a resubmission from racing the still-stopping scan on the same directory.
 	cancel := m.cancels[id]
 	snap := cloneJob(j)
 	m.mu.Unlock()
@@ -331,6 +454,107 @@ func (m *Manager) Cancel(id string) bool {
 	}
 	m.broadcast(snap)
 	return true
+}
+
+// CancelBatchResult summarizes one batch cancellation.
+type CancelBatchResult struct {
+	BatchID  string `json:"batch_id"`
+	Canceled int    `json:"canceled"` // jobs moved to canceled by this call
+	Running  int    `json:"running"`  // of those, scans still unwinding at return
+}
+
+// CancelBatch cancels every non-terminal job that belongs to batchID.
+//
+// Queued jobs are marked canceled before any worker can start them (they will
+// never download or scan); running jobs are marked terminal immediately and
+// their contexts cancelled so they stop within the runner's shutdown latency.
+// The whole operation is O(n) map/string work with no I/O on the hot path, so
+// cancelling hundreds of queued tasks stays well under the latency budget.
+func (m *Manager) CancelBatch(batchID string) (CancelBatchResult, bool) {
+	m.mu.Lock()
+	b, ok := m.batches[batchID]
+	if !ok {
+		// Fall back to any live job carrying this batch id.
+		b = &BatchInfo{ID: batchID}
+		seen := make(map[string]struct{})
+		for _, id := range m.order {
+			if j := m.jobs[id]; j != nil && j.BatchID == batchID {
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				seen[id] = struct{}{}
+				b.JobIDs = append(b.JobIDs, id)
+			}
+		}
+		if len(b.JobIDs) == 0 {
+			m.mu.Unlock()
+			return CancelBatchResult{}, false
+		}
+	}
+
+	res := CancelBatchResult{BatchID: batchID}
+	type stop struct {
+		cancel context.CancelFunc
+		snap   *Job
+	}
+	var stops []stop
+	for _, id := range b.JobIDs {
+		j := m.jobs[id]
+		if j == nil || j.Status.Terminal() {
+			continue
+		}
+		wasQueued := j.Status == StatusQueued
+		j.Status = StatusCanceled
+		j.FinishedAt = m.now()
+		if wasQueued {
+			m.releaseInflightLocked(j)
+			m.removePending(id)
+		} else {
+			res.Running++
+		}
+		res.Canceled++
+		stops = append(stops, stop{cancel: m.cancels[id], snap: cloneJob(j)})
+	}
+	m.mu.Unlock()
+
+	for _, st := range stops {
+		if st.cancel != nil {
+			st.cancel()
+		}
+		m.broadcast(st.snap)
+	}
+	return res, true
+}
+
+// Batch returns a snapshot of a batch handle.
+func (m *Manager) Batch(batchID string) (*BatchInfo, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	b, ok := m.batches[batchID]
+	if !ok {
+		return nil, false
+	}
+	cp := *b
+	cp.JobIDs = append([]string(nil), b.JobIDs...)
+	return &cp, true
+}
+
+// CountByStatus tallies jobs in a batch (or all jobs when batchID is empty).
+func (m *Manager) CountByStatus(batchID string) map[Status]int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[Status]int)
+	for _, id := range m.order {
+		j := m.jobs[id]
+		if j == nil {
+			continue
+		}
+		if batchID != "" && j.BatchID != batchID {
+			continue
+		}
+		out[j.Status]++
+	}
+	return out
 }
 
 // ScannedVersions returns the set of versions of slug with a cached result.

@@ -31,6 +31,8 @@ func (s *apiServer) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/job", s.handleJob)
 	mux.HandleFunc("GET /api/job/export", s.handleExport)
 	mux.HandleFunc("POST /api/cancel", s.handleCancel)
+	mux.HandleFunc("POST /api/cancel-batch", s.handleCancelBatch)
+	mux.HandleFunc("GET /api/batch", s.handleBatch)
 	mux.HandleFunc("GET /api/diff", s.handleDiff)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	mux.HandleFunc("GET /api/events", s.handleEvents)
@@ -156,6 +158,42 @@ func (s *apiServer) handleCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpError(w, http.StatusConflict, "job not cancelable")
+}
+
+// handleCancelBatch stops an entire submission as one unit: queued jobs never
+// start, running jobs are moved to the terminal canceled state and signalled
+// to stop. After it returns, every job in the batch reports a final state.
+func (s *apiServer) handleCancelBatch(w http.ResponseWriter, r *http.Request) {
+	batchID := strings.TrimSpace(r.URL.Query().Get("batch"))
+	if batchID == "" {
+		httpError(w, http.StatusBadRequest, "missing batch")
+		return
+	}
+	res, ok := s.mgr.CancelBatch(batchID)
+	if !ok {
+		httpError(w, http.StatusNotFound, "batch not found")
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+// handleBatch returns the batch handle plus live per-status counts so the UI
+// can confirm that no intermediate states remain after cancellation.
+func (s *apiServer) handleBatch(w http.ResponseWriter, r *http.Request) {
+	batchID := strings.TrimSpace(r.URL.Query().Get("id"))
+	if batchID == "" {
+		httpError(w, http.StatusBadRequest, "missing id")
+		return
+	}
+	info, ok := s.mgr.Batch(batchID)
+	if !ok {
+		httpError(w, http.StatusNotFound, "batch not found")
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"batch":  info,
+		"status": s.mgr.CountByStatus(batchID),
+	})
 }
 
 func (s *apiServer) handleDiff(w http.ResponseWriter, r *http.Request) {

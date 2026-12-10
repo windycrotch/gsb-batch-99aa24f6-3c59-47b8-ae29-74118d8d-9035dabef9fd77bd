@@ -339,6 +339,7 @@ function maxQueued(jobs) { return Math.max(...jobs.map((j) => new Date(j.queued_
 function renderBatch(jobs) {
   jobs.sort((a, b) => a.version < b.version ? 1 : -1);
   const done = jobs.filter((j) => j.status === "done" || j.status === "failed" || j.status === "skipped" || j.status === "canceled").length;
+  const active = jobs.some((j) => j.status === "queued" || j.status === "downloading" || j.status === "scanning");
   const pct = Math.round((done / jobs.length) * 100);
   const totals = jobs.reduce((acc, j) => {
     if (j.counts) { acc.critical += j.counts.critical; acc.high += j.counts.high; acc.medium += j.counts.medium; acc.low += j.counts.low; acc.total += j.counts.total; }
@@ -350,6 +351,12 @@ function renderBatch(jobs) {
       h("span", { class: "muted", text: done + "/" + jobs.length + " done" }),
       h("div", { class: "progress" }, h("div", { style: "width:" + pct + "%" })),
       countPills(totals) || null,
+      active
+        ? h("button", {
+            class: "btn danger sm",
+            onclick: (e) => { e.stopPropagation(); cancelBatch(jobs[0].batch_id); },
+          }, "Cancel batch")
+        : null,
     ),
   );
   for (const j of jobs) box.append(renderJobRow(j, true));
@@ -372,6 +379,14 @@ function renderJobRow(j, inBatch) {
 async function cancelJob(id) {
   try { await api.post("/api/cancel?id=" + encodeURIComponent(id)); toast("Canceled", "ok"); }
   catch (err) { toast(err.message, "err"); }
+}
+
+async function cancelBatch(batchID) {
+  if (!batchID) return;
+  try {
+    const res = await api.post("/api/cancel-batch?batch=" + encodeURIComponent(batchID));
+    toast("Batch canceled (" + res.canceled + " job" + (res.canceled === 1 ? "" : "s") + ")", "ok");
+  } catch (err) { toast(err.message, "err"); }
 }
 
 /* ---------- findings drawer ---------- */
