@@ -61,11 +61,26 @@ func (w *Worker) handleWorkerMessage(rw http.ResponseWriter, r *http.Request, p 
 		return
 	}
 
+	// Idempotency boundary: retries of the same logical delivery carry the
+	// same DeliveryID. A duplicate is acknowledged with 200 (so the sender
+	// stops retrying) but is never dispatched to a runnable again, guaranteeing
+	// the message is executed at most once despite ambiguous responses.
+	if m.DeliveryID != "" && !w.dd.Remember(m.DeliveryID) {
+		w.l.Debugf("worker: ignoring duplicate delivery %s for message %s", m.DeliveryID, m.Name)
+		rw.WriteHeader(http.StatusOK)
+		return
+	}
+
 	// Log
 	w.l.Debugf("worker: handling worker message %s", m.Name)
 
 	// Dispatch
 	w.d.Dispatch(&m)
+
+	// The message has been accepted into the local dispatcher. A 200 tells the
+	// sender the delivery was confirmed; execution results still flow
+	// asynchronously through the existing runnable.done flow.
+	rw.WriteHeader(http.StatusOK)
 }
 
 func (w *Worker) template(c []byte) httprouter.Handle {

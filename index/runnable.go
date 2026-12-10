@@ -38,10 +38,13 @@ func (i *Index) updateRunnableStatus(m *astibob.Message) (err error) {
 		return
 	}
 
-	// Get runnable
+	// Get runnable and update its status atomically. The lock must be held
+	// across the read-modify-write because workers()/toMessage() read the same
+	// map concurrently while console refreshes and status events arrive.
 	w.mr.Lock()
+	defer w.mr.Unlock()
+
 	r, ok := w.rs[*m.From.Name]
-	w.mr.Unlock()
 
 	// No runnable
 	if !ok {

@@ -145,6 +145,57 @@ w.RegisterToIndex()
 w.Wait()
 ```
 
+# Reliability of cross-worker delivery
+
+Cross-worker messages are delivered through the `delivery` package instead of a
+bare `POST /api/messages`. The behavior is:
+
+- **Confirmed**: a delivery only succeeds when the target worker answers
+  `2xx`. Any other outcome is surfaced to the caller (`SendMessage` returns an
+  error, and an `OnDone` callback is invoked with `success == false`).
+- **Bounded retry**: an unreachable target is retried at most
+  `DefaultMaxAttempts` (3) times with exponential backoff, so a single
+  message converges in about one second — never silently dropped.
+- **Idempotent**: every logical delivery carries a stable `DeliveryID` (JSON
+  field `did`) reused by all retries. The receiving worker remembers recent
+  IDs and acknowledges duplicates with `200` without dispatching them again,
+  so a message is executed at most once even when a response is ambiguous.
+- **Liveness gating**: a worker that disappears from the registry (its
+  websocket dropped or the index declared it dead) is marked offline. Sending
+  to it fails fast with `delivery.ErrTargetOffline` without any network
+  request, and retries already in flight to it are canceled immediately.
+- **Resynchronized**: workers reconnect to the index with a short exponential
+  backoff and re-register, republishing their full capability list. The index
+  also probes worker HTTP endpoints so the console drops a dead machine's
+  capabilities within 2 seconds and restores them within 5 seconds.
+- **Cancelable**: `Worker.Close()` cancels in-flight retries and waits for
+  every delivery goroutine to unwind, so the process performs no network
+  write after shutdown.
+
+The retry/backoff policy can be tuned through `worker.Options.Delivery`:
+
+```go
+w := worker.New("Worker #1", worker.Options{
+    Delivery: delivery.Policy{
+        MaxAttempts:    3,
+        InitialBackoff: 100 * time.Millisecond,
+        MaxBackoff:     300 * time.Millisecond,
+        RequestTimeout: 250 * time.Millisecond,
+        MaxDuration:    1500 * time.Millisecond,
+    },
+}, l)
+```
+
+Run the delivery test suite with:
+
+```
+$ go test ./worker/... -run TestDelivery -count=5
+$ go test ./worker/... -run TestConcurrentDelivery -race -count=5
+$ go test ./worker/... -run TestDeliveryBudget -count=3
+$ go test ./worker/... -run TestShutdownCancel -count=5
+$ go test ./delivery/... ./index/... -race
+```
+
 # Abilities
 
 The framework comes with a few abilities located in the `abilities` folder:

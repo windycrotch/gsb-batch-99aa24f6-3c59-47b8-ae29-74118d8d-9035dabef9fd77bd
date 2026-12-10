@@ -37,18 +37,23 @@ const (
 )
 
 type Message struct {
-	From    Identifier      `json:"from"`
-	ID      int             `json:"id,omitempty"`
-	Name    string          `json:"name"`
-	Payload json.RawMessage `json:"payload,omitempty"`
-	To      *Identifier     `json:"to,omitempty"`
+	From Identifier `json:"from"`
+	ID   int        `json:"id,omitempty"`
+	// DeliveryID is a stable identifier assigned to one logical cross-machine
+	// delivery. Every retry of the same delivery reuses it so the receiver can
+	// deduplicate and never execute a retried message more than once.
+	DeliveryID string          `json:"did,omitempty"`
+	Name       string          `json:"name"`
+	Payload    json.RawMessage `json:"payload,omitempty"`
+	To         *Identifier     `json:"to,omitempty"`
 }
 
 func (m *Message) Clone() (o *Message) {
 	// Create message
 	o = &Message{
-		From: *m.From.Clone(),
-		Name: m.Name,
+		From:       *m.From.Clone(),
+		DeliveryID: m.DeliveryID,
+		Name:       m.Name,
 	}
 
 	// Clone to

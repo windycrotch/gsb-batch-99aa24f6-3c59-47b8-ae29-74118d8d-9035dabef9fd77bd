@@ -1,28 +1,28 @@
 package worker
 
 import (
-	"bytes"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"sync"
 
 	"github.com/asticode/go-astibob"
+	"github.com/asticode/go-astibob/delivery"
 	"github.com/asticode/go-astikit"
 	"github.com/asticode/go-astiws"
 )
 
 type Options struct {
-	Index  astibob.ServerOptions `toml:"index"`
-	Server astibob.ServerOptions `toml:"server"`
+	Index    astibob.ServerOptions `toml:"index"`
+	Server   astibob.ServerOptions `toml:"server"`
+	Delivery delivery.Policy       `toml:"delivery"`
 }
 
 type Worker struct {
-	ch   *http.Client
 	cw   *astiws.Client
 	d    *astibob.Dispatcher
-	ds   map[int]OnDone // On done callbacks indexed by message id
+	dd   *delivery.Dedup   // Receiver-side idempotency cache for retried deliveries
+	dm   *delivery.Manager // Reliable cross-worker delivery manager
+	ds   map[int]OnDone    // On done callbacks indexed by message id
 	id   int
 	l    astikit.SeverityLogger
 	ls   map[string]map[string]map[string]bool // Worker's listenables indexed by worker --> runnable --> message
@@ -46,8 +46,8 @@ type Worker struct {
 func New(name string, o Options, l astikit.StdLogger) (w *Worker) {
 	// Create worker
 	w = &Worker{
-		ch:   &http.Client{},
 		cw:   astiws.NewClient(astiws.ClientConfiguration{}, l),
+		dd:   delivery.NewDedup(0, 0),
 		ds:   make(map[int]OnDone),
 		l:    astikit.AdaptStdLogger(l),
 		ls:   make(map[string]map[string]map[string]bool),
@@ -66,6 +66,12 @@ func New(name string, o Options, l astikit.StdLogger) (w *Worker) {
 		w:    astikit.NewWorker(astikit.WorkerOptions{Logger: l}),
 		ws:   make(map[string]*worker),
 	}
+
+	// Create reliable delivery manager
+	w.dm = delivery.NewManager(delivery.Options{
+		Policy: o.Delivery,
+		Logger: l,
+	})
 
 	// Create dispatcher
 	w.d = astibob.NewDispatcher(w.w.Context(), w.w.NewTask, w.l)
@@ -109,17 +115,38 @@ func (w *Worker) On(c astibob.DispatchConditions, h astibob.MessageHandler) {
 
 // Close closes the worker properly
 func (w *Worker) Close() error {
+	var errs []error
+
+	// Close cancels retries waiting in backoff and aborts in-flight HTTP
+	// requests, then waits for every active Send to unwind. After this no
+	// delivery goroutine writes to the network.
+	if w.dm != nil {
+		if err := w.dm.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// Cancel the root context so reconnect loops and background tasks stop
+	// before the websocket client is closed. Stop is idempotent, so this is
+	// safe after signal handling stopped the worker.
+	w.w.Stop()
+
 	// Close dispatcher
 	w.d.Close()
 
 	// Close client
 	if w.cw != nil {
 		if err := w.cw.Close(); err != nil {
-			w.l.Error(fmt.Errorf("worker: closing client failed: %w", err))
+			errs = append(errs, fmt.Errorf("worker: closing client failed: %w", err))
 		}
 	}
-	return nil
+
+	return errors.Join(errs...)
 }
+
+// Delivery exposes the reliable delivery manager (mainly for tests and
+// integrations that drive liveness or send directly).
+func (w *Worker) Delivery() *delivery.Manager { return w.dm }
 
 func (w *Worker) workerIdentifier() *astibob.Identifier {
 	return astibob.NewWorkerIdentifier(w.name)
@@ -163,13 +190,21 @@ func (w *Worker) sendMessageToWorker(m *astibob.Message) (err error) {
 
 	// Invalid to
 	if m.To == nil {
+		// A malformed message is a caller bug, not an offline target.
+		w.notifyDoneFailure(m.ID)
 		err = fmt.Errorf("worker: no to")
 		return
 	}
 
-	// Get workers
-	var ws []*worker
-	if tw := m.To.WorkerName(); tw != "" {
+	// Resolve targets under the registry lock. The snapshot (name + address)
+	// is handed to the delivery manager which re-checks liveness atomically
+	// before every attempt, so a concurrent unregister can never route a
+	// request to a removed worker.
+	var targets []delivery.Target
+
+	// Explicit target
+	tw := m.To.WorkerName()
+	if tw != "" {
 		// Only send message to other workers
 		if tw == w.name {
 			return
@@ -182,82 +217,79 @@ func (w *Worker) sendMessageToWorker(m *astibob.Message) (err error) {
 
 		// No worker
 		if !ok {
-			err = fmt.Errorf("worker: worker %s doesn't exist", tw)
+			// The registry no longer knows this target (unregistered after a
+			// disconnect). Treat it as offline: no network request is made.
+			if m.ID > 0 {
+				w.notifyDoneFailure(m.ID)
+			}
+			err = fmt.Errorf("worker: worker %s doesn't exist: %w", tw, delivery.ErrTargetOffline)
 			return
 		}
 
 		// Append
-		ws = append(ws, mw)
+		targets = append(targets, delivery.Target{Name: mw.name, Addr: mw.addr})
 	} else {
-		// Lock
+		// Broadcast: loop through every known other worker.
 		w.mw.Lock()
-
-		// Loop through workers
 		for _, mw := range w.ws {
-			// Same worker
 			if mw.name == w.name {
 				continue
 			}
-
-			// Append
-			ws = append(ws, mw)
+			targets = append(targets, delivery.Target{Name: mw.name, Addr: mw.addr})
 		}
-
-		// Unlock
 		w.mw.Unlock()
 	}
 
-	// Loop through workers
-	for _, mw := range ws {
+	// Deliver to each target with confirmed, bounded-retry semantics.
+	var errs []error
+	for _, t := range targets {
 		// Log
-		w.l.Debugf("worker: sending message %s to worker %s", m.Name, mw.name)
+		w.l.Debugf("worker: sending message %s to worker %s", m.Name, t.Name)
 
-		// Marshal
-		var b []byte
-		if b, err = json.Marshal(m); err != nil {
-			err = fmt.Errorf("worker: marshaling failed: %w", err)
-			return
-		}
+		// The delivery manager owns retry/backoff, cancellation and liveness.
+		sendErr := w.dm.Send(w.w.Context(), t.Name, m)
+		if sendErr != nil {
+			sendErr = fmt.Errorf("worker: reliable delivery to worker %s failed: %w", t.Name, sendErr)
+			w.l.Error(sendErr)
+			errs = append(errs, sendErr)
 
-		// Send request
-		if err = w.sendRequestToWorker(http.MethodPost, fmt.Sprintf("%s/api/messages", mw.addr), bytes.NewReader(b)); err != nil {
-			err = fmt.Errorf("worker: sending request to worker %s failed: %w", mw.name, err)
-			return
+			// If the caller registered an OnDone callback (SendMessage with
+			// OnDone), the transport failure is the definitive result: surface
+			// it as a failed done callback instead of leaving the caller
+			// waiting for a RunnableDone that will never come.
+			w.notifyDoneFailure(m.ID)
 		}
+	}
+
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 	return
 }
 
-func (w *Worker) sendRequestToWorker(method, url string, body io.Reader) (err error) {
-	// Create request
-	var req *http.Request
-	if req, err = http.NewRequest(method, url, body); err != nil {
-		err = fmt.Errorf("worker: creating request failed: %w", err)
+// notifyDoneFailure invokes and removes the OnDone callback registered for a
+// message id when reliable transport fails terminally. It is a no-op for
+// messages without an id or without a callback.
+func (w *Worker) notifyDoneFailure(id int) {
+	if id <= 0 {
 		return
 	}
 
-	// Send request
-	var resp *http.Response
-	if resp, err = w.ch.Do(req); err != nil {
-		err = fmt.Errorf("worker: sending request failed: %w", err)
+	// Get and remove callback under the callback lock
+	w.md.Lock()
+	c, ok := w.ds[id]
+	if ok {
+		delete(w.ds, id)
+	}
+	w.md.Unlock()
+
+	// No callback
+	if !ok || c == nil {
 		return
 	}
-	defer resp.Body.Close()
 
-	// Check status code
-	if resp.StatusCode != http.StatusOK {
-		// Unmarshal
-		// We silence the error since there may not be an error message in the response
-		var e astibob.Error
-		json.NewDecoder(resp.Body).Decode(&e)
-
-		// Log
-		if e.Message != "" {
-			err = fmt.Errorf("worker: response error message is %s", e.Message)
-		} else {
-			err = fmt.Errorf("worker: response status code is %d", resp.StatusCode)
-		}
-		return
+	// Report failure to the caller
+	if err := c(false); err != nil {
+		w.l.Error(fmt.Errorf("worker: on done (transport failure) failed: %w", err))
 	}
-	return
 }

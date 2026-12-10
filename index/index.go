@@ -1,6 +1,7 @@
 package index
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -19,37 +20,48 @@ type Index struct {
 	c  *http.Client
 	d  *astibob.Dispatcher
 	l  astikit.SeverityLogger
-	mu *sync.Mutex // Locks us
-	mw *sync.Mutex // Locks ws
+	lm *livenessMonitor // Active worker reachability probes for fast console status
+	mu *sync.Mutex      // Locks us
+	mw *sync.Mutex      // Locks ws and reg
 	o  Options
 	r  *resources
-	t  *astikit.Templater
-	us map[string]map[string]bool // UI message names indexed by message --> ui
-	w  *astikit.Worker
-	ws map[string]*worker // Workers indexed by name
-	wu *astiws.Manager
-	ww *astiws.Manager
+	// reg keeps the last successful registration payload per worker so a
+	// worker whose HTTP endpoint answers probes again can be republished to
+	// the console without waiting for the websocket reconnect deadline.
+	reg map[string]astibob.Worker
+	t   *astikit.Templater
+	us  map[string]map[string]bool // UI message names indexed by message --> ui
+	w   *astikit.Worker
+	ws  map[string]*worker // Workers indexed by name
+	wu  *astiws.Manager
+	ww  *astiws.Manager
 }
 
 // New creates a new index
 func New(o Options, l astikit.StdLogger) (i *Index, err error) {
 	// Create index
 	i = &Index{
-		c:  &http.Client{},
-		l:  astikit.AdaptStdLogger(l),
-		mu: &sync.Mutex{},
-		mw: &sync.Mutex{},
-		o:  o,
-		t:  astikit.NewTemplater(),
-		us: make(map[string]map[string]bool),
-		w:  astikit.NewWorker(astikit.WorkerOptions{Logger: l}),
-		ws: make(map[string]*worker),
-		wu: astiws.NewManager(astiws.ManagerConfiguration{}, l),
-		ww: astiws.NewManager(astiws.ManagerConfiguration{}, l),
+		c:   &http.Client{},
+		l:   astikit.AdaptStdLogger(l),
+		mu:  &sync.Mutex{},
+		mw:  &sync.Mutex{},
+		o:   o,
+		reg: make(map[string]astibob.Worker),
+		t:   astikit.NewTemplater(),
+		us:  make(map[string]map[string]bool),
+		w:   astikit.NewWorker(astikit.WorkerOptions{Logger: l}),
+		ws:  make(map[string]*worker),
+		wu:  astiws.NewManager(astiws.ManagerConfiguration{}, l),
+		ww:  astiws.NewManager(astiws.ManagerConfiguration{}, l),
 	}
 
 	// Add resources
 	i.r = newResources(i.l)
+
+	// Create the active liveness monitor. It drives the same
+	// worker.disconnected broadcast used by the console and the other workers.
+	i.lm = newLivenessMonitor(i.l, i.onLivenessDead, i.onLivenessAlive)
+	i.lm.run()
 
 	// Create dispatcher
 	i.d = astibob.NewDispatcher(i.w.Context(), i.w.NewTask, i.l)
@@ -85,23 +97,35 @@ func New(o Options, l astikit.StdLogger) (i *Index, err error) {
 
 // Close closes the index properly
 func (i *Index) Close() error {
+	var errs []error
+
+	// Stop the liveness prober and wait for in-flight probes
+	if i.lm != nil {
+		i.lm.stop()
+	}
+
 	// Close dispatcher
 	i.d.Close()
 
 	// Close ui clients
 	if i.wu != nil {
 		if err := i.wu.Close(); err != nil {
-			i.l.Error(fmt.Errorf("index: closing ui clients failed: %w", err))
+			errs = append(errs, fmt.Errorf("index: closing ui clients failed: %w", err))
 		}
 	}
 
 	// Close worker clients
 	if i.ww != nil {
 		if err := i.ww.Close(); err != nil {
-			i.l.Error(fmt.Errorf("index: closing worker clients failed: %w", err))
+			errs = append(errs, fmt.Errorf("index: closing worker clients failed: %w", err))
 		}
 	}
-	return nil
+
+	// Stop the root worker context so the HTTP server and background tasks
+	// shut down. Idempotent via sync.Once.
+	i.w.Stop()
+
+	return errors.Join(errs...)
 }
 
 // HandleSignals handles signals
@@ -143,17 +167,20 @@ func sendMessage(l astikit.SeverityLogger, m *astibob.Message, label string, wm 
 		})
 	}
 
-	// Loop through clients
+	// Loop through clients. A single broken client must not prevent delivery to
+	// the remaining ones: aborting on the first failure would leave the
+	// disconnected/resynchronized view inconsistent for every healthy peer.
+	var errs []error
 	for _, c := range cs {
 		// Log
 		l.Debugf("index: sending %s message to %s with client %p", m.Name, label, c)
 
 		// Write
-		if err = c.WriteJSON(m); err != nil {
-			err = fmt.Errorf("index: writing JSON message failed: %w", err)
-			return
+		if err := c.WriteJSON(m); err != nil {
+			errs = append(errs, fmt.Errorf("index: writing JSON message failed: %w", err))
 		}
 	}
+	err = errors.Join(errs...)
 	return
 }
 
