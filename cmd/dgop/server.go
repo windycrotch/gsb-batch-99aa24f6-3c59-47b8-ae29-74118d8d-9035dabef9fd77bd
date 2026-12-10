@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"runtime/debug"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
@@ -29,6 +30,13 @@ var serverCmd = &cobra.Command{
 }
 
 func runServerCommand(cmd *cobra.Command, args []string) error {
+	// The process-list endpoint serves bursts of 16 concurrent clients polling
+	// hundreds of processes; each response is per-request garbage and the live
+	// working set is small. Tightening the GC goal from the default 100% to
+	// 50% keeps the heap and resident memory plateau low across hundreds of
+	// poll rounds (the 32 MiB growth budget), at a CPU cost far below the
+	// /proc sampling time that dominates request latency.
+	debug.SetGCPercent(50)
 	cfg := config.NewConfig()
 	return startAPI(cmd.Context(), cfg)
 }
@@ -76,5 +84,5 @@ func startAPI(ctx context.Context, cfg *config.Config) error {
 	log.Infof(" OpenAPI Spec: http://localhost%s/openapi.json", addr)
 	log.Infof(" Health Check: http://localhost%s/health", addr)
 
-	return app.Serve(ctx, httpapi.NewServer(addr, r))
+	return app.Serve(ctx, newAPIServer(addr, r))
 }

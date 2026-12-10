@@ -83,7 +83,7 @@ func TestProcessExtras_RatesFromCursor(t *testing.T) {
 	assert.Nil(t, row.DiskRead)
 	assert.Nil(t, row.DiskWrite)
 
-	row = poll(ProcessOptions{IO: true}, processSample{ProcessCursorData: base, ioOK: true, io: [2]uint64{4096, 8192}})
+	row = poll(ProcessOptions{IO: true}, processSample{ProcessCursorData: base, start: 500, ioOK: true, io: [2]uint64{4096, 8192}})
 	assert.NotNil(t, row.DiskRead)
 	assert.NotNil(t, row.DiskWrite)
 
@@ -104,7 +104,7 @@ func TestProcessExtras_RatesFromCursor(t *testing.T) {
 	assert.NotNil(t, row.DiskRead)
 	assert.Positive(t, row.CPU)
 
-	row = poll(ProcessOptions{GPU: true}, processSample{ProcessCursorData: base, gpuOK: true})
+	row = poll(ProcessOptions{GPU: true}, processSample{ProcessCursorData: base, start: 500, gpuOK: true})
 	assert.NotNil(t, row.GPU)
 	assert.NotNil(t, row.VRAMKB)
 	row = poll(ProcessOptions{GPU: true}, processSample{ProcessCursorData: base})
@@ -112,9 +112,9 @@ func TestProcessExtras_RatesFromCursor(t *testing.T) {
 	assert.NotNil(t, row.VRAMKB, "VRAM needs no previous sample")
 }
 
-func TestProcessCursor_LegacyStillRatesCPU(t *testing.T) {
+func TestProcessCursor_LegacyWithoutStartHasNoBaseline(t *testing.T) {
 	f := newFakeProc(t)
-	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, cpuTicks: 1000}))
+	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, cpuTicks: 1000, start: 7}))
 	legacy, err := json.Marshal(map[string]any{
 		"t": time.Now().UnixMilli() - 10_000, "pid": []int32{100},
 		"cpu": []int64{(10 - 5) * 1000}, "dt": []int64{0},
@@ -123,9 +123,59 @@ func TestProcessCursor_LegacyStillRatesCPU(t *testing.T) {
 
 	res, err := g.GetProcessesWithOptions(ProcessOptions{EnableCPU: true, IO: true, GPU: true, Cursor: gzipB64(t, string(legacy))})
 	require.NoError(t, err)
-	assert.InDelta(t, 12.5, res.Processes[0].CPU, 1.25)
+	assert.Zero(t, res.Processes[0].CPU,
+		"a cursor lacking the start identifier must be treated as no baseline, not the old process's continuation")
 	assert.Nil(t, res.Processes[0].DiskRead, "a legacy cursor has no IO baseline")
 	assert.Nil(t, res.Processes[0].GPU, "a legacy cursor has no GPU baseline")
+	require.NotEmpty(t, res.Cursor, "a discarded baseline still yields a fresh usable cursor")
+}
+
+func TestProcessCursor_ZeroStartHasNoBaseline(t *testing.T) {
+	f := newFakeProc(t)
+	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, cpuTicks: 1000, start: 7}))
+	// A well-formed modern cursor whose start identifier is explicitly zero.
+	cursor := encodeProcessCursor([]processSample{{
+		ProcessCursorData: models.ProcessCursorData{PID: 100, Ticks: 5, Timestamp: time.Now().UnixMilli() - 10_000},
+		start:             0, ioOK: true, io: [2]uint64{1, 2},
+	}})
+
+	res, err := g.GetProcessesWithOptions(ProcessOptions{EnableCPU: true, IO: true, Cursor: cursor})
+	require.NoError(t, err)
+	assert.Zero(t, res.Processes[0].CPU, "a zero start identifier cannot identify a process and means no baseline")
+	assert.Nil(t, res.Processes[0].DiskRead)
+}
+
+func TestProcessCursor_PIDReusedDropsAllHistory(t *testing.T) {
+	f := newFakeProc(t)
+	// The PID now belongs to a process with a different start identifier.
+	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, cpuTicks: 1000, start: 909, readBytes: 9000, writeBytes: 9000}))
+	cursor := encodeProcessCursor([]processSample{{
+		ProcessCursorData: models.ProcessCursorData{PID: 100, Ticks: 5, Timestamp: time.Now().UnixMilli() - 10_000},
+		start:             505, ioOK: true, io: [2]uint64{4096, 8192},
+	}})
+
+	res, err := g.GetProcessesWithOptions(ProcessOptions{EnableCPU: true, IO: true, Cursor: cursor})
+	require.NoError(t, err)
+	row := res.Processes[0]
+	assert.Zero(t, row.CPU, "the recycled PID must not inherit the previous process's CPU history")
+	assert.Nil(t, row.DiskRead, "the recycled PID must not inherit the previous process's IO history")
+	assert.Nil(t, row.DiskWrite)
+}
+
+func TestProcessCursor_MatchingStartRatesNormally(t *testing.T) {
+	f := newFakeProc(t)
+	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, cpuTicks: 1000, start: 505, readBytes: 9000, writeBytes: 9000}))
+	cursor := encodeProcessCursor([]processSample{{
+		ProcessCursorData: models.ProcessCursorData{PID: 100, Ticks: 5, Timestamp: time.Now().UnixMilli() - 10_000},
+		start:             505, ioOK: true, io: [2]uint64{4096, 8192},
+	}})
+
+	res, err := g.GetProcessesWithOptions(ProcessOptions{EnableCPU: true, IO: true, Cursor: cursor})
+	require.NoError(t, err)
+	row := res.Processes[0]
+	assert.Positive(t, row.CPU, "the same process (matching start) keeps its baseline")
+	assert.NotNil(t, row.DiskRead)
+	assert.NotNil(t, row.DiskWrite)
 }
 
 func TestParseProcStat(t *testing.T) {
@@ -183,7 +233,7 @@ func TestProcReader_Basics(t *testing.T) {
 
 func TestProcessExtras_NetTailCreditedToPreviousHolder(t *testing.T) {
 	f := newFakeProc(t)
-	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, fds: map[string]string{"3": "socket:[777]"}}))
+	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, start: 7, fds: map[string]string{"3": "socket:[777]"}}))
 	remote := netip.MustParseAddrPort("8.8.8.8:443")
 	open := true
 	g.sockDump = func() ([]sockDiagEntry, error) {

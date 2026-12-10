@@ -36,6 +36,7 @@ func (self *HandlerGroup) Processes(ctx context.Context, input *ProcessInput) (*
 	result, err := self.srv.Gops.GetProcessesWithOptions(gops.ProcessOptions{
 		SortBy: input.SortBy, Limit: input.Limit, EnableCPU: enableCPU, Cursor: input.Cursor,
 		MergeChildren: input.MergeChildren, GPU: input.GPU, GPUPciIds: input.GPUPciIds, IO: input.IO, Net: input.Net, Members: input.Members,
+		Ctx: ctx,
 	})
 	if err != nil {
 		log.Error("Error getting process info")

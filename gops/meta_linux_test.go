@@ -23,7 +23,7 @@ func rowFor(procs []*models.ProcessInfo, pid int32) *models.ProcessInfo {
 
 func TestGetMetaProcessModifiers(t *testing.T) {
 	f := newFakeProc(t)
-	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, cpuTicks: 1000, readBytes: 4096}))
+	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, cpuTicks: 1000, start: 7, readBytes: 4096}))
 	ctx := context.Background()
 	for _, mods := range [][]string{{"processes", "process-io"}, {"process-io"}} {
 		first, err := g.GetMeta(ctx, mods, MetaParams{EnableCPU: true})
@@ -49,7 +49,7 @@ func TestGetMetaProcessModifiers(t *testing.T) {
 
 func TestGetMetaProcessGPUModifier(t *testing.T) {
 	f := newFakeProc(t)
-	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100}))
+	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, start: 7}))
 	ctx := context.Background()
 	mods := []string{"processes", "process-gpu"}
 	first, err := g.GetMeta(ctx, mods, MetaParams{})
@@ -66,7 +66,7 @@ func TestGetMetaProcessGPUModifier(t *testing.T) {
 
 func TestGetMetaTogglingModifiersKeepsCPURates(t *testing.T) {
 	f := newFakeProc(t)
-	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, cpuTicks: 1000}))
+	g := procTestUtil(t, f, f.add(fakeProcess{pid: 100, cpuTicks: 1000, start: 7}))
 	ctx := context.Background()
 	first, err := g.GetMeta(ctx, []string{"processes"}, MetaParams{EnableCPU: true})
 	require.NoError(t, err)

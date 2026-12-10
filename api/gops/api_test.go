@@ -99,7 +99,15 @@ func TestProcessesPassesOptions(t *testing.T) {
 		return &models.ProcessListResponse{Processes: []*models.ProcessInfo{{PID: 7}}, Cursor: "c2"}, nil
 	}}
 	body := getJSON(t, c, "/gops/processes?gpu=true&io=true&net=true&cursor=c1&disable_proc_cpu=true&limit=3&merge_children=false", http.StatusOK)
-	assert.Equal(t, gops.ProcessOptions{SortBy: gops.SortByCPU, Limit: 3, Cursor: "c1", GPU: true, IO: true, Net: true}, got)
+	assert.Equal(t, gops.SortByCPU, got.SortBy)
+	assert.Equal(t, 3, got.Limit)
+	assert.Equal(t, "c1", got.Cursor)
+	assert.True(t, got.GPU)
+	assert.True(t, got.IO)
+	assert.True(t, got.Net)
+	assert.False(t, got.EnableCPU)
+	assert.False(t, got.MergeChildren)
+	assert.NotNil(t, got.Ctx, "the request context must reach the sampler so shutdown/cancel can bound the baseline wait")
 	assert.Equal(t, "c2", body["cursor"])
 	assert.Len(t, body["data"], 1)
 }

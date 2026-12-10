@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -24,16 +25,21 @@ import (
 const (
 	cpuBaselineInterval   = 200 * time.Millisecond
 	maxCursorDecodedBytes = 4 << 20
+	// maxCursorEncodedBytes bounds the base64 cursor string before any
+	// base64/gzip/JSON work. A legitimate 500-process cursor is a few KiB
+	// (the 500-entry round trip stays under 6 KiB); anything past 1 MiB is
+	// untrusted input discarded up front. The HTTP server's header limit is
+	// raised above this so an over-size cursor still reaches the handler,
+	// which answers with a fresh snapshot instead of a transport error.
+	maxCursorEncodedBytes = 1 << 20
 	maxProcRemotes        = 32
 )
 
-// The cursor's gzip writer and reader live as long as the process: a fresh
-// pair allocates ~1 MB, and a sync.Pool is emptied by the GC between polls.
-var cursorGzip struct {
-	sync.Mutex
-	w *gzip.Writer
-	r *gzip.Reader
-}
+// Gzip codecs are created per cursor operation. A process-wide shared
+// writer/reader pair would serialize every concurrent poll through one
+// compressor and couple requests through reusable codec state; per-call
+// codecs make each cursor encode/decode fully request-local. The payloads are
+// a few KiB, so the allocation cost is negligible next to /proc sampling.
 
 type processCursorBase struct {
 	BaseMillis   int64   `json:"t"`
@@ -119,20 +125,21 @@ func encodeCursor(entries []processSample, net netBaseline) string {
 
 	raw, _ := json.Marshal(wire)
 	var buf bytes.Buffer
-	cursorGzip.Lock()
-	if cursorGzip.w == nil {
-		cursorGzip.w, _ = gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	} else {
-		cursorGzip.w.Reset(&buf)
-	}
-	_, _ = cursorGzip.w.Write(raw)
-	_ = cursorGzip.w.Close()
-	cursorGzip.Unlock()
+	// BestSpeed is a valid level, so NewWriterLevel cannot fail here.
+	gw, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	_, _ = gw.Write(raw)
+	_ = gw.Close()
 	return base64.RawURLEncoding.EncodeToString(buf.Bytes())
 }
 
 func decodeCursor(cursor string) (out map[int32]*processSample, net netBaseline) {
 	out = make(map[int32]*processSample)
+	// Untrusted input: refuse before any base64/gzip allocation. A legitimate
+	// cursor is a few KiB even at 500 processes; an over-size value is tampered
+	// or pathological and must be discarded with a fresh snapshot downstream.
+	if len(cursor) == 0 || len(cursor) > maxCursorEncodedBytes {
+		return out, net
+	}
 	raw, err := base64.RawURLEncoding.DecodeString(cursor)
 	if err != nil || len(raw) == 0 {
 		return out, net
@@ -184,19 +191,23 @@ func decodeCursor(cursor string) (out map[int32]*processSample, net netBaseline)
 	return out, net
 }
 
+// gunzipCursor decompresses one cursor. The read is bounded one byte past the
+// cap so a gzip bomb that inflates beyond maxCursorDecodedBytes is detected
+// and discarded instead of being truncated into a parseable-looking prefix.
 func gunzipCursor(data []byte) ([]byte, error) {
-	cursorGzip.Lock()
-	defer cursorGzip.Unlock()
-	var err error
-	if cursorGzip.r == nil {
-		cursorGzip.r, err = gzip.NewReader(bytes.NewReader(data))
-	} else {
-		err = cursorGzip.r.Reset(bytes.NewReader(data))
-	}
+	gr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
-	return io.ReadAll(io.LimitReader(cursorGzip.r, maxCursorDecodedBytes))
+	defer func() { _ = gr.Close() }()
+	decoded, err := io.ReadAll(io.LimitReader(gr, maxCursorDecodedBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(decoded) > maxCursorDecodedBytes {
+		return nil, fmt.Errorf("cursor decompressed payload exceeds %d bytes", maxCursorDecodedBytes)
+	}
+	return decoded, nil
 }
 
 type procBasics struct {
@@ -304,6 +315,33 @@ type ProcessOptions struct {
 	GPUPciIds []string
 	IO        bool
 	Net       bool
+	// Ctx bounds the request that owns this sampling run, in particular its
+	// first-snapshot baseline wait. It is request-scoped, so concurrent polls
+	// never wait on or cancel each other. A nil Ctx behaves like
+	// context.Background.
+	Ctx context.Context
+}
+
+// requestContext returns the owning request context, never nil.
+func (self ProcessOptions) requestContext() context.Context {
+	if self.Ctx != nil {
+		return self.Ctx
+	}
+	return context.Background()
+}
+
+// waitBaseline waits for the two-sample interval. It returns false when the
+// owning request is canceled (client disconnect or server shutdown); callers
+// then drop the single baseline sample and return a coherent snapshot.
+func waitBaseline(ctx context.Context) bool {
+	timer := time.NewTimer(cpuBaselineInterval)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (self ProcessOptions) effectiveSort() ProcSortBy {
@@ -353,6 +391,7 @@ func (self processExtras) sample(r *procReader, p *process.Process, s *processSa
 
 func (self *GopsUtil) GetProcessesWithOptions(opts ProcessOptions) (*models.ProcessListResponse, error) {
 	limit, enableCPU, mergeChildren := opts.Limit, opts.EnableCPU, opts.MergeChildren
+	reqCtx := opts.requestContext()
 	procs, err := self.procProvider.Processes()
 	if err != nil {
 		return nil, err
@@ -391,10 +430,25 @@ func (self *GopsUtil) GetProcessesWithOptions(opts ProcessOptions) (*models.Proc
 				netRows = append(netRows, netRow{pid: p.Pid, net: n})
 			}
 		}
-		time.Sleep(cpuBaselineInterval)
-		if extras.net != nil {
+		if !waitBaseline(reqCtx) {
+			// The owning request ended during the baseline window (client
+			// disconnect or shutdown). Drop the single sample so the second
+			// pass below is a coherent snapshot with no rates and a fresh
+			// usable cursor; a one-sample reading must never be published as
+			// a rate, and the request must not linger past shutdown.
+			cursorMap = make(map[int32]*processSample)
+			prevNet = netBaseline{}
+			if extras.net != nil {
+				extras.net = self.newProcNetReader()
+			}
+		} else if extras.net != nil {
 			prevNet = applyNetRates(netBaseline{}, &extras.net.netDump, netRows)
 			extras.net = self.newProcNetReader()
+		}
+		if extras.net != nil && reqCtx.Err() != nil {
+			// Context is done; do not build net rates from a window the caller
+			// no longer waits for. The final pass still emits a fresh cursor.
+			prevNet = netBaseline{}
 		}
 	}
 
@@ -449,8 +503,15 @@ func (self *GopsUtil) GetProcessesWithOptions(opts ProcessOptions) (*models.Proc
 					currentCPUTime := st.CPUTime
 					sample.Ticks = currentCPUTime
 					prev := cursorMap[p.Pid]
-					if prev != nil && prev.start != 0 && prev.start != st.Start {
-						prev = nil // the PID was reused
+					// A PID is the same process only when BOTH samples carry a
+					// nonzero start identifier and they match. A cursor missing
+					// the Start field (legacy), an explicit zero, or a live
+					// stat whose start could not be read is treated as no
+					// baseline: when the kernel recycles the PID to a new
+					// process, the newcomer must never inherit the old
+					// process's CPU/IO/GPU history.
+					if prev == nil || prev.start == 0 || st.Start == 0 || prev.start != st.Start {
+						prev = nil
 					}
 
 					cpuPercent := 0.0

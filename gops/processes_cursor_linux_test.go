@@ -14,12 +14,12 @@ import (
 
 func TestGetProcessesWithCursor_UsesCursorForCPU(t *testing.T) {
 	f := newFakeProc(t)
-	self := f.add(fakeProcess{pid: 100, cpuTicks: 1000})
+	self := f.add(fakeProcess{pid: 100, cpuTicks: 1000, start: 7})
 	cursor := encodeProcessCursor([]processSample{{ProcessCursorData: models.ProcessCursorData{
 		PID:       100,
 		Ticks:     10 - 5,
 		Timestamp: time.Now().UnixMilli() - 10_000,
-	}}})
+	}, start: 7}})
 
 	res, err := procTestUtil(t, f, self).GetProcessesWithCursor(SortByCPU, 0, true, cursor, false)
 	require.NoError(t, err)
@@ -32,14 +32,14 @@ func TestGetProcessesWithCursor_UsesCursorForCPU(t *testing.T) {
 
 func TestGetProcessesWithCursor_ClampsToWholeMachine(t *testing.T) {
 	f := newFakeProc(t)
-	self := f.add(fakeProcess{pid: 100, cpuTicks: 1000})
+	self := f.add(fakeProcess{pid: 100, cpuTicks: 1000, start: 7})
 	// An implausible amount of CPU over a very short interval, as a stale or
 	// hand-crafted cursor would produce.
 	cursor := encodeProcessCursor([]processSample{{ProcessCursorData: models.ProcessCursorData{
 		PID:       100,
 		Ticks:     10 - 1000,
 		Timestamp: time.Now().UnixMilli() - 10,
-	}}})
+	}, start: 7}})
 
 	res, err := procTestUtil(t, f, self).GetProcessesWithCursor(SortByCPU, 0, true, cursor, false)
 	require.NoError(t, err)
