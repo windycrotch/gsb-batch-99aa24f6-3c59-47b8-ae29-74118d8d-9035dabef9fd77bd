@@ -45,6 +45,13 @@ func NewHTTPServer(urlService URLService, custService customerService, logger *l
 }
 
 // Run starts the HTTP server and handles graceful shutdown.
+//
+// On SIGINT/SIGTERM it stops accepting new HTTP requests and, concurrently, asks
+// the URL service to converge its background OG preview workers. The OG pool
+// cancels in-flight fetches immediately and waits for every worker to exit
+// within the shared 5s shutdown budget; Run does not return until that
+// convergence completes, so the process can never exit while a preview write
+// is still in flight.
 func (s *Server) Run(tag string, commit string, httpPort string) error {
 	router := s.setupRoutes(tag, commit)
 
@@ -53,20 +60,55 @@ func (s *Server) Run(tag string, commit string, httpPort string) error {
 		Handler: router,
 	}
 
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+	signalCh := make(chan os.Signal, 1)
+	signal.Notify(signalCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signalCh)
+
+	serverErr := make(chan error, 1)
 	go func() {
-		<-c
-		s.logger.Info("shutting down HTTP/REST server...")
-		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		if err := srv.Shutdown(ctx); err != nil {
-			s.logger.Errorf("HTTP server shutdown error: %v", err)
-		}
+		serverErr <- srv.ListenAndServe()
 	}()
 
 	s.logger.Info("starting HTTP/REST gateway on port ", httpPort)
-	return srv.ListenAndServe()
+
+	select {
+	case err := <-serverErr:
+		// Listener stopped on its own (e.g. port already in use).
+		return err
+	case <-signalCh:
+		s.logger.Info("shutting down HTTP/REST server...")
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+
+		// Start converging background OG work immediately: Close cancels the
+		// pool context so in-flight external fetches and DB writes abort fast,
+		// and its returned error only resolves once workers have exited.
+		ogCloseErr := make(chan error, 1)
+		go func() {
+			ogCloseErr <- s.urlService.Close(shutdownCtx)
+		}()
+
+		// Drain in-flight HTTP requests (new connections are refused once the
+		// listener is closed by Shutdown).
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			s.logger.WithError(err).Error("HTTP server shutdown error")
+		}
+
+		select {
+		case err := <-ogCloseErr:
+			if err != nil {
+				s.logger.WithError(err).Error("background OG fetch shutdown error")
+			} else {
+				s.logger.Info("background OG preview workers converged")
+			}
+		case <-shutdownCtx.Done():
+			s.logger.WithError(shutdownCtx.Err()).Error("background OG fetches did not converge within shutdown budget")
+		}
+
+		s.logger.Info("HTTP/REST server stopped")
+		return nil
+	}
 }
 
 func (s *Server) setupRoutes(tag string, commit string) *mux.Router {

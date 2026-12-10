@@ -71,6 +71,9 @@ func (mock *urlServiceMock) Fetch(_ context.Context, token string) (*domain.URL,
 			CustomerID: testCustomerID,
 		}, nil
 	}
+	if token == "gone-token" {
+		return nil, intErr.URLNotFoundErr
+	}
 	return nil, errors.New("dummy error")
 }
 
@@ -78,8 +81,13 @@ func (mock *urlServiceMock) RefreshOG(_ context.Context, token string) error {
 	if token == "successful-token" {
 		return nil
 	}
+	if token == "gone-token" {
+		return intErr.URLNotFoundErr
+	}
 	return errors.New("dummy error")
 }
+
+func (mock *urlServiceMock) Close(_ context.Context) error { return nil }
 
 func getURLHandler() *URLHandler {
 	return NewURLHandler(&urlServiceMock{}, logrus.NewEntry(logrus.StandardLogger()))
@@ -193,6 +201,13 @@ func TestFetchUrlHandle(t *testing.T) {
 			expectedRespStatusCode: http.StatusInternalServerError,
 			expectedRespBody:       "{\"message\":\"dummy error\"}\n",
 		},
+		"url not found (deleted)": {
+			token:                  "gone-token",
+			injectCustomer:         true,
+			customerID:             testCustomerID,
+			expectedRespStatusCode: http.StatusNotFound,
+			expectedRespBody:       "{\"message\":\"not found\"}\n",
+		},
 		"valid request - forbidden (not owner)": {
 			token:                  "other-owner-token",
 			injectCustomer:         true,
@@ -244,6 +259,10 @@ func TestRedirectHandle(t *testing.T) {
 		"redirect - internal server error": {
 			token:                  "fail-token",
 			expectedRespStatusCode: http.StatusInternalServerError,
+		},
+		"redirect - deleted url returns 404": {
+			token:                  "gone-token",
+			expectedRespStatusCode: http.StatusNotFound,
 		},
 	}
 
@@ -337,6 +356,11 @@ func TestRefreshOgHandle(t *testing.T) {
 			expectedRespStatusCode: http.StatusInternalServerError,
 			expectedRespBody:       "{\"message\":\"dummy error\"}\n",
 		},
+		"url not found": {
+			token:                  "gone-token",
+			expectedRespStatusCode: http.StatusNotFound,
+			expectedRespBody:       "{\"message\":\"not found\"}\n",
+		},
 	}
 
 	for name, test := range tests {
@@ -402,6 +426,13 @@ func TestDeleteUrlHandle(t *testing.T) {
 			customerID:             testCustomerID,
 			expectedRespStatusCode: http.StatusInternalServerError,
 			expectedRespBody:       "{\"message\":\"dummy error\"}\n",
+		},
+		"url not found (already deleted)": {
+			token:                  "gone-token",
+			injectCustomer:         true,
+			customerID:             testCustomerID,
+			expectedRespStatusCode: http.StatusNotFound,
+			expectedRespBody:       "{\"message\":\"not found\"}\n",
 		},
 	}
 

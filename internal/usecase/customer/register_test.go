@@ -12,9 +12,9 @@ import (
 )
 
 type customerRepoMock struct {
-	saveErr         error
-	findResult      *domain.Customer
-	findErr         error
+	saveErr    error
+	findResult *domain.Customer
+	findErr    error
 }
 
 func (m *customerRepoMock) Save(_ context.Context, _ *domain.Customer) error {

@@ -93,6 +93,15 @@ func runServer() error {
 
 	repo := mysqlRepo.NewRepository(appDB, logger.WithField("component", "repository"))
 
+	// Create/reconcile the per-customer quota table before accepting traffic so
+	// the budget invariant is enforced from the very first request.
+	schemaCtx, schemaCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := repo.EnsureSchema(schemaCtx); err != nil {
+		schemaCancel()
+		return err
+	}
+	schemaCancel()
+
 	customerRepo := mysqlRepo.NewCustomerRepository(appDB, logger.WithField("component", "customer_repository"))
 	customerSrv := customer.NewService(customerRepo, logger.WithField("component", "customer_service"))
 

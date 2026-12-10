@@ -2,7 +2,6 @@ package url
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -16,12 +15,7 @@ import (
 	"github.com/majidgolshadi/url-shortner/internal/infrastructure/telemetry"
 	"github.com/majidgolshadi/url-shortner/internal/storage"
 	"github.com/majidgolshadi/url-shortner/internal/token"
-	"github.com/pkg/errors"
 )
-
-// maxGeneratedTokenConflictRetry: sequential IDs should never collide, but concurrent
-// nodes racing on the same range boundary could produce the same token; retry defensively.
-const maxGeneratedTokenConflictRetry = 3
 
 // OgFetcher abstracts Open Graph metadata fetching.
 type OgFetcher interface {
@@ -41,6 +35,9 @@ type Service struct {
 	ogFetcher      OgFetcher
 	budget         int
 	logger         *logrus.Entry
+
+	// ogPool owns bounded background preview fetching and its shutdown lifecycle.
+	ogPool *ogPool
 
 	// metrics
 	addCounter    otelmetric.Int64Counter
@@ -91,6 +88,7 @@ func NewService(idProvider IDProvider, tokenGenerator token.Generator, repositor
 		ogFetcher:        ogFetcher,
 		budget:           budget,
 		logger:           logger,
+		ogPool:           newOGPool(ogFetcher, repository, logger),
 		addCounter:       addCounter,
 		addErrCounter:    addErrCounter,
 		addDuration:      addDuration,
@@ -103,8 +101,20 @@ func NewService(idProvider IDProvider, tokenGenerator token.Generator, repositor
 	}
 }
 
+// Close converges background OG fetch work. It is safe to call at process
+// shutdown and blocks until all worker goroutines have exited or ctx expires.
+func (s *Service) Close(ctx context.Context) error {
+	return s.ogPool.Close(ctx)
+}
+
 // Add creates a shortened URL with optional custom headers for the given customer.
-// It retries on token conflicts up to maxGeneratedTokenConflictRetry times.
+//
+// The budget decision and the insert happen in one database transaction inside
+// the repository: the customer's quota counter is conditionally incremented and
+// the row inserted atomically, so any number of concurrent requests can never
+// exceed the configured budget. The token (and thus an ID from the range
+// manager) is allocated only after the quota slot is reserved; a 402 rejection
+// therefore consumes no ID and leaves no record.
 func (s *Service) Add(ctx context.Context, url string, headers map[string]string, customerID string) (string, error) {
 	ctx, span := telemetry.Tracer("url-shortener/usecase/url").Start(ctx, "Service.Add")
 	defer span.End()
@@ -112,84 +122,53 @@ func (s *Service) Add(ctx context.Context, url string, headers map[string]string
 	start := time.Now()
 	s.addCounter.Add(ctx, 1)
 
-	log := intLogger.WithContext(ctx, s.logger).WithField("url", url)
+	log := intLogger.WithContext(ctx, s.logger).WithFields(logrus.Fields{
+		"url":         url,
+		"customer_id": customerID,
+	})
 	log.Info("shortening URL")
 
 	span.SetAttributes(attribute.String("url.original", url))
 
-	// Check budget before generating an ID to avoid consuming IDs on requests that will be rejected.
-	count, err := s.repository.CountByCustomer(ctx, customerID)
+	allocToken := func(allocCtx context.Context) (string, error) {
+		identifier, err := s.idProvider.GetNextID(allocCtx)
+		if err != nil {
+			return "", err
+		}
+		return s.tokenGenerator.GetToken(identifier), nil
+	}
+
+	tok, err := s.repository.CreateWithinQuota(ctx, customerID, url, headers, s.budget, allocToken)
 	if err != nil {
 		s.addErrCounter.Add(ctx, 1)
 		span.RecordError(err)
-		span.SetStatus(codes.Error, "failed to count customer URLs")
-		log.WithError(err).Error("failed to count customer URLs for budget check")
+		if intErr.BudgetExceededErr.Is(err) {
+			span.SetStatus(codes.Error, "budget exceeded")
+			log.Warn("customer has reached URL budget limit")
+		} else {
+			span.SetStatus(codes.Error, "failed to create URL")
+			log.WithError(err).Error("failed to create URL")
+		}
 		s.addDuration.Record(ctx, float64(time.Since(start).Milliseconds()))
 		return "", err
 	}
-	if count >= s.budget {
-		s.addErrCounter.Add(ctx, 1)
-		span.SetStatus(codes.Error, "budget exceeded")
-		log.WithField("count", count).Warn("customer has reached URL budget limit")
-		s.addDuration.Record(ctx, float64(time.Since(start).Milliseconds()))
-		return "", intErr.BudgetExceededErr
-	}
 
-	var lastErr error
-	for i := 0; i < maxGeneratedTokenConflictRetry; i++ {
-		identifier, err := s.idProvider.GetNextID(ctx)
-		if err != nil {
-			s.addErrCounter.Add(ctx, 1)
-			span.RecordError(err)
-			span.SetStatus(codes.Error, "failed to generate ID")
-			log.WithError(err).Error("failed to generate next ID")
-			s.addDuration.Record(ctx, float64(time.Since(start).Milliseconds()))
-			return "", fmt.Errorf("generating next ID: %w", err)
-		}
-
-		tok := s.tokenGenerator.GetToken(identifier)
-		span.SetAttributes(attribute.String("url.token", tok))
-
-		lastErr = s.repository.Save(ctx, &domain.URL{
-			Path:       url,
-			Token:      tok,
-			Headers:    headers,
-			CustomerID: customerID,
-		})
-
-		if lastErr == nil {
-			span.SetStatus(codes.Ok, "URL shortened successfully")
-			log.WithField("token", tok).Info("URL shortened successfully")
-			s.addDuration.Record(ctx, float64(time.Since(start).Milliseconds()))
-
-			// OG fetch is async so URL creation latency is not bound by external HTTP calls.
-			s.fetchAndStoreOgAsync(url, tok)
-
-			return tok, nil
-		}
-
-		if !errors.Is(lastErr, intErr.RepositoryDuplicateTokenErr) {
-			s.addErrCounter.Add(ctx, 1)
-			span.RecordError(lastErr)
-			span.SetStatus(codes.Error, "failed to save URL")
-			log.WithError(lastErr).Error("failed to save URL")
-			s.addDuration.Record(ctx, float64(time.Since(start).Milliseconds()))
-			return "", lastErr
-		}
-
-		// duplicate token — retry with a new ID
-		log.WithField("retry", i+1).Warn("duplicate token conflict, retrying")
-	}
-
-	s.addErrCounter.Add(ctx, 1)
-	span.RecordError(lastErr)
-	span.SetStatus(codes.Error, "max retries exceeded")
-	log.WithError(lastErr).Error("failed to add URL after max retries")
+	span.SetAttributes(attribute.String("url.token", tok))
+	span.SetStatus(codes.Ok, "URL shortened successfully")
+	log.WithField("token", tok).Info("URL shortened successfully")
 	s.addDuration.Record(ctx, float64(time.Since(start).Milliseconds()))
-	return "", fmt.Errorf("failed to add URL after %d retries: %w", maxGeneratedTokenConflictRetry, lastErr)
+
+	// OG fetch is async via the bounded lifecycle-aware pool so creation
+	// latency is not bound by external HTTP calls and background work cannot
+	// outlive or write back to a deleted URL.
+	s.ogPool.submit(ogJob{token: tok, originalURL: url})
+
+	return tok, nil
 }
 
-// Delete removes a shortened URL by token.
+// Delete removes a shortened URL by token. The repository deletes the row and
+// releases the customer's quota slot in the same transaction, so the budget is
+// available again as soon as the HTTP response is returned.
 func (s *Service) Delete(ctx context.Context, token string) error {
 	ctx, span := telemetry.Tracer("url-shortener/usecase/url").Start(ctx, "Service.Delete")
 	defer span.End()
@@ -219,6 +198,7 @@ func (s *Service) Delete(ctx context.Context, token string) error {
 }
 
 // RefreshOG re-fetches Open Graph metadata from the original URL and updates the stored data.
+// A missing/deleted URL yields intErr.URLNotFoundErr and no write.
 func (s *Service) RefreshOG(ctx context.Context, token string) error {
 	ctx, span := telemetry.Tracer("url-shortener/usecase/url").Start(ctx, "Service.RefreshOG")
 	defer span.End()
@@ -238,8 +218,7 @@ func (s *Service) RefreshOG(ctx context.Context, token string) error {
 
 	ogHTML := s.ogFetcher.FetchOgHTML(ctx, urlData.Path)
 
-	err = s.repository.UpdateOgHTML(ctx, token, ogHTML)
-	if err != nil {
+	if err = s.repository.UpdateOgHTML(ctx, token, ogHTML); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "failed to update OG HTML")
 		log.WithError(err).Error("failed to update OG HTML")
@@ -249,34 +228,6 @@ func (s *Service) RefreshOG(ctx context.Context, token string) error {
 	span.SetStatus(codes.Ok, "OG metadata refreshed successfully")
 	log.Info("OG metadata refreshed successfully")
 	return nil
-}
-
-// fetchAndStoreOgAsync fetches OG metadata in a background goroutine and stores it.
-func (s *Service) fetchAndStoreOgAsync(originalURL string, tok string) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-
-		log := s.logger.WithFields(logrus.Fields{
-			"token": tok,
-			"url":   originalURL,
-		})
-
-		log.Debug("fetching OG metadata asynchronously")
-
-		ogHTML := s.ogFetcher.FetchOgHTML(ctx, originalURL)
-		if ogHTML == "" {
-			log.Debug("no OG metadata found for URL")
-			return
-		}
-
-		if err := s.repository.UpdateOgHTML(ctx, tok, ogHTML); err != nil {
-			log.WithError(err).Error("failed to store OG metadata asynchronously")
-			return
-		}
-
-		log.Debug("OG metadata stored successfully")
-	}()
 }
 
 // Fetch retrieves a shortened URL by token.

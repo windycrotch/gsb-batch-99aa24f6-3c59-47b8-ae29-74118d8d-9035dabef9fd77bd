@@ -47,6 +47,8 @@ type (
 		Delete(ctx context.Context, token string) error
 		Fetch(ctx context.Context, token string) (*domain.URL, error)
 		RefreshOG(ctx context.Context, token string) error
+		// Close converges background preview-fetch work during process shutdown.
+		Close(ctx context.Context) error
 	}
 )
 
@@ -123,6 +125,11 @@ func (uh *URLHandler) fetchUrlHandle(resp http.ResponseWriter, req *http.Request
 
 	urlData, err := uh.urlService.Fetch(req.Context(), token)
 	if err != nil {
+		if intErr.URLNotFoundErr.Is(err) {
+			log.Debug("URL not found")
+			uh.notFound(resp)
+			return
+		}
 		log.WithError(err).Error("fetch URL request failed")
 		uh.internalServerError(err, resp)
 		return
@@ -171,6 +178,11 @@ func (uh *URLHandler) deleteUrlHandle(resp http.ResponseWriter, req *http.Reques
 
 	urlData, err := uh.urlService.Fetch(req.Context(), token)
 	if err != nil {
+		if intErr.URLNotFoundErr.Is(err) {
+			log.Debug("URL to delete not found")
+			uh.notFound(resp)
+			return
+		}
 		log.WithError(err).Error("delete URL request failed (fetch)")
 		uh.internalServerError(err, resp)
 		return
@@ -186,6 +198,12 @@ func (uh *URLHandler) deleteUrlHandle(resp http.ResponseWriter, req *http.Reques
 
 	err = uh.urlService.Delete(req.Context(), token)
 	if err != nil {
+		if intErr.URLNotFoundErr.Is(err) {
+			// Deleted concurrently between the ownership check and the delete.
+			log.Info("URL already deleted")
+			uh.notFound(resp)
+			return
+		}
 		log.WithError(err).Error("delete URL request failed")
 		uh.internalServerError(err, resp)
 		return
@@ -214,6 +232,11 @@ func (uh *URLHandler) redirectHandle(resp http.ResponseWriter, req *http.Request
 
 	urlData, err := uh.urlService.Fetch(req.Context(), token)
 	if err != nil {
+		if intErr.URLNotFoundErr.Is(err) {
+			log.Debug("redirect target not found")
+			uh.notFound(resp)
+			return
+		}
 		log.WithError(err).Error("redirect request failed")
 		uh.internalServerError(err, resp)
 		return
@@ -256,6 +279,11 @@ func (uh *URLHandler) refreshOgHandle(resp http.ResponseWriter, req *http.Reques
 
 	err := uh.urlService.RefreshOG(req.Context(), token)
 	if err != nil {
+		if intErr.URLNotFoundErr.Is(err) {
+			log.Debug("URL to refresh not found")
+			uh.notFound(resp)
+			return
+		}
 		log.WithError(err).Error("OG refresh request failed")
 		uh.internalServerError(err, resp)
 		return
@@ -293,4 +321,12 @@ func (uh *URLHandler) internalServerError(err error, resp http.ResponseWriter) {
 	json.NewEncoder(resp).Encode(&InternalServerError{
 		Message: err.Error(),
 	})
+}
+
+// notFound answers for tokens that do not exist or were deleted. A deleted
+// short link must never resolve to a redirect or preview again.
+func (uh *URLHandler) notFound(resp http.ResponseWriter) {
+	resp.WriteHeader(http.StatusNotFound)
+	// nolint:errcheck
+	json.NewEncoder(resp).Encode(map[string]string{"message": "not found"})
 }

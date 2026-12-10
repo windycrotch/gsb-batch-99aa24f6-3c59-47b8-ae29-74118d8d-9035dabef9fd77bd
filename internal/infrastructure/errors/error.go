@@ -19,6 +19,9 @@ const (
 	// BudgetExceededErr is returned when a customer has reached their URL creation limit.
 	BudgetExceededErr = errorStr("budget exceeded")
 
+	// URLNotFoundErr is returned when a short URL does not exist or has been deleted.
+	URLNotFoundErr = errorStr("url not found")
+
 	// NotURLOwnerErr is returned when a customer tries to access a URL they do not own.
 	NotURLOwnerErr = errorStr("not url owner")
 )

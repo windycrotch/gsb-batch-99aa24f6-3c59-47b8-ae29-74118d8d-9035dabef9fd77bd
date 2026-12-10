@@ -7,12 +7,12 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
-	"github.com/pkg/errors"
 
 	"github.com/majidgolshadi/url-shortner/internal/domain"
 	intErr "github.com/majidgolshadi/url-shortner/internal/infrastructure/errors"

@@ -61,14 +61,23 @@ func (r *customerRepository) Save(ctx context.Context, customer *domain.Customer
 
 	log.Debug("saving customer to database")
 
-	_, err := r.db.ExecContext(ctx, `INSERT INTO customer(id, auth_token) VALUES(?, ?);`, customer.ID, customer.AuthToken)
-
-	duration := float64(time.Since(start).Milliseconds())
-	r.queryDuration.Record(ctx, duration, otelmetric.WithAttributes(
-		attribute.String("db.operation", "INSERT"),
-	))
-
+	// Create the customer and their quota counter row in one transaction. The
+	// counter row existing from registration means the create-URL hot path only
+	// performs a conditional UPDATE on one locked row, avoiding concurrent
+	// upsert deadlocks during bursts.
+	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
+		r.queryErrors.Add(ctx, 1, otelmetric.WithAttributes(
+			attribute.String("db.operation", "BEGIN_TX"),
+		))
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "failed to begin customer save transaction")
+		log.WithError(err).Error("failed to begin customer save transaction")
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err = tx.ExecContext(ctx, `INSERT INTO customer(id, auth_token) VALUES(?, ?);`, customer.ID, customer.AuthToken); err != nil {
 		r.queryErrors.Add(ctx, 1, otelmetric.WithAttributes(
 			attribute.String("db.operation", "INSERT"),
 		))
@@ -77,6 +86,32 @@ func (r *customerRepository) Save(ctx context.Context, customer *domain.Customer
 		log.WithError(err).Error("failed to save customer to database")
 		return err
 	}
+
+	if _, err = tx.ExecContext(ctx,
+		`INSERT IGNORE INTO customer_usage (customer_id, used) VALUES (?, 0);`, customer.ID); err != nil {
+		r.queryErrors.Add(ctx, 1, otelmetric.WithAttributes(
+			attribute.String("db.operation", "INSERT_USAGE"),
+		))
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "failed to provision customer quota row")
+		log.WithError(err).Error("failed to provision customer quota row")
+		return err
+	}
+
+	if err = tx.Commit(); err != nil {
+		r.queryErrors.Add(ctx, 1, otelmetric.WithAttributes(
+			attribute.String("db.operation", "COMMIT"),
+		))
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "failed to commit customer save")
+		log.WithError(err).Error("failed to commit customer save transaction")
+		return err
+	}
+
+	duration := float64(time.Since(start).Milliseconds())
+	r.queryDuration.Record(ctx, duration, otelmetric.WithAttributes(
+		attribute.String("db.operation", "INSERT"),
+	))
 
 	span.SetStatus(codes.Ok, "customer saved successfully")
 	log.Debug("customer saved to database successfully")
