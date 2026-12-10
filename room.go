@@ -74,6 +74,11 @@ func (r *Room) CloseRoom() {
 }
 
 // Join adds s to the room and removes it from any previous room.
+//
+// A session whose connection has already ended is rejected with
+// ErrSessionClosed even if its room removal has not run yet. The closed flag
+// is checked while holding the session lock, the same lock Session.close uses
+// to mark the session dead, so the check is atomic with the close transition.
 func (r *Room) Join(s *Session) error {
 	if r.isClosed() {
 		return ErrRoomClosed
@@ -89,6 +94,14 @@ func (r *Room) Join(s *Session) error {
 		r.mu.Unlock()
 		s.mu.Unlock()
 		return ErrRoomClosed
+	}
+
+	// A disconnect that won the race for the session lock must not create
+	// membership in this room.
+	if s.closed {
+		r.mu.Unlock()
+		s.mu.Unlock()
+		return ErrSessionClosed
 	}
 
 	prev := s.room
@@ -244,6 +257,63 @@ func (r *Room) BroadcastAny(v any) error {
 
 	r.broadcast(data, opcode, nil)
 	return nil
+}
+
+// LiveSessions returns a snapshot of the room members whose connection is
+// still open. Closed sessions are excluded even if the disconnect path has not
+// finished removing them from the room map yet, so callers can derive an
+// announcement recipient set and player count that match the live membership.
+//
+// The member pointers are snapshotted under the room lock and the closed flag
+// is checked afterwards, avoiding a room-lock -> session-lock ordering that
+// would invert Join's session-lock -> room-lock order.
+func (r *Room) LiveSessions() []*Session {
+	r.mu.RLock()
+	members := make([]*Session, 0, len(r.sessions))
+	for session := range r.sessions {
+		members = append(members, session)
+	}
+	r.mu.RUnlock()
+
+	out := make([]*Session, 0, len(members))
+	for _, session := range members {
+		if session != nil && !session.IsClosed() {
+			out = append(out, session)
+		}
+	}
+	return out
+}
+
+// BroadcastAnyTo marshals v once and enqueues it only for the given targets
+// that are still open. It returns the number of targets that accepted the
+// message into their outbound buffer. Callers use the same target snapshot for
+// the announced player count, keeping room size, session room pointers, and
+// broadcast recipients aligned around disconnect races.
+func (r *Room) BroadcastAnyTo(v any, targets []*Session) (int, error) {
+	if r.adler == nil || r.adler.serializer == nil {
+		return 0, nil
+	}
+
+	data, opcode, err := r.adler.serializer.Marshal(v)
+	if err != nil {
+		return 0, err
+	}
+
+	msg := message{
+		messageType: opcode,
+		content:     data,
+	}
+
+	accepted := 0
+	for _, session := range targets {
+		if session == nil || session.IsClosed() {
+			continue
+		}
+		if session.writeMessage(msg) {
+			accepted++
+		}
+	}
+	return accepted, nil
 }
 
 func (r *Room) broadcast(content []byte, opCode gws.Opcode, filter func(*Session) bool) {

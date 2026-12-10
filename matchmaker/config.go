@@ -42,13 +42,21 @@ type MatchmakingOption func(*MatchmakingConfig)
 // NewMatchmaker creates a queue manager that runs in the background and groups
 // sessions into rooms automatically.
 //
-// Internally it starts a goroutine that receives add/remove commands over a
-// channel. That goroutine owns the queue state, so calls such as AddToQueue and
+// Internally it starts a worker goroutine that receives add/remove commands over
+// a channel. That goroutine owns the queue state, so calls such as AddToQueue and
 // RemoveFromQueue do not mutate the lists directly; they only enqueue commands
 // for the worker to process. When the main queue reaches RoomSize, or when a
 // partial room is allowed by the timeout/min-size rules, the matchmaker creates
-// an Adler room, joins the selected sessions to it, stores the room id in each
-// session, and broadcasts a match_found event.
+// an Adler room, joins only sessions whose connections are still open, stores
+// the room id in each session, and broadcasts a match_found event whose player
+// count matches the actual joined recipients.
+//
+// The matchmaker also subscribes to Adler disconnect events (via
+// Adler.OnDisconnect) and records every ended session for immediate queue
+// removal; a periodic liveness sweep is the bounded backstop. Cleanup therefore
+// does not depend on the application wiring HandleDisconnect itself, and a
+// RemoveFromQueue command refused because the command buffer is full is still
+// recorded in a compensation backlog drained by the worker.
 func NewMatchmaker(a *adler.Adler, opts ...MatchmakingOption) *Matchmaker {
 	cfg := newMatchmakingConfig(opts...)
 
@@ -63,8 +71,21 @@ func NewMatchmaker(a *adler.Adler, opts ...MatchmakingOption) *Matchmaker {
 		roomSize:           cfg.RoomSize,
 		minRoomSize:        cfg.MinRoomSize,
 		partialRoomTimeout: cfg.PartialRoomTimeout,
+
+		pendingRemovals: make(map[*adler.Session]struct{}),
+		wake:            make(chan struct{}, 1),
+		done:            make(chan struct{}),
+		pauseReq:        make(chan chan struct{}),
 	}
 
+	// Observe every session end without taking over the application's single
+	// HandleDisconnect slot. The hook only records the session for the worker
+	// and signals it, so it never blocks the disconnect path.
+	if a != nil {
+		a.OnDisconnect(m.onSessionDisconnect)
+	}
+
+	m.workerDone.Add(1)
 	go m.run()
 	return m
 }

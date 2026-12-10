@@ -7,6 +7,30 @@ All notable changes for this project are documented here.
 - [x] Replace gobwas/ws with gws for ~2x throughput improvement and lower memory footprint
 - [ ] Implement matchmaking based on ELO ranking, including configurable ranking buckets and match quality rules.
 
+## Unreleased
+
+### Added
+
+- `Adler.OnDisconnect(func(*Session))`: append-only disconnect observers that run after the session is marked closed and before the single `HandleDisconnect` callback, so layered modules can observe session ends without replacing the application handler.
+- `Session.IsClosed()` reports whether the connection lifecycle has ended.
+- `Adler.Rooms()` returns a snapshot of all registered rooms.
+- `Room.LiveSessions()` and `Room.BroadcastAnyTo(v, targets)` support announcements whose player count and recipient set match the still-open room members.
+- Matchmaker `Stats()` (queue sizes plus `MatchesCreated`, `DisconnectsCleaned`, `CommandsRejected` counters), `Status(session)`, and `Close()` for deterministic worker shutdown.
+- Real-WebSocket acceptance coverage for A1–A8: happy-path matching, one-second disconnect convergence in main/waiting queues, FIFO promotion, full-buffer rejected-removal compensation, duplicate/concurrent enqueue races, broadcast/disconnect straddling invariants, a 200-connection mixed load with goroutine checks, and P95/P99 event latency budgets.
+
+### Fixed
+
+- Disconnected sessions are now removed from the main and waiting queues promptly: the matchmaker subscribes to Adler disconnect events, records a compensation removal backlog (drained even when the command buffer was full), and runs a 25 ms liveness sweep before every transition pass.
+- Waiting-queue promotion now skips dead waiters and preserves strict FIFO order; removing a waiting session also runs a transition pass.
+- Room assembly only admits live sessions: candidates are liveness-checked while popped, `Room.Join` rejects closed sessions under the session lock, and `Session.close` releases room membership that raced with the disconnect path, eliminating ghost members.
+- `MatchFound.players` now equals the number of live room targets the event is broadcast to, keeping room size, `Session.Room()`, and broadcast recipients consistent around disconnect/broadcast interleavings; an all-dead candidate batch no longer creates an empty announced room.
+- `RemoveFromQueue` rejected with `ErrMatchmakerBusy` no longer leaves a session permanently queued because the rejected removal is applied through the worker backlog and the periodic sweep.
+
+### Changed
+
+- `Session.writeMessage` returns whether the message was accepted into the outbound buffer; callers ignoring the result keep compiling.
+- `AddToQueue` returns `adler.ErrSessionClosed` for an already-closed session and `ErrMatchmakerClosed` after `Close`; the worker still re-checks liveness for every accepted command.
+
 ## 1.6.0
 
 ### Added

@@ -247,6 +247,9 @@ Features:
 - **Non-blocking queue operations**: `AddToQueue()` and `RemoveFromQueue()` send commands to a worker goroutine
 - **Main and waiting queues**: Keeps a main queue and an optional waiting queue when the main queue reaches capacity
 - **Automatic room creation**: Creates Adler rooms when enough players are queued
+- **Disconnect-safe convergence**: Automatically purges closed sessions from both queues via an `OnDisconnect` observer and a bounded liveness sweep, with compensation for removals rejected by a full command buffer
+- **Consistent matching**: Only live sessions enter rooms; the announced player count, room membership, session room pointer, and broadcast recipients stay aligned under disconnect/join races
+- **Observable state**: `Stats()` queue/counter snapshot and `Status(session)`; real-WebSocket stress coverage for 200 connections, convergence, goroutine growth, and P95/P99 event latency
 - **JSON event notifications**: Sends events to sessions as they move through the queue
 
 Matchmaker queue events are defined in [matchmaker/matchmaking.proto](matchmaker/matchmaking.proto) and
@@ -298,10 +301,12 @@ a.HandleMessage(func(s *adler.Session, msg []byte) {
 
 Both queue methods return `ErrSessionNil` for a nil session and `ErrMatchmakerBusy`
 when the shared command buffer is full. A nil error means the command was accepted,
-not that the worker has completed it. A busy error means the command was not accepted;
-logging it reports the failure but does not complete cleanup. Applications requiring
-guaranteed removal must arrange a later retry. Do not wait for buffer space from a
-callback running on the matchmaker worker, since that worker drains the same buffer.
+not that the worker has completed it. A busy **add** means the session was not
+queued and the caller may retry. A busy **remove** still returns the error so the
+caller can observe and log the rejection, but the matchmaker records the removal in
+a compensation backlog that the worker drains on its next pass; a disconnected
+session is also reclaimed by a periodic liveness sweep, so cleanup never depends on
+a successful command-buffer send or on caller retries.
 
 `WithCommandBuffer(size)` configures the capacity of pending add/remove commands
 (default: 1024). This is separate from `WithQueueLength(size)`, which limits players
@@ -310,6 +315,57 @@ in the main queue. The worker consumes commands and then updates the main/waitin
 ```text
 AddToQueue / RemoveFromQueue -> commands (1024 pending commands) -> worker -> player queues
 ```
+
+### Disconnect cleanup and state consistency
+
+The matchmaker keeps the queue/room/notification chain consistent under disconnect
+and concurrency:
+
+- **Automatic disconnect observation.** `NewMatchmaker` registers an additional
+  observer on Adler via `Adler.OnDisconnect` (an append-only hook list that does not
+  replace your `HandleDisconnect`). When a session ends, the matchmaker records its
+  removal and wakes the worker; a 25 ms liveness sweep also removes any closed
+  session from the main or waiting queue. A dropped queued session is therefore
+  cleared within a few tens of milliseconds (the acceptance budget is 1 s), frees its
+  slot, and never receives another promotion or match event.
+- **FIFO promotion.** When a main-queue slot opens, waiting sessions are promoted
+  from the front of the waiting list in enqueue order; each promoted session gets a
+  `PromotedToQueue` event and its status changes from `waiting` to `queued`. Dead
+  waiters are skipped without consuming a slot.
+- **Liveness-safe room assembly.** Room creation pops candidates from the main queue
+  and discards closed sessions. `Room.Join` rejects a closed session under the
+  session/room locks, and `Session.close` releases any room membership that raced
+  with the disconnect path. The `MatchFound.players` count is the size of the room's
+  live member snapshot and the event is delivered only to those targets, so room
+  size, `Session.Room()`, and broadcast recipients agree.
+- **Unique membership.** A session is tracked in at most one queue map at a time;
+  duplicate adds receive a `QueueError` and never create a second membership. Queue
+  entries are removed before room joins, so a session can never be both queued and in
+  a room.
+
+Observability and lifecycle helpers:
+
+```go
+stats := mm.Stats()
+// stats.Queued, stats.Waiting, stats.MatchesCreated,
+// stats.DisconnectsCleaned, stats.CommandsRejected (non-blocking atomics)
+
+status, ok := mm.Status(session) // "queued" | "waiting" | "playing" | "left"
+
+rooms := a.Rooms() // snapshot of all registered rooms
+if session.IsClosed() { /* connection has ended */ }
+
+_ = mm.Close() // stop the worker and its sweep ticker (safe to call once)
+```
+
+Applications can still call `mm.RemoveFromQueue(s)` from their own
+`HandleDisconnect` or a `"leave_queue"` message handler; the automatic observer and
+explicit removals coalesce on the same worker state. Do not call `mm.Close` from a
+callback running on the matchmaker worker.
+
+The new `Adler.OnDisconnect(fn)` appends observers that run after the session is
+marked closed and before the `HandleDisconnect` callback; use it for any module that
+needs session-end notifications without owning the single disconnect handler slot.
 
 ### 8. Close handling
 

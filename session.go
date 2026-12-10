@@ -34,20 +34,28 @@ type Session struct {
 }
 
 // writeMessage enqueues an outbound message for asynchronous writing.
-func (s *Session) writeMessage(message message) {
+//
+// It returns true when the message was accepted into the session's outbound
+// buffer. It returns false (and reports the error to the error handler) when
+// the session is closed or the outbound buffer is full; callers that need the
+// actual recipient set, such as room broadcasts during a match, can use the
+// return value to count accepted deliveries.
+func (s *Session) writeMessage(message message) bool {
 	if s.isClosed() {
-		if s.adler.handlers.errorHandler != nil {
+		if s.adler != nil && s.adler.handlers.errorHandler != nil {
 			s.adler.handlers.errorHandler(s, ErrWriteClosed)
 		}
-		return
+		return false
 	}
 
 	select {
 	case s.output <- message:
+		return true
 	default:
-		if s.adler.handlers.errorHandler != nil {
+		if s.adler != nil && s.adler.handlers.errorHandler != nil {
 			s.adler.handlers.errorHandler(s, ErrBufferFull)
 		}
+		return false
 	}
 }
 
@@ -133,16 +141,38 @@ func (s *Session) isClosed() bool {
 	return s.closed
 }
 
+// IsClosed reports whether the session connection has ended.
+//
+// It becomes true once the session lifecycle has marked the session closed and
+// stays true afterwards. Modules layered on Adler (for example the matchmaker)
+// use it to skip sessions whose network link is gone before queueing,
+// promoting, or placing them into a room.
+func (s *Session) IsClosed() bool {
+	return s.isClosed()
+}
+
 // close marks the session as closed and releases connection resources once.
+//
+// It also removes the session from its room. The normal disconnect path in
+// HandleRequest leaves the room before calling close, but a matchmaker worker
+// may have joined the session to a room in the narrow window after readPump
+// exited and before the lifecycle's single Leave call; releasing membership
+// here closes that race so a disconnected session can never remain as a
+// ghost room member.
 func (s *Session) close() {
 	s.mu.Lock()
 	closed := s.closed
 	s.closed = true
+	room := s.room
 	s.mu.Unlock()
 
 	if !closed {
 		s.conn.NetConn().Close()
 		close(s.outputDone)
+	}
+
+	if room != nil {
+		room.Leave(s)
 	}
 }
 

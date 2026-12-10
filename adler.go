@@ -43,6 +43,13 @@ type Adler struct {
 	rooms      map[string]*Room
 	roomsMu    sync.RWMutex
 	upgrader   *gws.Upgrader
+
+	// disconnectHooks are additional session-end observers registered through
+	// OnDisconnect. Unlike the single HandleDisconnect callback, hooks append,
+	// so modules layered on Adler (the matchmaker) can observe every session
+	// end without replacing the application's own disconnect handler.
+	disconnectHooksMu sync.RWMutex
+	disconnectHooks   []sessionFunc
 }
 
 // New initializes a ready-to-use Adler instance.
@@ -127,10 +134,31 @@ func (a *Adler) HandleRequest(w http.ResponseWriter, r *http.Request) error {
 	a.core.unregister(session)
 
 	session.close()
+
+	// Additional module observers run after the session is marked closed and
+	// before the application's own disconnect callback, so state owned by
+	// layered modules (for example matchmaking queues) is scheduled for
+	// cleanup before application code observes the disconnect.
+	a.runDisconnectHooks(session)
+
 	if a.handlers.disconnectHandler != nil {
 		a.handlers.disconnectHandler(session)
 	}
 	return nil
+}
+
+// runDisconnectHooks invokes every observer registered through OnDisconnect.
+// Hooks must not block: the session lifecycle goroutine calls them inline.
+func (a *Adler) runDisconnectHooks(s *Session) {
+	a.disconnectHooksMu.RLock()
+	hooks := a.disconnectHooks
+	a.disconnectHooksMu.RUnlock()
+
+	for _, hook := range hooks {
+		if hook != nil {
+			hook(s)
+		}
+	}
 }
 
 func (a *Adler) broadcast(msg []byte, messageType gws.Opcode, fn ...func(*Session) bool) error {
@@ -332,6 +360,25 @@ func (a *Adler) HandleDisconnect(fn func(*Session)) {
 	a.handlers.disconnectHandler = fn
 }
 
+// OnDisconnect registers an additional callback triggered when a websocket
+// session ends. Unlike HandleDisconnect, every call appends another observer
+// and all of them run (together with the HandleDisconnect callback) once the
+// session has been marked closed. Libraries built on Adler use it to release
+// module-owned state such as matchmaking queue membership without taking over
+// the application's single disconnect slot.
+//
+// Observers run on the session lifecycle goroutine and must return promptly;
+// they should only schedule work, never block on channel sends or locks held
+// by another lifecycle path.
+func (a *Adler) OnDisconnect(fn func(*Session)) {
+	if fn == nil {
+		return
+	}
+	a.disconnectHooksMu.Lock()
+	a.disconnectHooks = append(a.disconnectHooks, fn)
+	a.disconnectHooksMu.Unlock()
+}
+
 // HandlePong registers a callback for pong events.
 // When PongWait is enabled, the read deadline is renewed before fn is called.
 func (a *Adler) HandlePong(fn func(*Session)) {
@@ -372,6 +419,20 @@ func (a *Adler) Room(roomName string) (*Room, error) {
 		return nil, ErrRoomNotFound
 	}
 	return room, nil
+}
+
+// Rooms returns a snapshot of all currently registered rooms. The returned
+// slice is safe to iterate without holding Adler's room lock; each Room has
+// its own synchronization for membership reads.
+func (a *Adler) Rooms() []*Room {
+	a.roomsMu.RLock()
+	defer a.roomsMu.RUnlock()
+
+	rooms := make([]*Room, 0, len(a.rooms))
+	for _, room := range a.rooms {
+		rooms = append(rooms, room)
+	}
+	return rooms
 }
 
 // BroadcastAny marshals v using the configured serializer and broadcasts it to all connected sessions.
