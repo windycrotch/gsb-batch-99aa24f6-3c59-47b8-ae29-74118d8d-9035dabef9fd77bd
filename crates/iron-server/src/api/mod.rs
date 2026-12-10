@@ -143,6 +143,7 @@ pub async fn listen(address: SocketAddr) -> Result<TcpListener, ListenError> {
     let socket = if address.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }.map_err(bind)?;
     socket.set_reuseaddr(true).map_err(bind)?;
     socket.set_send_buffer_size(SEND_BUFFER_BYTES).map_err(bind)?;
+    socket.set_nodelay(true).map_err(bind)?;
     socket.bind(address).map_err(bind)?;
     socket.listen(LISTEN_BACKLOG).map_err(bind)
 }

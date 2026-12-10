@@ -25,6 +25,10 @@ pub const LISTED_UNKNOWN: usize = 20;
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 pub async fn upgrade(State(api): State<Arc<Api>>, upgrade: WebSocketUpgrade) -> Response {
+    if api.closing.borrow().is_some() {
+        let message = "the server is closing; reconnect to a fresh server".to_string();
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(body::error("busy", &message))).into_response();
+    }
     let Ok(permit) = api.sockets.clone().try_acquire_owned() else {
         let message = format!("the server holds {MAX_SOCKETS} WebSockets already; try again shortly");
         return (StatusCode::SERVICE_UNAVAILABLE, Json(body::error("busy", &message))).into_response();
@@ -35,10 +39,31 @@ pub async fn upgrade(State(api): State<Arc<Api>>, upgrade: WebSocketUpgrade) -> 
     })
 }
 
-async fn send(socket: &mut WebSocket, closing: &mut watch::Receiver<Option<u16>>, message: &JsonValue) -> bool {
+enum SendOutcome {
+    Sent,
+    ShuttingDown(u16),
+    Broken,
+}
+
+async fn send(socket: &mut WebSocket, closing: &mut watch::Receiver<Option<u16>>, message: &JsonValue) -> SendOutcome {
+    let text = message.to_string();
     tokio::select! {
-        sent = socket.send(Message::text(message.to_string())) => sent.is_ok(),
-        _ = closed(closing) => false,
+        sent = socket.send(Message::text(text)) => match sent {
+            Ok(()) => SendOutcome::Sent,
+            Err(_) => SendOutcome::Broken,
+        },
+        code = closed(closing) => SendOutcome::ShuttingDown(code),
+    }
+}
+
+async fn deliver(socket: &mut WebSocket, closing: &mut watch::Receiver<Option<u16>>, message: &JsonValue) -> bool {
+    match send(socket, closing, message).await {
+        SendOutcome::Sent => true,
+        SendOutcome::Broken => false,
+        SendOutcome::ShuttingDown(code) => {
+            close(socket, code, reason(code)).await;
+            false
+        }
     }
 }
 
@@ -127,13 +152,13 @@ fn snapshot(api: &Api, interest: &Interest, subscription: &Subscription) -> Json
 async fn session(mut socket: WebSocket, api: Arc<Api>) {
     let _live = api.live.clone();
     let mut closing = api.closing.clone();
-    if !send(&mut socket, &mut closing, &json!({ "type": "hello", "protocol": API_VERSION, "now": api.clock.now().epoch_ms() })).await {
+    if !deliver(&mut socket, &mut closing, &json!({ "type": "hello", "protocol": API_VERSION, "now": api.clock.now().epoch_ms() })).await {
         return;
     }
     let mut dev = api.dev.clone();
     if let Some(dev) = dev.as_mut() {
         let first = dev.borrow_and_update().message();
-        if !send(&mut socket, &mut closing, &first).await {
+        if !deliver(&mut socket, &mut closing, &first).await {
             return;
         }
     }
@@ -146,7 +171,7 @@ async fn session(mut socket: WebSocket, api: Arc<Api>) {
                 return;
             }
             message = dev_changed(dev.as_mut()) => {
-                if !send(&mut socket, &mut closing, &message).await {
+                if !deliver(&mut socket, &mut closing, &message).await {
                     return;
                 }
             }
@@ -171,7 +196,7 @@ async fn session(mut socket: WebSocket, api: Arc<Api>) {
                         let listed: Vec<&&String> = unknown.iter().take(LISTED_UNKNOWN).collect();
                         let message = format!("{} named tags are neither configured nor system tags the server has received", unknown.len());
                         let error = json!({ "type": "error", "code": "unknown_tag", "message": message, "tags": listed });
-                        if !send(&mut socket, &mut closing, &error).await {
+                        if !deliver(&mut socket, &mut closing, &error).await {
                             return;
                         }
                         continue;
@@ -182,13 +207,13 @@ async fn session(mut socket: WebSocket, api: Arc<Api>) {
                     let Ok(fresh) = tokio::task::spawn_blocking(move || server.subscribe(wanted)).await else { return };
                     let first = snapshot(&api, &interest, &fresh);
                     subscription = Some(fresh);
-                    if !send(&mut socket, &mut closing, &first).await {
+                    if !deliver(&mut socket, &mut closing, &first).await {
                         return;
                     }
                 }
             },
             delivered = next(subscription.as_ref()) => {
-                if !send(&mut socket, &mut closing, &body::update(&delivered)).await {
+                if !deliver(&mut socket, &mut closing, &body::update(&delivered)).await {
                     return;
                 }
             }

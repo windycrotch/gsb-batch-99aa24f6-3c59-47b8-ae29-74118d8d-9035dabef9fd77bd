@@ -593,8 +593,9 @@ fn http(http: Http) -> Subsystem {
             () = stop.asked() => {}
             served = &mut serving => return served.map_err(|e| e.to_string()),
         }
-        closer.close_with(stopping.borrow().unwrap_or(api::GOING_AWAY));
+        let code = stopping.borrow().unwrap_or(api::GOING_AWAY);
         quit.send_replace(true);
+        closer.close_with(code);
         let served = serving.await;
         let _ = tokio::time::timeout(CLOSE_GRACE, closer.closed()).await;
         served.map_err(|e| e.to_string())
@@ -655,10 +656,20 @@ fn listen_for_signals() -> impl Future<Output = &'static str> {
 }
 
 #[cfg(not(unix))]
-fn listen_for_signals() -> impl Future<Output = &'static str> {
-    async {
-        let _ = tokio::signal::ctrl_c().await;
-        "Ctrl-C"
+async fn listen_for_signals() -> &'static str {
+    let ctrl_c = tokio::signal::ctrl_c();
+    match tokio::signal::windows::ctrl_break() {
+        Ok(mut ctrl_break) => {
+            tokio::pin!(ctrl_c);
+            tokio::select! {
+                _ = &mut ctrl_c => "Ctrl-C",
+                _ = ctrl_break.recv() => "Ctrl-Break",
+            }
+        }
+        Err(_) => {
+            let _ = ctrl_c.await;
+            "Ctrl-C"
+        }
     }
 }
 
