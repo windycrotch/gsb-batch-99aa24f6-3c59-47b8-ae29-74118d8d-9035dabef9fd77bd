@@ -3,11 +3,14 @@ package gotube
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,8 +24,11 @@ const (
 )
 
 var (
+	// progressMu guards both downloadProgress (the observable snapshot) and
+	// progressEpochs (the ownership generation of each progress name).
 	progressMu       sync.RWMutex
 	downloadProgress = make(map[string]float64)
+	progressEpochs   = make(map[string]uint64)
 
 	// shared optimised transport for all downloads
 	sharedTransport = &http.Transport{
@@ -43,7 +49,7 @@ var (
 
 	sharedClient = &http.Client{
 		Transport: sharedTransport,
-		Timeout:   0, // no overall timeout; per-chunk timeouts are handled via context
+		Timeout:   0, // no overall timeout; cancellation is driven by the request context
 	}
 )
 
@@ -54,15 +60,36 @@ func Download(downloadPath, url string, name string) (string, error) {
 }
 
 // DownloadWithContext is like Download but accepts a context for cancellation.
+// Cancelling ctx stops every in-flight chunk promptly; on cancellation (or any
+// other failure) no partial file and no stale progress entry is left behind.
 func DownloadWithContext(ctx context.Context, downloadPath, url string, name string) (string, error) {
 	return DownloadWithOptions(ctx, downloadPath, url, name, defaultChunks)
 }
 
 // DownloadWithOptions allows specifying the number of parallel chunks.
-func DownloadWithOptions(ctx context.Context, downloadPath, url string, name string, numChunks int) (string, error) {
+func DownloadWithOptions(ctx context.Context, downloadPath, url string, name string, numChunks int) (resultPath string, err error) {
 	if numChunks < 1 {
 		numChunks = 1
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Acquire ownership of the progress name for this invocation. A later
+	// download using the same name bumps the epoch; this handle's reports and
+	// its terminal settlement are then ignored, so an older task can never
+	// overwrite or delete the newer task's progress.
+	owner := acquireProgress(name)
+	defer func() {
+		// Single terminal settlement point: the inner download functions have
+		// already joined all worker/reporter goroutines and removed any
+		// temporary file before we get here.
+		if err == nil {
+			owner.settleSuccess()
+		} else {
+			owner.settleFailure()
+		}
+	}()
 
 	// probe for total size & range support
 	totalSize, supportsRange, err := probeURL(ctx, url)
@@ -72,10 +99,10 @@ func DownloadWithOptions(ctx context.Context, downloadPath, url string, name str
 
 	// fall back to single-stream when server doesn't support ranges or file is small
 	if !supportsRange || totalSize <= 0 || totalSize < minChunkSize {
-		return downloadSingle(ctx, downloadPath, url, name, totalSize)
+		return runSingleDownload(ctx, downloadPath, url, totalSize, owner)
 	}
 
-	return downloadParallel(ctx, downloadPath, url, name, totalSize, numChunks)
+	return runParallelDownload(ctx, downloadPath, url, totalSize, numChunks, owner)
 }
 
 // probeURL sends a HEAD request to get Content-Length and check Accept-Ranges.
@@ -88,15 +115,111 @@ func probeURL(ctx context.Context, url string) (int64, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
 
 	size := resp.ContentLength
-	supportsRange := resp.Header.Get("Accept-Ranges") == "bytes"
+	supportsRange := false
+	for _, v := range resp.Header.Values("Accept-Ranges") {
+		if strings.Contains(strings.ToLower(v), "bytes") {
+			supportsRange = true
+			break
+		}
+	}
 	return size, supportsRange, nil
 }
 
-// downloadParallel splits the file in N chunks and downloads concurrently.
-func downloadParallel(ctx context.Context, path, url, name string, totalSize int64, numChunks int) (string, error) {
+// progressHandle is the generation token of one Download call for a name.
+type progressHandle struct {
+	name  string
+	epoch uint64
+}
+
+// acquireProgress registers a fresh generation for name and publishes 0%.
+func acquireProgress(name string) *progressHandle {
+	progressMu.Lock()
+	epoch := progressEpochs[name] + 1
+	progressEpochs[name] = epoch
+	downloadProgress[name] = 0
+	progressMu.Unlock()
+	return &progressHandle{name: name, epoch: epoch}
+}
+
+// report publishes pct only while this handle still owns the name.
+func (h *progressHandle) report(pct float64) {
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
+	progressMu.Lock()
+	if progressEpochs[h.name] == h.epoch {
+		downloadProgress[h.name] = pct
+	}
+	progressMu.Unlock()
+}
+
+// settleSuccess leaves the name at 100% when this handle is still the owner.
+func (h *progressHandle) settleSuccess() {
+	progressMu.Lock()
+	if progressEpochs[h.name] == h.epoch {
+		downloadProgress[h.name] = 100
+	}
+	progressMu.Unlock()
+}
+
+// settleFailure removes the name from the progress list when this handle is
+// still the owner. If a newer download has taken the name, this is a no-op so
+// the older task can neither delete nor reset the newer task's entry.
+func (h *progressHandle) settleFailure() {
+	progressMu.Lock()
+	if progressEpochs[h.name] == h.epoch {
+		delete(downloadProgress, h.name)
+		delete(progressEpochs, h.name)
+	}
+	progressMu.Unlock()
+}
+
+// removeTempFile removes a temporary download file. On Windows an external
+// scanner (antivirus/indexer) can briefly hold a freshly closed handle, making
+// DeleteFile fail with a sharing violation; retry briefly so a failed/canceled
+// download never leaves its .part file behind.
+func removeTempFile(path string) {
+	delay := 20 * time.Millisecond
+	for attempt := 0; attempt < 6; attempt++ {
+		err := os.Remove(path)
+		if err == nil || os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(delay)
+		delay *= 2 // 20ms, 40ms, 80ms, 160ms, 320ms, then a final attempt
+	}
+	_ = os.Remove(path)
+}
+
+// newTempFile creates a temporary file in the same directory as finalPath so
+// that the successful download can be atomically renamed into place. The
+// caller owns the returned cleanup semantics via commit/abort.
+func newTempFile(finalPath string) (tmp *os.File, tmpPath string, err error) {
+	dir := filepath.Dir(finalPath)
+	if dir == "" {
+		dir = "."
+	}
+	if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+		return nil, "", fmt.Errorf("create destination directory: %w", mkErr)
+	}
+	base := filepath.Base(finalPath)
+	tmp, err = os.CreateTemp(dir, base+".part-*")
+	if err != nil {
+		return nil, "", fmt.Errorf("create temporary file: %w", err)
+	}
+	return tmp, tmp.Name(), nil
+}
+
+// runParallelDownload splits the file in N chunks and downloads concurrently.
+// It reports through the supplied generation-aware owner; the caller
+// (DownloadWithOptions or the legacy downloadParallel wrapper) owns terminal
+// progress settlement.
+func runParallelDownload(ctx context.Context, finalPath, url string, totalSize int64, numChunks int, owner *progressHandle) (string, error) {
 	chunkSize := totalSize / int64(numChunks)
 	if chunkSize < minChunkSize {
 		numChunks = int(totalSize / minChunkSize)
@@ -106,71 +229,120 @@ func downloadParallel(ctx context.Context, path, url, name string, totalSize int
 		chunkSize = totalSize / int64(numChunks)
 	}
 
-	file, err := os.Create(path)
+	tmpFile, tmpPath, err := newTempFile(finalPath)
 	if err != nil {
-		return "", fmt.Errorf("create file: %w", err)
+		return "", err
 	}
 
-	// pre-allocate file on disk so parallel writers don't collide
-	if err := file.Truncate(totalSize); err != nil {
-		file.Close()
-		return "", fmt.Errorf("truncate: %w", err)
+	// committed becomes true only after the temp file has been renamed to the
+	// final destination. Until then the deferred cleanup closes and removes it,
+	// guaranteeing no half-written file is ever left at the target path.
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpFile.Close()
+			removeTempFile(tmpPath)
+		}
+	}()
+
+	// Pre-allocate the temp file so parallel writers don't collide.
+	if err := tmpFile.Truncate(totalSize); err != nil {
+		return "", fmt.Errorf("pre-allocate file: %w", err)
 	}
+
+	// dlCtx is canceled as soon as any chunk fails (fail-fast) and when the
+	// parent context is canceled. Canceling it aborts every in-flight HTTP
+	// request so workers stop within the network stack's cancellation latency
+	// instead of draining their responses.
+	dlCtx, cancelDownload := context.WithCancel(ctx)
+	defer cancelDownload()
 
 	var downloaded int64
-	setProgress(name, 0)
 
-	// progress reporter goroutine
-	done := make(chan struct{})
+	// Progress reporter goroutine: it is always stopped and joined before
+	// downloadParallel returns, so no writer outlives the download.
+	stopReporter := make(chan struct{})
+	reporterDone := make(chan struct{})
 	go func() {
+		defer close(reporterDone)
 		t := time.NewTicker(progressInterval)
 		defer t.Stop()
 		for {
 			select {
 			case <-t.C:
 				d := atomic.LoadInt64(&downloaded)
-				setProgress(name, float64(d)/float64(totalSize)*100)
-			case <-done:
+				owner.report(float64(d) / float64(totalSize) * 100)
+			case <-stopReporter:
+				return
+			case <-dlCtx.Done():
 				return
 			}
 		}
 	}()
 
-	errCh := make(chan error, numChunks)
 	var wg sync.WaitGroup
+	var firstErr error
+	var failOnce sync.Once
+	recordFailure := func(chunkErr error) {
+		failOnce.Do(func() {
+			firstErr = chunkErr
+			// Unblock all sibling chunks immediately rather than waiting for
+			// them to finish their ranges.
+			cancelDownload()
+		})
+	}
 
 	for i := 0; i < numChunks; i++ {
 		start := int64(i) * chunkSize
 		end := start + chunkSize - 1
 		if i == numChunks-1 {
-			end = totalSize - 1 // last chunk gets remainder
+			end = totalSize - 1 // last chunk gets the remainder
 		}
 
 		wg.Add(1)
 		go func(start, end int64) {
 			defer wg.Done()
-			if err := downloadChunk(ctx, file, url, start, end, &downloaded); err != nil {
-				errCh <- err
+			if chunkErr := downloadChunk(dlCtx, tmpFile, url, start, end, &downloaded); chunkErr != nil {
+				recordFailure(chunkErr)
 			}
 		}(start, end)
 	}
 
+	// Wait for every chunk goroutine to have stopped before closing the file
+	// and touching the temporary path (required for safe cleanup on Windows).
 	wg.Wait()
-	close(done)
-	close(errCh)
 
-	file.Close()
+	close(stopReporter)
+	<-reporterDone
+	cancelDownload()
 
-	// collect first error
-	for e := range errCh {
-		if e != nil {
-			os.Remove(path)
-			return "", e
-		}
+	// Prefer the caller's cancellation as the reported outcome when the parent
+	// context went away; otherwise surface the first real chunk failure.
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("download canceled: %w", ctx.Err())
+	}
+	if firstErr != nil {
+		return "", firstErr
 	}
 
-	setProgress(name, 100)
-	return path, nil
+	// Convergence check: every byte of every planned range must have landed.
+	if got := atomic.LoadInt64(&downloaded); got != totalSize {
+		return "", fmt.Errorf("download incomplete: received %d of %d bytes", got, totalSize)
+	}
+	if fi, statErr := tmpFile.Stat(); statErr == nil && fi.Size() != totalSize {
+		return "", fmt.Errorf("download incomplete: file size %d, expected %d", fi.Size(), totalSize)
+	}
+
+	// Close before rename/remove (Windows cannot reliably replace/remove an
+	// open file), then atomically publish the complete file.
+	if err := tmpFile.Close(); err != nil {
+		return "", fmt.Errorf("close downloaded file: %w", err)
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return "", fmt.Errorf("move downloaded file to %q: %w", finalPath, err)
+	}
+	committed = true
+	return finalPath, nil
 }
 
 // downloadChunk fetches a byte range and writes it at the correct offset.
@@ -183,7 +355,10 @@ func downloadChunk(ctx context.Context, file *os.File, url string, start, end in
 
 	resp, err := sharedClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("chunk request: %w", err)
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("chunk range %d-%d canceled: %w", start, end, ctx.Err())
+		}
+		return fmt.Errorf("chunk request range %d-%d: %w", start, end, err)
 	}
 	defer resp.Body.Close()
 
@@ -197,8 +372,7 @@ func downloadChunk(ctx context.Context, file *os.File, url string, start, end in
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
-			_, wErr := file.WriteAt(buf[:n], offset)
-			if wErr != nil {
+			if _, wErr := file.WriteAt(buf[:n], offset); wErr != nil {
 				return fmt.Errorf("write at offset %d: %w", offset, wErr)
 			}
 			offset += int64(n)
@@ -208,14 +382,20 @@ func downloadChunk(ctx context.Context, file *os.File, url string, start, end in
 			if readErr == io.EOF {
 				break
 			}
-			return fmt.Errorf("read chunk: %w", readErr)
+			if ctx.Err() != nil {
+				return fmt.Errorf("chunk range %d-%d canceled: %w", start, end, ctx.Err())
+			}
+			return fmt.Errorf("read chunk range %d-%d: %w", start, end, readErr)
 		}
 	}
 	return nil
 }
 
-// downloadSingle uses a single GET request (fallback when ranges not supported).
-func downloadSingle(ctx context.Context, path, url, name string, totalSize int64) (string, error) {
+// runSingleDownload uses a single GET request (fallback when ranges are
+// unsupported or the file is below the minimum split size). It follows the
+// same lifecycle contract as the parallel path: temp file, atomic publish,
+// cleanup on failure/cancel and epoch-guarded progress.
+func runSingleDownload(ctx context.Context, finalPath, url string, totalSize int64, owner *progressHandle) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
@@ -223,17 +403,30 @@ func downloadSingle(ctx context.Context, path, url, name string, totalSize int64
 
 	resp, err := sharedClient.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("download canceled: %w", ctx.Err())
+		}
 		return "", err
 	}
 	defer resp.Body.Close()
 
-	file, err := os.Create(path)
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return "", fmt.Errorf("unexpected status %d for single-stream download", resp.StatusCode)
+	}
+
+	tmpFile, tmpPath, err := newTempFile(finalPath)
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpFile.Close()
+			removeTempFile(tmpPath)
+		}
+	}()
 
-	setProgress(name, 0)
+	owner.report(0)
 
 	buf := make([]byte, defaultBufSize)
 	var downloaded int64
@@ -241,29 +434,81 @@ func downloadSingle(ctx context.Context, path, url, name string, totalSize int64
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
-			if _, wErr := file.Write(buf[:n]); wErr != nil {
-				return "", wErr
+			if _, wErr := tmpFile.Write(buf[:n]); wErr != nil {
+				return "", fmt.Errorf("write download data: %w", wErr)
 			}
 			downloaded += int64(n)
 			if totalSize > 0 {
-				setProgress(name, float64(downloaded)/float64(totalSize)*100)
+				owner.report(float64(downloaded) / float64(totalSize) * 100)
 			}
 		}
 		if readErr != nil {
 			if readErr == io.EOF {
 				break
 			}
-			return "", readErr
+			if ctx.Err() != nil {
+				return "", fmt.Errorf("download canceled: %w", ctx.Err())
+			}
+			return "", fmt.Errorf("read download body: %w", readErr)
 		}
 	}
 
-	setProgress(name, 100)
-	return path, nil
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("download canceled: %w", ctx.Err())
+	}
+	if totalSize > 0 && downloaded != totalSize {
+		return "", fmt.Errorf("download incomplete: received %d of %d bytes", downloaded, totalSize)
+	}
+
+	if err := tmpFile.Close(); err != nil {
+		return "", fmt.Errorf("close downloaded file: %w", err)
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return "", fmt.Errorf("move downloaded file to %q: %w", finalPath, err)
+	}
+	committed = true
+	return finalPath, nil
 }
 
-// --- progress tracking (thread-safe) ---
+// downloadParallel is the legacy internal entry point with the original
+// signature. It is retained so code or white-box tests written against the
+// baseline package still compile; the public DownloadWithOptions path uses
+// runParallelDownload with a single shared owner and settlement point.
+func downloadParallel(ctx context.Context, path, url, name string, totalSize int64, numChunks int) (string, error) {
+	owner := acquireProgress(name)
+	result, err := runParallelDownload(ctx, path, url, totalSize, numChunks, owner)
+	if err == nil {
+		owner.settleSuccess()
+	} else {
+		owner.settleFailure()
+	}
+	return result, err
+}
 
+// downloadSingle is the legacy internal entry point with the original
+// signature (single-stream fallback). See downloadParallel for the rationale.
+func downloadSingle(ctx context.Context, path, url, name string, totalSize int64) (string, error) {
+	owner := acquireProgress(name)
+	result, err := runSingleDownload(ctx, path, url, totalSize, owner)
+	if err == nil {
+		owner.settleSuccess()
+	} else {
+		owner.settleFailure()
+	}
+	return result, err
+}
+
+// --- progress tracking (thread-safe, generation-aware) ---
+
+// setProgress sets the raw percentage for name without generation checks.
+// It is retained for backward compatibility; Download reports through the
+// epoch-aware progressHandle internally.
 func setProgress(name string, pct float64) {
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
 	progressMu.Lock()
 	downloadProgress[name] = pct
 	progressMu.Unlock()
