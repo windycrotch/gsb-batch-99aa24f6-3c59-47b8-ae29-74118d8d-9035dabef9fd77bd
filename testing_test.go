@@ -511,7 +511,7 @@ func benchWithBackends(b *testing.B, fn benchMethod) {
 			}
 		}
 
-		ipamer := &ipamer{storage: storage}
+		ipamer := newIpamer(storage)
 		testName := storageProvider.name
 
 		b.Run(testName, func(b *testing.B) {
@@ -545,7 +545,7 @@ func testWithBackends(t *testing.T, fn testMethod) {
 			}
 		}
 
-		ipamer := &ipamer{storage: storage}
+		ipamer := newIpamer(storage)
 		testName := storageProvider.name
 
 		t.Run(testName, func(t *testing.T) {

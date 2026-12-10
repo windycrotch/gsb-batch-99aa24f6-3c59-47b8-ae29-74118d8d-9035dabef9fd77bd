@@ -1734,29 +1734,47 @@ func TestIpamer_NamespacedOps(t *testing.T) {
 		createPrefixFn(ctx, "testns1")
 		createPrefixFn(ctx, "testns2")
 
-		deletePrefixFn := func(ctx context.Context, namespace string) {
-			ctx = NewContextWithNamespace(ctx, namespace)
-			p, err := ipam.PrefixFrom(ctx, "192.168.0.0/20")
-			require.NoError(t, err)
-			require.NotNil(t, p)
-
-			err = ipam.ReleaseIPFromPrefix(ctx, p.Cidr, "192.168.0.2")
-			require.NoError(t, err)
-
-			_, err = ipam.DeletePrefix(ctx, p.Cidr)
-			require.NoError(t, err)
-		}
-
-		// Cannot delete namespace with allocated prefixes
-		err = ipam.DeleteNamespace(ctx, "testns1")
-		require.Error(t, err)
-
-		// Delete prefixes first, then delete namespaces
-		deletePrefixFn(ctx, "testns1")
+		// Deleting a namespace cascades to all of its prefixes and
+		// allocations, even when they still exist.
 		err = ipam.DeleteNamespace(ctx, "testns1")
 		require.NoError(t, err)
 
-		deletePrefixFn(ctx, "testns2")
+		// Repeated deletes deterministically report not found instead of
+		// leaving a partial-deletion artifact.
+		err = ipam.DeleteNamespace(ctx, "testns1")
+		require.ErrorIs(t, err, ErrNamespaceDoesNotExist)
+
+		// No prefixes or allocations of the deleted namespace remain and no
+		// new allocation can be produced for it anymore.
+		ns1Ctx := NewContextWithNamespace(ctx, "testns1")
+		_, err = ipam.PrefixFrom(ns1Ctx, "192.168.0.0/20")
+		require.ErrorIs(t, err, ErrNamespaceDoesNotExist)
+		_, err = ipam.AcquireIP(ns1Ctx, "192.168.0.0/20")
+		require.ErrorIs(t, err, ErrNamespaceDoesNotExist)
+		_, err = ipam.AcquireChildPrefix(ns1Ctx, "192.168.0.0/20", 24)
+		require.ErrorIs(t, err, ErrNamespaceDoesNotExist)
+		_, err = ipam.ReadAllPrefixCidrs(ns1Ctx)
+		require.ErrorIs(t, err, ErrNamespaceDoesNotExist)
+
+		// Re-creating the namespace yields an empty, usable address pool.
+		require.NoError(t, ipam.CreateNamespace(ctx, "testns1"))
+		cidrs, err := ipam.ReadAllPrefixCidrs(ns1Ctx)
+		require.NoError(t, err)
+		require.Empty(t, cidrs)
+		_, err = ipam.NewPrefix(ns1Ctx, "192.168.0.0/20")
+		require.NoError(t, err)
+		require.NoError(t, ipam.DeleteNamespace(ctx, "testns1"))
+
+		// The other namespace is completely untouched and still allocates.
+		ns2Ctx := NewContextWithNamespace(ctx, "testns2")
+		p, err := ipam.PrefixFrom(ns2Ctx, "192.168.0.0/20")
+		require.NoError(t, err)
+		require.NotNil(t, p)
+		ips, err := ipam.ListIPs(ns2Ctx, "192.168.0.0/20")
+		require.NoError(t, err)
+		require.Len(t, ips, 1)
+		require.Equal(t, "192.168.0.2", ips[0].IP.String())
+
 		err = ipam.DeleteNamespace(ctx, "testns2")
 		require.NoError(t, err)
 	})

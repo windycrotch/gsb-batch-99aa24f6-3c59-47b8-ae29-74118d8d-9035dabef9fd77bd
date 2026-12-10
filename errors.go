@@ -1,6 +1,9 @@
 package ipam
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	// ErrNotFound is returned if prefix or cidr was not found
@@ -12,7 +15,9 @@ var (
 	// ErrOptimisticLockError is returned if insert or update conflicts with the existing data
 	ErrOptimisticLockError = errors.New("OptimisticLockError")
 	// ErrNamespaceDoesNotExist is returned when an operation is performed in a namespace that does not exist.
-	ErrNamespaceDoesNotExist = errors.New("NamespaceDoesNotExist")
+	// A missing namespace is a not-found condition as well, so it wraps ErrNotFound and callers
+	// can assert either sentinel for a deleted namespace.
+	ErrNamespaceDoesNotExist = fmt.Errorf("%w: NamespaceDoesNotExist", ErrNotFound)
 	// ErrNameTooLong is returned when a name exceeds the databases max identifier length
 	ErrNameTooLong = errors.New("NameTooLong")
 )

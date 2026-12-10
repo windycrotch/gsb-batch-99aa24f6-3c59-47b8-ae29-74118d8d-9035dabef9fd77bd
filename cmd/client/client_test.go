@@ -231,17 +231,17 @@ func TestNamespaceCommands(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, out, `Prefix:"172.16.0.0/24"`)
 
-	_, err = runCLI(t, endpoint, httpClient, "namespace", "delete", "--namespace", "tenant-a")
-	require.Error(t, err, "a namespace with allocated prefixes must not be deletable")
-
-	out, err = runCLI(t, endpoint, httpClient, "prefix", "delete", "--namespace", "tenant-a", "--cidr", "172.16.0.0/24")
-	require.NoError(t, err)
-	assert.Contains(t, out, `prefix:"172.16.0.0/24" deleted`)
-
+	// Deleting a namespace cascades to its prefixes and allocations even
+	// while they still exist.
 	out, err = runCLI(t, endpoint, httpClient, "namespace", "delete", "--namespace", "tenant-a")
 	require.NoError(t, err)
 	assert.Contains(t, out, `namespace:"tenant-a" deleted`)
 
+	// A repeated delete is a stable not found.
+	_, err = runCLI(t, endpoint, httpClient, "namespace", "delete", "--namespace", "tenant-a")
+	require.Error(t, err)
+
+	// The namespace and its data are gone.
 	out, err = runCLI(t, endpoint, httpClient, "namespace", "list")
 	require.NoError(t, err)
 	assert.NotContains(t, out, `namespace:"tenant-a"`)

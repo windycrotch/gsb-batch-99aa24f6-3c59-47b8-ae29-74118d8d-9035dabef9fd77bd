@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	goipam "github.com/metal-stack/go-ipam"
@@ -189,4 +191,163 @@ func TestIpamService_ListPrefixesNamespaced(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp.GetPrefixes(), 1)
 	assert.Equal(t, "10.100.0.0/22", resp.GetPrefixes()[0].GetCidr())
+}
+
+// TestIpamService_DeleteNamespaceAtomicity verifies the Connect surface of the
+// namespace deletion contract: deleting a namespace that still holds prefixes
+// and allocations succeeds and cascades, and every subsequent allocation /
+// repeated delete is reported as CodeNotFound.
+func TestIpamService_DeleteNamespaceAtomicity(t *testing.T) {
+	t.Parallel()
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	mux := http.NewServeMux()
+	mux.Handle(apiv1connect.NewIpamServiceHandler(
+		New(log, goipam.New(t.Context())),
+	))
+	server := httptest.NewUnstartedServer(mux)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	client := apiv1connect.NewIpamServiceClient(server.Client(), server.URL)
+	ctx := t.Context()
+	namespace := "deleted-ns"
+
+	_, err := client.CreateNamespace(ctx, &v1.CreateNamespaceRequest{Namespace: namespace})
+	require.NoError(t, err)
+	_, err = client.CreatePrefix(ctx, &v1.CreatePrefixRequest{
+		Cidr:      "172.20.0.0/24",
+		Namespace: &namespace,
+	})
+	require.NoError(t, err)
+	acquired, err := client.AcquireIP(ctx, &v1.AcquireIPRequest{
+		PrefixCidr: "172.20.0.0/24",
+		Namespace:  &namespace,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "172.20.0.1", acquired.GetIp().GetIp())
+
+	// Cascade deletion of a non-empty namespace succeeds.
+	_, err = client.DeleteNamespace(ctx, &v1.DeleteNamespaceRequest{Namespace: namespace})
+	require.NoError(t, err)
+
+	// All allocation entry points return a clear NotFound.
+	_, err = client.AcquireIP(ctx, &v1.AcquireIPRequest{
+		PrefixCidr: "172.20.0.0/24",
+		Namespace:  &namespace,
+	})
+	require.Error(t, err)
+	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
+
+	wantedIP := "172.20.0.9"
+	_, err = client.AcquireIP(ctx, &v1.AcquireIPRequest{
+		PrefixCidr: "172.20.0.0/24",
+		Ip:         &wantedIP,
+		Namespace:  &namespace,
+	})
+	require.Error(t, err)
+	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
+
+	_, err = client.AcquireChildPrefix(ctx, &v1.AcquireChildPrefixRequest{
+		Cidr:      "172.20.0.0/24",
+		Length:    28,
+		Namespace: &namespace,
+	})
+	require.Error(t, err)
+	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
+
+	_, err = client.GetPrefix(ctx, &v1.GetPrefixRequest{
+		Cidr:      "172.20.0.0/24",
+		Namespace: &namespace,
+	})
+	require.Error(t, err)
+	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
+
+	// Repeated delete is a stable NotFound.
+	_, err = client.DeleteNamespace(ctx, &v1.DeleteNamespaceRequest{Namespace: namespace})
+	require.Error(t, err)
+	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
+
+	// The namespace is absent from the listing.
+	list, err := client.ListNamespaces(ctx, &v1.ListNamespacesRequest{})
+	require.NoError(t, err)
+	assert.NotContains(t, list.GetNamespace(), namespace)
+}
+
+// TestIpamService_ConcurrentDeleteAndAllocate exercises the HTTP surface under
+// a 200-way allocation burst interleaved with a delete; every response must be
+// either a valid allocation or a NotFound for the deleted namespace, never an
+// internal error or a ghost address.
+func TestIpamService_ConcurrentDeleteAndAllocate(t *testing.T) {
+	t.Parallel()
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	mux := http.NewServeMux()
+	mux.Handle(apiv1connect.NewIpamServiceHandler(
+		New(log, goipam.New(t.Context())),
+	))
+	server := httptest.NewUnstartedServer(mux)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	client := apiv1connect.NewIpamServiceClient(server.Client(), server.URL)
+	ctx := t.Context()
+	namespace := "race-http"
+	cidr := "172.21.0.0/16"
+	ns := namespace
+	_, err := client.CreateNamespace(ctx, &v1.CreateNamespaceRequest{Namespace: namespace})
+	require.NoError(t, err)
+	_, err = client.CreatePrefix(ctx, &v1.CreatePrefixRequest{Cidr: cidr, Namespace: &ns})
+	require.NoError(t, err)
+
+	const total = 200
+	barrier := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var ok, notFound, other int
+	seenIPs := map[string]bool{}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-barrier
+		_, _ = client.DeleteNamespace(ctx, &v1.DeleteNamespaceRequest{Namespace: namespace})
+	}()
+	for range total {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-barrier
+			resp, e := client.AcquireIP(ctx, &v1.AcquireIPRequest{PrefixCidr: cidr, Namespace: &ns})
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case e == nil:
+				ok++
+				ip := resp.GetIp().GetIp()
+				if seenIPs[ip] {
+					t.Errorf("duplicate allocated ip %s", ip)
+				}
+				seenIPs[ip] = true
+			case connect.CodeOf(e) == connect.CodeNotFound:
+				notFound++
+			default:
+				other++
+				t.Errorf("unexpected AcquireIP error: %v", e)
+			}
+		}()
+	}
+	close(barrier)
+	wg.Wait()
+
+	require.Zero(t, other)
+	require.Equal(t, total, ok+notFound)
+
+	// After the delete, further calls are all NotFound within the window.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		_, e := client.AcquireIP(ctx, &v1.AcquireIPRequest{PrefixCidr: cidr, Namespace: &ns})
+		require.Error(t, e)
+		require.Equal(t, connect.CodeNotFound, connect.CodeOf(e))
+	}
 }

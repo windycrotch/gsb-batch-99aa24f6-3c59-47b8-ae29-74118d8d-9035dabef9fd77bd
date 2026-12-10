@@ -50,8 +50,11 @@ func (m *memory) ReadPrefix(_ context.Context, prefix, namespace string) (Prefix
 }
 
 func (m *memory) DeleteAllPrefixes(_ context.Context, namespace string) error {
-	m.lock.RLock()
-	defer m.lock.RUnlock()
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	if _, ok := m.prefixes[namespace]; !ok {
+		return ErrNamespaceDoesNotExist
+	}
 	m.prefixes[namespace] = make(map[string]Prefix)
 	return nil
 }
@@ -130,8 +133,8 @@ func (m *memory) CreateNamespace(_ context.Context, namespace string) error {
 }
 
 func (m *memory) ListNamespaces(_ context.Context) ([]string, error) {
-	m.lock.Lock()
-	defer m.lock.Unlock()
+	m.lock.RLock()
+	defer m.lock.RUnlock()
 	var result []string
 	for n := range m.prefixes {
 		result = append(result, n)
@@ -139,7 +142,13 @@ func (m *memory) ListNamespaces(_ context.Context) ([]string, error) {
 	return result, nil
 }
 
+// DeleteNamespace removes the namespace and all of its prefixes in a single
+// locked map delete. The operation is atomic with respect to every other
+// memory backend call; a missing namespace is reported as
+// ErrNamespaceDoesNotExist so repeated deletes are stable.
 func (m *memory) DeleteNamespace(_ context.Context, namespace string) error {
+	m.lock.Lock()
+	defer m.lock.Unlock()
 	if _, ok := m.prefixes[namespace]; !ok {
 		return ErrNamespaceDoesNotExist
 	}

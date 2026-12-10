@@ -17,7 +17,19 @@ CREATE TABLE IF NOT EXISTS prefixes (
 	prefix JSONB
 );
 CREATE INDEX IF NOT EXISTS prefix_idx ON prefixes USING GIN(prefix);
+CREATE TABLE IF NOT EXISTS namespaces (
+	namespace text PRIMARY KEY NOT NULL
+);
+INSERT INTO namespaces (namespace) VALUES ('root') ON CONFLICT DO NOTHING;
 `
+
+// Connection pool bounds keep a burst of concurrent, short-lived allocation
+// transactions from exhausting the database's max_connections; excess callers
+// queue in the client pool instead of failing with "too many clients".
+const (
+	postgresMaxOpenConns = 50
+	postgresMaxIdleConns = 25
+)
 
 // SSLMode specifies how to configure ssl encryption to the database
 type SSLMode string
@@ -63,6 +75,8 @@ func newPostgres(host, port, user, password, dbname string, sslmode SSLMode) (*s
 	if err != nil {
 		return nil, fmt.Errorf("unable to connect to database:%w", err)
 	}
+	db.SetMaxOpenConns(postgresMaxOpenConns)
+	db.SetMaxIdleConns(postgresMaxIdleConns)
 	_, err = db.Exec(postgresSchema)
 	if err != nil {
 		return nil, fmt.Errorf("error creating tables: %w", err)

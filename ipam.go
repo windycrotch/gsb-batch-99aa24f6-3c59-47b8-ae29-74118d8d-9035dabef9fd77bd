@@ -74,20 +74,77 @@ type Ipamer interface {
 }
 
 type ipamer struct {
-	mu      sync.Mutex
-	storage Storage
+	// gate coordinates namespace lifecycle. Pure reads take the shared
+	// guard; state-changing operations take the exclusive guard (which also
+	// serializes their read-modify-write sequences); DeleteNamespace takes
+	// the same exclusive guard and flips the deleted tombstone on commit.
+	// This makes delete and allocation atomic with respect to each other.
+	gateOnce sync.Once
+	gate     *namespaceGate
+	storage  Storage
 }
 
 // New returns a Ipamer with in memory storage for networks, prefixes and ips.
 func New(ctx context.Context) Ipamer {
 	storage := NewMemory(ctx)
-	return &ipamer{storage: storage}
+	return newIpamer(storage)
 }
 
 // NewWithStorage allows you to create a Ipamer instance with your Storage implementation.
 // The Storage interface must be implemented.
 func NewWithStorage(storage Storage) Ipamer {
-	return &ipamer{storage: storage}
+	return newIpamer(storage)
+}
+
+// newIpamer builds an ipamer with its namespace lifecycle gate. It also keeps
+// working for struct literals such as &ipamer{storage: s}: the gate is
+// lazily initialized on first use.
+func newIpamer(storage Storage) *ipamer {
+	return &ipamer{
+		gate:    newNamespaceGate(),
+		storage: storage,
+	}
+}
+
+// namespaceGate returns the lifecycle gate, initializing it once for ipamer
+// values constructed as plain struct literals.
+func (i *ipamer) namespaceGate() *namespaceGate {
+	i.gateOnce.Do(func() {
+		if i.gate == nil {
+			i.gate = newNamespaceGate()
+		}
+	})
+	return i.gate
+}
+
+// namespaceReadGuard acquires the shared lifecycle guard for the namespace
+// derived from ctx and returns its release function. A deleted namespace is
+// rejected with ErrNamespaceDoesNotExist.
+func (i *ipamer) namespaceReadGuard(ctx context.Context) (func(), error) {
+	namespace := namespaceFromContext(ctx)
+	return i.namespaceGate().beginRead(namespace)
+}
+
+// namespaceReadGuardFor acquires the shared lifecycle guard for an explicit
+// namespace name (pure reads).
+func (i *ipamer) namespaceReadGuardFor(namespace string) (func(), error) {
+	return i.namespaceGate().beginRead(namespace)
+}
+
+// namespaceExclusiveGuardFor acquires the exclusive lifecycle guard for an
+// explicit namespace name. State-changing operations use it so their
+// read-modify-write sequence is serialized against each other and against
+// deletion; a deleted namespace is rejected.
+func (i *ipamer) namespaceExclusiveGuardFor(namespace string) (func(), error) {
+	return i.namespaceGate().beginExclusive(namespace)
+}
+
+// namespaceWriteGuard acquires the exclusive lifecycle guard for lifecycle
+// operations that must not be rejected by an existing tombstone: creation
+// (which clears the tombstone afterwards) and deletion (which sets it after
+// the storage commit).
+func (i *ipamer) namespaceWriteGuard(namespace string) (*namespaceGuard, func()) {
+	return i.namespaceGate().beginDelete(namespace)
 }
 
 func NewContextWithNamespace(ctx context.Context, namespace string) context.Context {
