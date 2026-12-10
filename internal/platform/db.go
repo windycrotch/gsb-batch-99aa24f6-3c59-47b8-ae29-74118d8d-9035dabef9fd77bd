@@ -74,7 +74,11 @@ CREATE TABLE IF NOT EXISTS settings (
 `
 
 func openDB(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(0)")
+	// WAL + synchronous(NORMAL): committed transactions survive a process
+	// restart (the WAL is written to the OS before COMMIT returns), while
+	// avoiding an fsync per commit, which would serialize the 50-way
+	// submit/unlock mix into multi-hundred-ms tail latencies.
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(0)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		return nil, err
 	}

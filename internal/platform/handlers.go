@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/csv"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -47,16 +48,25 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) submitFlag(w http.ResponseWriter, r *http.Request) {
 	pid := s.PlayerID(r)
+	// Stamp the request with the ledger generation it was issued under; if
+	// an admin reset lands before the write commits, it is rejected instead
+	// of resurrecting a pre-reset score.
+	epoch := s.store.LedgerEpoch()
 	sub := strings.TrimSpace(r.FormValue("flag"))
 	for _, l := range labs.All() {
 		for _, lv := range flagLevels {
 			if makeFlag(s.store.secret, pid, l.ID, lv) == sub {
-				if s.store.HasSolve(pid, l.ID, lv) {
+				inserted, err := s.store.RecordSolve(pid, l.ID, lv, labs.Points(lv), epoch)
+				switch {
+				case errors.Is(err, ErrStaleEpoch):
+					s.redirErr(w, r, "/dashboard", "Scoreboard was reset — submission not counted, please resubmit")
+				case err != nil:
+					s.redirErr(w, r, "/dashboard", "Could not record solve — please retry")
+				case !inserted:
 					s.redirErr(w, r, "/dashboard", "Already solved: "+l.ID+" "+lv)
-					return
+				default:
+					s.redirErr(w, r, "/dashboard", "Correct! +"+strconv.Itoa(labs.Points(lv))+" ("+l.ID+" "+lv+")")
 				}
-				s.store.RecordSolve(pid, l.ID, lv, labs.Points(lv))
-				s.redirErr(w, r, "/dashboard", "Correct! +"+strconv.Itoa(labs.Points(lv))+" ("+l.ID+" "+lv+")")
 				return
 			}
 		}
@@ -125,8 +135,26 @@ func (s *Server) hint(w http.ResponseWriter, r *http.Request) {
 	labID := r.FormValue("lab")
 	level := r.FormValue("level")
 	idx, _ := strconv.Atoi(r.FormValue("idx"))
-	s.store.UnlockHint(pid, labID, level, idx, s.hintCost())
-	http.Redirect(w, r, "/source?lab="+urlEscape(labID)+"&level="+urlEscape(level), http.StatusSeeOther)
+	back := "/source?lab=" + urlEscape(labID) + "&level=" + urlEscape(level)
+	l, ok := labs.Get(labID)
+	if !ok || idx < 0 || idx >= len(l.Hints[level]) {
+		http.Redirect(w, r, back+"&msg="+urlEscape("Unknown hint"), http.StatusSeeOther)
+		return
+	}
+	cost := s.hintCost()
+	outcome, err := s.store.UnlockHint(pid, labID, level, idx, cost, s.store.LedgerEpoch())
+	switch {
+	case errors.Is(err, ErrStaleEpoch):
+		http.Redirect(w, r, back+"&msg="+urlEscape("Scoreboard was reset — unlock not applied, please retry"), http.StatusSeeOther)
+	case errors.Is(err, ErrInsufficientFunds):
+		http.Redirect(w, r, back+"&msg="+urlEscape("Not enough points to unlock this hint"), http.StatusSeeOther)
+	case err != nil:
+		http.Redirect(w, r, back+"&msg="+urlEscape("Could not unlock hint — please retry"), http.StatusSeeOther)
+	case outcome == HintAlready:
+		http.Redirect(w, r, back, http.StatusSeeOther)
+	default:
+		http.Redirect(w, r, back+"&msg="+urlEscape("Hint unlocked (-"+strconv.Itoa(cost)+")"), http.StatusSeeOther)
+	}
 }
 
 func (s *Server) hintCost() int {
@@ -165,13 +193,16 @@ func (s *Server) adminDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminResetScore(w http.ResponseWriter, r *http.Request) {
-	s.store.ResetScoreboard()
+	if err := s.store.ResetScoreboard(); err != nil {
+		s.redirErr(w, r, "/admin", "Reset failed — please retry")
+		return
+	}
 	s.redirErr(w, r, "/admin", "Scoreboard reset")
 }
 
 func (s *Server) adminHintCost(w http.ResponseWriter, r *http.Request) {
-	if _, err := strconv.Atoi(r.FormValue("cost")); err == nil {
-		s.store.SetSetting("hint_cost", r.FormValue("cost"))
+	if c, err := strconv.Atoi(r.FormValue("cost")); err == nil && c >= 0 {
+		s.store.SetSetting("hint_cost", strconv.Itoa(c))
 	}
 	s.redirErr(w, r, "/admin", "Saved")
 }

@@ -4,6 +4,8 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
+	"strconv"
 )
 
 // Store wraps the database with typed helpers.
@@ -119,16 +121,20 @@ func (s *Store) SetBanned(id int64, banned bool) error {
 }
 
 func (s *Store) DeletePlayer(id int64) error {
-	_, err := s.db.Exec(`DELETE FROM players WHERE id=? AND is_admin=0`, id)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM players WHERE id=? AND is_admin=0`, id); err != nil {
+		return err
+	}
 	for _, t := range []string{"sessions", "solves", "hint_unlocks", "lab_state", "messages"} {
-		if _, err := s.db.Exec(`DELETE FROM `+t+` WHERE player_id=?`, id); err != nil {
+		if _, err := tx.Exec(`DELETE FROM `+t+` WHERE player_id=?`, id); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // ---- sessions ----
@@ -184,11 +190,74 @@ func (s *Store) ListInvites() ([]Invite, error) {
 	return out, rows.Err()
 }
 
+// ---- ledger epoch ----
+
+// ledgerEpochKey is the settings key holding the scoreboard generation.
+// Admin resets bump it inside the same transaction that clears the ledger;
+// writes stamped with an older epoch are rejected, so requests issued before
+// a reset can never resurrect scores afterwards.
+const ledgerEpochKey = "ledger_epoch"
+
+// ErrStaleEpoch is returned when a write was issued before a scoreboard
+// reset and must not be applied to the new ledger.
+var ErrStaleEpoch = errors.New("scoreboard was reset; request predates the reset")
+
+// ErrInsufficientFunds is returned when a hint unlock would drive the
+// player's score below zero.
+var ErrInsufficientFunds = errors.New("insufficient points")
+
+// LedgerEpoch returns the current scoreboard generation.
+func (s *Store) LedgerEpoch() int64 {
+	n, _ := strconv.ParseInt(s.Setting(ledgerEpochKey, "0"), 10, 64)
+	return n
+}
+
+// checkEpoch verifies inside tx that the ledger epoch still equals epoch.
+func checkEpoch(tx *sql.Tx, epoch int64) error {
+	var v string
+	cur := int64(0)
+	err := tx.QueryRow(`SELECT value FROM settings WHERE key=?`, ledgerEpochKey).Scan(&v)
+	switch {
+	case err == sql.ErrNoRows:
+		// epoch 0
+	case err != nil:
+		return err
+	default:
+		cur, _ = strconv.ParseInt(v, 10, 64)
+	}
+	if cur != epoch {
+		return ErrStaleEpoch
+	}
+	return nil
+}
+
 // ---- solves ----
 
-func (s *Store) RecordSolve(pid int64, lab, level string, points int) error {
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO solves(player_id,lab,level,points) VALUES(?,?,?,?)`, pid, lab, level, points)
-	return err
+// RecordSolve atomically records a solve in one transaction. It returns
+// inserted=false when (player, lab, level) was already solved, so concurrent
+// or retried submissions score exactly once. A submission stamped with a
+// stale ledger epoch is rejected with ErrStaleEpoch and writes nothing.
+func (s *Store) RecordSolve(pid int64, lab, level string, points int, epoch int64) (inserted bool, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := checkEpoch(tx, epoch); err != nil {
+		return false, err
+	}
+	res, err := tx.Exec(`INSERT OR IGNORE INTO solves(player_id,lab,level,points) VALUES(?,?,?,?)`, pid, lab, level, points)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 func (s *Store) HasSolve(pid int64, lab, level string) bool {
@@ -224,18 +293,76 @@ ORDER BY score DESC, solves DESC, p.username ASC`)
 }
 
 func (s *Store) ResetScoreboard() error {
-	if _, err := s.db.Exec(`DELETE FROM solves`); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`DELETE FROM hint_unlocks`)
-	return err
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM solves`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM hint_unlocks`); err != nil {
+		return err
+	}
+	// Bump the ledger epoch in the same transaction: any in-flight write
+	// stamped with the old epoch is rejected from now on.
+	if _, err := tx.Exec(`INSERT INTO settings(key,value) VALUES(?, '1')
+ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`, ledgerEpochKey); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ---- hints ----
 
-func (s *Store) UnlockHint(pid int64, lab, level string, idx, cost int) error {
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO hint_unlocks(player_id,lab,level,idx,cost) VALUES(?,?,?,?,?)`, pid, lab, level, idx, cost)
-	return err
+// HintOutcome is the result of an UnlockHint attempt.
+type HintOutcome int
+
+const (
+	// HintUnlocked means the hint was newly unlocked and the cost deducted.
+	HintUnlocked HintOutcome = iota
+	// HintAlready means the hint was already unlocked; nothing was charged.
+	HintAlready
+)
+
+// UnlockHint atomically unlocks a hint and deducts its cost, in one
+// transaction. If the player's balance (solves minus prior unlocks) cannot
+// cover the cost, it fails with ErrInsufficientFunds and leaves no unlock
+// record. Re-unlocking an owned hint is a free no-op. A request stamped with
+// a stale ledger epoch is rejected with ErrStaleEpoch and writes nothing.
+func (s *Store) UnlockHint(pid int64, lab, level string, idx, cost int, epoch int64) (HintOutcome, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return HintAlready, err
+	}
+	defer tx.Rollback()
+	if err := checkEpoch(tx, epoch); err != nil {
+		return HintAlready, err
+	}
+	res, err := tx.Exec(`INSERT OR IGNORE INTO hint_unlocks(player_id,lab,level,idx,cost) VALUES(?,?,?,?,?)`, pid, lab, level, idx, cost)
+	if err != nil {
+		return HintAlready, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return HintAlready, err
+	}
+	if n == 0 {
+		// Already unlocked: no charge, keep the record as-is.
+		return HintAlready, tx.Commit()
+	}
+	var balance int
+	err = tx.QueryRow(`SELECT
+ COALESCE((SELECT SUM(points) FROM solves WHERE player_id=?),0)
+ - COALESCE((SELECT SUM(cost) FROM hint_unlocks WHERE player_id=?),0)`, pid, pid).Scan(&balance)
+	if err != nil {
+		return HintAlready, err
+	}
+	if balance < 0 {
+		// The deduction would overdraw the account; roll back the insert.
+		return HintAlready, ErrInsufficientFunds
+	}
+	return HintUnlocked, tx.Commit()
 }
 
 func (s *Store) HintsUnlocked(pid int64, lab, level string) map[int]bool {
