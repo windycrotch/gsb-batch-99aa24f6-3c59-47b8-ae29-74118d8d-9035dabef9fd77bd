@@ -16,12 +16,13 @@ mod limiter;
 mod protocol;
 mod seccomp;
 mod server;
+mod session;
 
 use crate::{
-    limiter::Limiter,
     protocol::Protocol,
     seccomp::install_seccomp_rules,
     server::{ConnectionOps as _, Server},
+    session::{AdmitError, SHUTDOWN_HANDLER_BUDGET, SessionManager, reject_unadmitted},
 };
 use anyhow::{self as ah, Context as _, format_err as err};
 use clap::Parser;
@@ -37,11 +38,13 @@ use std::{
 use tokio::{
     runtime,
     signal::unix::{SignalKind, signal},
-    sync, task,
+    sync,
+    task::{self, JoinSet},
+    time::timeout,
 };
 
 /// On the UDP level allow a higher connection limit.
-/// The main limiter will quickly drop connections beyond the configured limit.
+/// The main limiter will quickly reject connections beyond the configured limit.
 const UDP_MAXCONN_SLACK_PERCENT: usize = 25;
 
 /// Create a directory, if it does not exist already.
@@ -81,7 +84,8 @@ fn make_pidfile(rundir: &Path) -> ah::Result<()> {
         .open(rundir.join("letmeind/letmeind.pid"))
         .context("Open PID-file")?
         .write_all(format!("{}\n", std::process::id()).as_bytes())
-        .context("Write to PID-file")
+        .context("Write to PID-file")?;
+    Ok(())
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -143,6 +147,17 @@ impl Opts {
     }
 }
 
+/// Outcome of the accept/handler task loop.
+enum HandlerExit {
+    /// Shutdown was requested; the caller must run the drain.
+    Shutdown,
+
+    /// The listening socket failed fatally; the error was forwarded.
+    Fatal,
+}
+
+/// Run the daemon until a termination signal or a fatal listener error.
+#[allow(clippy::too_many_lines)]
 async fn async_main(opts: Arc<Opts>) -> ah::Result<()> {
     // Create directories in /run
     make_run_subdir(&opts.rundir)?;
@@ -158,8 +173,8 @@ async fn async_main(opts: Arc<Opts>) -> ah::Result<()> {
     let mut sigint = signal(SignalKind::interrupt()).unwrap();
     let mut sighup = signal(SignalKind::hangup()).unwrap();
 
-    // Create async IPC channels.
-    let (exit_tx, mut exit_rx) = sync::mpsc::channel(1);
+    // Create async IPC channel for fatal accept errors.
+    let (exit_tx, mut exit_rx) = sync::mpsc::channel::<ah::Result<()>>(1);
 
     // Start the TCP/UDP control port listener.
     let mut srv = Server::new(&conf, opts.no_systemd, opts.get_num_udp_connections())
@@ -173,70 +188,161 @@ async fn async_main(opts: Arc<Opts>) -> ah::Result<()> {
     let seccomp = opts.seccomp.unwrap_or(conf.seccomp());
     install_seccomp_rules(seccomp)?;
 
-    // Spawn task: Socket handler.
-    task::spawn({
+    // Unified session registry, strict limiters and reaper/shutdown state.
+    let manager = SessionManager::new(&opts, conf.control_timeout());
+
+    // Subscribe to the shutdown watch before spawning any task, so no
+    // shutdown notification can be missed.
+    let reaper_shutdown_rx = manager.subscribe_shutdown();
+    let handler_shutdown_rx = manager.subscribe_shutdown();
+
+    // Spawn the unauthenticated-session timeout reaper.
+    let reaper = task::spawn({
+        let manager = Arc::clone(&manager);
+        async move {
+            manager.run_reaper(reaper_shutdown_rx).await;
+        }
+    });
+
+    // Spawn the accept/session handler.
+    let handler = task::spawn({
         let conf = Arc::clone(&conf);
         let opts = Arc::clone(&opts);
+        let manager = Arc::clone(&manager);
+        let exit_tx = exit_tx.clone();
 
         async move {
-            let limiter = Arc::new(Limiter::new(&opts));
+            // All live session protocol tasks are tracked here so shutdown
+            // can wait for their permit release.
+            let mut session_tasks: JoinSet<()> = JoinSet::new();
+            let mut shutdown_rx = handler_shutdown_rx;
 
-            loop {
-                match srv.accept().await {
-                    Ok(conn) => {
-                        let limiter = Arc::clone(&limiter);
-                        let conn = Arc::new(conn);
+            let exit_reason = loop {
+                tokio::select! {
+                    biased;
 
-                        let Some(permit) = limiter.acquire_permit(&conn).await else {
-                            continue;
-                        };
+                    // Shutdown requested by the signal handler main loop.
+                    _ = shutdown_rx.changed() => {
+                        eprintln!("Shutdown: Stopping acceptance and draining sessions.");
+                        break HandlerExit::Shutdown;
+                    }
 
-                        task::spawn({
-                            let conf = Arc::clone(&conf);
-                            let opts = Arc::clone(&opts);
+                    // Accept the next TCP/UDP control connection.
+                    accept_res = srv.accept() => {
+                        match accept_res {
+                            Ok(conn) => {
+                                let conn = Arc::new(conn);
 
-                            async move {
-                                let mut proto = Protocol::new(&*conn, &conf, &opts.rundir);
-                                if let Err(e) = proto.run().await {
-                                    eprintln!(
-                                        "Client '{}/{}' ERROR: {}",
-                                        conn.peer_addr(),
-                                        conn.l4proto(),
-                                        e
-                                    );
+                                match manager.admit(Arc::clone(&conn)) {
+                                    Ok(session) => {
+                                        let manager = Arc::clone(&manager);
+                                        let conf = Arc::clone(&conf);
+                                        let rundir = opts.rundir.clone();
+
+                                        session_tasks.spawn(async move {
+                                            let mut proto =
+                                                Protocol::new(session.as_ref(), &conf, &rundir);
+                                            if let Err(e) = proto.run().await {
+                                                eprintln!(
+                                                    "Client '{}'/{} ERROR: {}",
+                                                    session.peer_addr(),
+                                                    session.l4proto(),
+                                                    e
+                                                );
+                                            }
+                                            // Always close the socket on the task's way out
+                                            // (idempotent with reaper/shutdown closures) so the
+                                            // Connection drop invariant holds and the peer is
+                                            // released promptly.
+                                            session.close().await;
+                                            // Unregister first; the session Arc owned by
+                                            // this task drops at the end of the block and
+                                            // releases both admission permits.
+                                            manager.unregister(session.id());
+                                        });
+                                    }
+                                    Err(reason) => {
+                                        // Strict limit or shutdown race: reject explicitly.
+                                        reject_unadmitted(&conn).await;
+                                        match reason {
+                                            AdmitError::ShuttingDown => {
+                                                break HandlerExit::Shutdown;
+                                            }
+                                            AdmitError::IpLimit | AdmitError::GlobalLimit => {
+                                                // Stay in the accept loop.
+                                            }
+                                        }
+                                    }
                                 }
-                                permit.drop_permit().await;
                             }
-                        });
+                            Err(e) => {
+                                let _ = exit_tx.send(Err(e)).await;
+                                break HandlerExit::Fatal;
+                            }
+                        }
                     }
-                    Err(e) => {
-                        let _ = exit_tx.send(Err(e)).await;
-                        break;
-                    }
+                }
+            };
+
+            match exit_reason {
+                HandlerExit::Shutdown => {
+                    // Reject all waiting sessions with an explicit GoAway and
+                    // wait for their tasks to release the slots. Bounded.
+                    manager.drain_on_shutdown(&mut session_tasks).await;
+                }
+                HandlerExit::Fatal => {
+                    // The listener is broken; the main loop reports the error.
                 }
             }
         }
     });
 
-    // Task: Main loop.
-    loop {
+    // Task: Main signal/error loop.
+    let main_result: ah::Result<()> = loop {
         tokio::select! {
             biased;
             code = exit_rx.recv() => {
                 break code.unwrap_or_else(|| Err(err!("Unknown error code.")));
             }
             _ = sigint.recv() => {
-                break Err(err!("Interrupted by SIGINT."));
+                eprintln!("SIGINT: Initiating graceful shutdown.");
+                manager.begin_shutdown();
+                break Ok(());
             }
             _ = sigterm.recv() => {
-                eprintln!("SIGTERM: Terminating.");
+                eprintln!("SIGTERM: Initiating graceful shutdown.");
+                manager.begin_shutdown();
                 break Ok(());
             }
             _ = sighup.recv() => {
                 eprintln!("SIGHUP: Reloading is not supported. Please restart letmeind instead.");
             }
         }
+    };
+
+    // A fatal accept error propagates as an error (non-zero exit),
+    // preserving the previous behaviour for a broken listening socket.
+    main_result?;
+
+    // Wait for the handler's bounded shutdown drain to complete.
+    match timeout(SHUTDOWN_HANDLER_BUDGET, handler).await {
+        Ok(Ok(())) => {
+            eprintln!("Shutdown: All sessions drained. Exiting.");
+        }
+        Ok(Err(join_err)) => {
+            eprintln!("Shutdown: Accept handler task failed: {join_err}");
+        }
+        Err(_) => {
+            eprintln!(
+                "Shutdown: Drain did not finish within {SHUTDOWN_HANDLER_BUDGET:?}; exiting anyway."
+            );
+        }
     }
+
+    // The reaper exits on the shutdown watch; stop it explicitly.
+    reaper.abort();
+
+    Ok(())
 }
 
 fn main() -> ah::Result<()> {

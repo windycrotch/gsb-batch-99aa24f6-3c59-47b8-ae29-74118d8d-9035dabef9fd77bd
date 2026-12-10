@@ -50,6 +50,8 @@ impl<'a, C: ConnectionOps> Protocol<'a, C> {
     }
 
     async fn recv_msg(&mut self, expect_operation: &[Operation]) -> ah::Result<Message> {
+        // Refresh the session reclamation deadline for this wait.
+        self.conn.arm_reap_deadline(self.conf.control_timeout());
         if let Some(msg) = timeout(self.conf.control_timeout(), self.conn.recv_msg())
             .await
             .map_err(|_| err!("RX communication with peer timed out"))??
@@ -84,6 +86,9 @@ impl<'a, C: ConnectionOps> Protocol<'a, C> {
     }
 
     async fn send_msg(&mut self, msg: &Message) -> ah::Result<()> {
+        // The send phase is covered by the same unauthenticated deadline,
+        // so a session stuck while transmitting is still reclaimed.
+        self.conn.arm_reap_deadline(self.conf.control_timeout());
         timeout(self.conf.control_timeout(), self.conn.send_msg(msg))
             .await
             .map_err(|_| err!("TX communication with peer timed out"))?
@@ -149,6 +154,9 @@ impl<'a, C: ConnectionOps> Protocol<'a, C> {
         let resource_id = initial_message.resource();
         self.resource_id = Some(resource_id);
 
+        // Make the negotiated ids available to lifecycle rejection paths.
+        self.conn.set_session_ids(user_id, resource_id);
+
         // Get the shared key.
         let Some(key) = self.conf.key(user_id) else {
             return self
@@ -164,7 +172,9 @@ impl<'a, C: ConnectionOps> Protocol<'a, C> {
                 .await;
         }
         self.auth_state = AuthState::BasicAuth;
-        self.conn.set_authenticated();
+        // Note: the session stays reclaimable by the lifecycle manager until
+        // full challenge-response authentication completes. Passing the
+        // first (not replay-safe) check must not reserve a slot forever.
 
         // Get the requested resource from the configuration.
         let Some(resource) = self.conf.resource(resource_id) else {
@@ -223,6 +233,11 @@ impl<'a, C: ConnectionOps> Protocol<'a, C> {
                 .await;
         }
         self.auth_state = AuthState::ChallengeResponseAuth;
+
+        // From this point on the session is fully authenticated and must
+        // not be reclaimed by the timeout reaper or evicted by shutdown
+        // until the protocol run finishes normally.
+        self.conn.mark_fully_authenticated();
 
         // Reconfigure the firewall.
         let peer_ip_addr = self.conn.peer_addr().ip();

@@ -6,109 +6,59 @@
 // or the MIT license, at your option.
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::server::{Connection, ConnectionOps as _};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
-    task::yield_now,
-};
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+/// Global concurrency limiter for all admitted control sessions.
+///
+/// The limiter is a strict counting semaphore: acquisition is
+/// non-blocking (`try_acquire`). When all slots are occupied the new
+/// session is rejected immediately instead of queued or evicting another
+/// session. Reclamation of stale unauthenticated sessions is performed by
+/// the session manager's reaper; released permits become available again
+/// as soon as the owning session task finishes.
 #[derive(Debug)]
 pub struct GlobalLimiter {
     sema: Arc<Semaphore>,
-    conns: Mutex<BTreeMap<u64, Arc<Connection>>>,
+    max_permits: usize,
 }
 
 impl GlobalLimiter {
-    const MAX_ACQUIRE_TRIES: usize = 16;
-
+    /// Create a new `GlobalLimiter` with `max_permits` simultaneous slots.
+    #[must_use]
     pub fn new(max_permits: usize) -> Self {
+        let max_permits = max_permits.max(1);
         Self {
             sema: Arc::new(Semaphore::new(max_permits)),
-            conns: Mutex::new(BTreeMap::new()),
+            max_permits,
         }
     }
 
-    pub async fn acquire_permit(
-        self: Arc<Self>,
-        conn: Arc<Connection>,
-    ) -> Option<GlobalLimiterPermit> {
-        for _ in 0..Self::MAX_ACQUIRE_TRIES {
-            if let Ok(permit) = Arc::clone(&self.sema).try_acquire_owned() {
-                self.conns
-                    .lock()
-                    .expect("Mutex poisoned")
-                    .insert(conn.id(), Arc::clone(&conn));
-                return Some(GlobalLimiterPermit {
-                    permit,
-                    lim: Arc::clone(&self),
-                    conn,
-                });
-            }
-            // If there are still unauthenticated connections, drop the oldest one.
-            if !self.force_close_oldest_unauth_conn().await && self.sema.available_permits() == 0 {
-                // No unauthenticated connections to drop and no available permits, give up.
-                break;
-            }
-            // Let other connections and the possibly force-closed connection proceed.
-            yield_now().await;
-        }
-        None
+    /// Try to acquire a global slot without waiting.
+    ///
+    /// Returns a permit that releases the slot on drop, or `None` if the
+    /// global limit is currently reached.
+    pub fn try_acquire(&self) -> Option<GlobalLimiterPermit> {
+        Arc::clone(&self.sema)
+            .try_acquire_owned()
+            .ok()
+            .map(|_permit| GlobalLimiterPermit { _permit })
     }
 
-    /// Drop the permit, but do not force-close the connection.
-    /// The connection should have been closed already.
-    fn drop_permit(&self, conn: &Connection) {
-        self.conns
-            .lock()
-            .expect("Mutex poisoned")
-            .remove(&conn.id());
-    }
-
-    /// Force-close the oldest unauthenticated connection, if any.
-    /// And force-drop the permit, if any.
-    async fn force_close_oldest_unauth_conn(&self) -> bool {
-        let found = self
-            .conns
-            .lock()
-            .expect("Mutex poisoned")
-            .values()
-            .find(|conn| !conn.is_authenticated())
-            .map(Arc::clone);
-        if let Some(conn) = found {
-            // Force-close this connection on our end.
-            // The force-closed connection will cause TX/RX to fail and
-            // eventually the permit to be returned.
-            conn.close().await;
-            //TODO rate limit this message
-            eprintln!(
-                "WARNING: Force-closed oldest unauthenticated connection \
-                {} \
-                due to global limiter.",
-                conn.peer_addr().ip(),
-            );
-            true
-        } else {
-            false
-        }
+    /// Configured maximum number of global slots.
+    #[must_use]
+    pub fn max_permits(&self) -> usize {
+        self.max_permits
     }
 }
 
+/// An owned global slot permit.
+///
+/// Dropping the permit returns the slot to the [`GlobalLimiter`].
 #[derive(Debug)]
 pub struct GlobalLimiterPermit {
-    permit: OwnedSemaphorePermit,
-    lim: Arc<GlobalLimiter>,
-    conn: Arc<Connection>,
-}
-
-impl Drop for GlobalLimiterPermit {
-    fn drop(&mut self) {
-        self.lim.drop_permit(&self.conn);
-        let _ = self.permit;
-    }
+    /// Held for its `Drop` implementation, which releases the semaphore slot.
+    _permit: OwnedSemaphorePermit,
 }
 
 // vim: ts=4 sw=4 expandtab

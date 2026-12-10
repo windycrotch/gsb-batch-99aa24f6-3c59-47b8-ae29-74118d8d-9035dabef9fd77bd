@@ -8,101 +8,41 @@
 
 use crate::{
     Opts,
-    limiter::{
-        global::{GlobalLimiter, GlobalLimiterPermit},
-        ip::{IpLimiter, IpLimiterPermit},
-    },
-    server::{Connection, ConnectionOps as _},
+    limiter::{global::GlobalLimiter, ip::IpLimiter},
 };
 use std::sync::Arc;
 
 mod global;
 mod ip;
 
+pub use global::GlobalLimiterPermit;
+pub use ip::IpLimiterPermit;
+
+/// The two strict admission limiters: per-source-IP and global.
+///
+/// Admission is always non-blocking. The [`crate::session::SessionManager`]
+/// acquires both permits while admitting a connection and owns the permits
+/// for the whole lifetime of the admitted session.
 pub struct Limiter {
-    ip_lim: Arc<IpLimiter>,
-    global_lim: Arc<GlobalLimiter>,
+    /// Maximum number of simultaneous sessions from the same IP address.
+    pub ip_lim: Arc<IpLimiter>,
+
+    /// Maximum number of simultaneous sessions globally.
+    pub global_lim: Arc<GlobalLimiter>,
 }
 
 impl Limiter {
+    /// Create the limiters from the parsed command line options.
+    #[must_use]
     pub fn new(opts: &Opts) -> Self {
         Self {
             ip_lim: Arc::new(IpLimiter::new(
-                opts.num_ip_connections.min(opts.num_connections),
+                opts.num_ip_connections
+                    .min(opts.num_connections)
+                    .max(1),
             )),
             global_lim: Arc::new(GlobalLimiter::new(opts.num_connections)),
         }
-    }
-
-    pub async fn acquire_permit(&self, conn: &Arc<Connection>) -> Option<LimiterPermit> {
-        let peer_ip = conn.peer_addr().ip();
-
-        // Limit the number of simultaneous connections from the same IP address.
-        let Some(ip_permit) = self.ip_lim.acquire_permit(peer_ip) else {
-            conn.close().await;
-            //TODO rate limit this message
-            eprintln!(
-                "Client '{peer_ip}': ERROR: \
-                Too many simultaneous connections (ip_limiter). \
-                Dropping connection."
-            );
-            return None;
-        };
-
-        // Acquire a global connection slot.
-        let Some(global_permit) = Arc::clone(&self.global_lim)
-            .acquire_permit(Arc::clone(conn))
-            .await
-        else {
-            conn.close().await;
-            //TODO rate limit this message
-            eprintln!(
-                "Client '{peer_ip}': ERROR: \
-                Too many simultaneous connections (global limit). \
-                Dropping connection."
-            );
-            return None;
-        };
-
-        Some(LimiterPermit::new(conn, global_permit, ip_permit))
-    }
-}
-
-pub struct LimiterPermit {
-    conn: Arc<Connection>,
-    global_permit: GlobalLimiterPermit,
-    ip_permit: IpLimiterPermit,
-    dropped: bool,
-}
-
-impl LimiterPermit {
-    fn new(
-        conn: &Arc<Connection>,
-        global_permit: GlobalLimiterPermit,
-        ip_permit: IpLimiterPermit,
-    ) -> Self {
-        Self {
-            conn: Arc::clone(conn),
-            global_permit,
-            ip_permit,
-            dropped: false,
-        }
-    }
-
-    /// Return the permit and close the connection.
-    pub async fn drop_permit(mut self) {
-        self.conn.close().await;
-        self.dropped = true;
-    }
-}
-
-impl Drop for LimiterPermit {
-    fn drop(&mut self) {
-        /* Must call drop_permit() instead of dropping. */
-        assert!(self.dropped);
-
-        let _ = self.global_permit;
-        let _ = self.ip_permit;
     }
 }
 

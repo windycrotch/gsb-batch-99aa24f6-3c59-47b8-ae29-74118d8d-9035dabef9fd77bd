@@ -8,7 +8,7 @@
 
 use anyhow::{self as ah, Context as _, format_err as err};
 use letmein_conf::Config;
-use letmein_proto::{Message, MsgNetSocket, MsgUdpDispatcher};
+use letmein_proto::{Message, MsgNetSocket, MsgUdpDispatcher, ResourceId, UserId};
 use letmein_systemd::{SystemdSocket, systemd_notify_ready};
 use std::{
     convert::Infallible,
@@ -16,13 +16,13 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{self, AtomicBool, AtomicU64},
+        atomic::{self, AtomicU64},
     },
     time::Duration,
 };
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{Mutex, watch},
+    sync::watch,
     task::{self, JoinHandle},
     time,
 };
@@ -39,11 +39,26 @@ pub trait ConnectionOps {
     fn id(&self) -> u64;
     fn peer_addr(&self) -> SocketAddr;
     fn l4proto(&self) -> &'static str;
-    fn is_authenticated(&self) -> bool;
-    fn set_authenticated(&self);
     async fn recv_msg(&self) -> ah::Result<Option<Message>>;
     async fn send_msg(&self, msg: &Message) -> ah::Result<()>;
     async fn close(&self);
+
+    /// Arm the reclamation deadline for an unauthenticated session.
+    ///
+    /// The deadline is refreshed before every protocol step. A session that
+    /// has not reached full authentication and whose deadline has passed is
+    /// reclaimed by the session reaper.
+    fn arm_reap_deadline(&self, _timeout: Duration) {}
+
+    /// Mark the session as fully challenge-response authenticated.
+    ///
+    /// Fully authenticated sessions are exempt from timeout reclamation and
+    /// from shutdown eviction until their protocol run finishes normally.
+    fn mark_fully_authenticated(&self) {}
+
+    /// Propagate the negotiated user/resource identifiers to the session
+    /// so lifecycle rejection messages can carry them.
+    fn set_session_ids(&self, _user_id: UserId, _resource_id: ResourceId) {}
 }
 
 #[derive(Debug)]
@@ -56,22 +71,23 @@ pub struct Connection {
     peer_addr: SocketAddr,
     /// The layer 4 protocol used by the connection ("TCP" or "UDP").
     l4proto: &'static str,
-    /// Becomes `true` once the connection has succeeded `AuthState::BasicAuth`.
-    is_authenticated: AtomicBool,
-    /// Becomes `true` once the connection has been closed.
-    closed_watch: (watch::Sender<bool>, Mutex<watch::Receiver<bool>>),
+    /// Signals that the connection has been closed.
+    ///
+    /// Every receive/send operation subscribes its own receiver, so a
+    /// lifecycle rejection sent from another task is never blocked behind
+    /// the protocol task's parked receive.
+    closed_tx: watch::Sender<bool>,
 }
 
 impl Connection {
     fn new(socket: MsgNetSocket, peer_addr: SocketAddr, l4proto: &'static str) -> Self {
-        let (closed_watch_tx, closed_watch_rx) = watch::channel(false);
+        let (closed_tx, _closed_rx) = watch::channel(false);
         Self {
             id: NEXT_CONN_ID.fetch_add(1, atomic::Ordering::Relaxed),
             socket,
             peer_addr,
             l4proto,
-            is_authenticated: AtomicBool::new(false),
-            closed_watch: (closed_watch_tx, Mutex::new(closed_watch_rx)),
+            closed_tx,
         }
     }
 }
@@ -89,16 +105,8 @@ impl ConnectionOps for Connection {
         self.l4proto
     }
 
-    fn is_authenticated(&self) -> bool {
-        self.is_authenticated.load(atomic::Ordering::SeqCst)
-    }
-
-    fn set_authenticated(&self) {
-        self.is_authenticated.store(true, atomic::Ordering::SeqCst);
-    }
-
     async fn recv_msg(&self) -> ah::Result<Option<Message>> {
-        let mut closed = self.closed_watch.1.lock().await;
+        let mut closed = self.closed_tx.subscribe();
         tokio::select! {
             biased;
             _ = closed.wait_for(|&c| c) =>  Ok(None),
@@ -107,7 +115,7 @@ impl ConnectionOps for Connection {
     }
 
     async fn send_msg(&self, msg: &Message) -> ah::Result<()> {
-        let mut closed = self.closed_watch.1.lock().await;
+        let mut closed = self.closed_tx.subscribe();
         tokio::select! {
             biased;
             _ = closed.wait_for(|&c| c) => Err(err!("Connection closed")),
@@ -117,7 +125,7 @@ impl ConnectionOps for Connection {
 
     async fn close(&self) {
         self.socket.close().await;
-        let _ = self.closed_watch.0.send(true);
+        let _ = self.closed_tx.send(true);
     }
 }
 
