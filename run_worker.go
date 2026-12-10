@@ -14,6 +14,17 @@ import (
 
 // runWorker processes pending batch runs by claiming them, building messages,
 // and submitting to Claude Batch API. Only claims runs with run_mode='batch'.
+//
+// Lifecycle rules enforced here:
+//   - A run that is already terminal is never progressed: every state write
+//     goes through a guarded transition that no-ops on cancelled/failed runs,
+//     so an accepted cancellation can never be followed by a new assistant
+//     message or a new batch submission.
+//   - At most one batch is in flight per run at any time: the iteration row
+//     carrying batch_id is persisted before the run leaves the submitting
+//     state, and rescue re-attaches to that batch instead of creating another.
+//   - The first-iteration user message is written idempotently so a process
+//     restart or a rescue cannot duplicate it.
 type runWorker[TTx any] struct {
 	client    *Client[TTx]
 	triggerCh chan struct{}
@@ -65,15 +76,52 @@ func (w *runWorker[TTx]) processRuns(ctx context.Context) {
 				"run_id", run.ID,
 				"error", err,
 			)
-			// Mark run as failed
+			// Mark run as failed (guarded: never overwrites a terminal run).
 			w.failRun(ctx, run.ID, "processing_error", err.Error())
 		}
 	}
 }
 
+// isRunTerminal returns whether the run has already reached a terminal state.
+func (w *runWorker[TTx]) isRunTerminal(ctx context.Context, runID uuid.UUID) (bool, error) {
+	run, err := w.client.driver.Store().GetRun(ctx, runID)
+	if err != nil {
+		return true, err
+	}
+	if run == nil {
+		return true, fmt.Errorf("run %s not found", runID)
+	}
+	return RunState(run.State).IsTerminal(), nil
+}
+
+// requestAPICancel asks Anthropic to cancel a batch in the background. The
+// batch poller also tolerates results from cancelled batches.
+func (w *runWorker[TTx]) requestAPICancel(batchID string, runID uuid.UUID) {
+	if batchID == "" {
+		return
+	}
+	go func() {
+		_, cancelErr := w.client.anthropic.Messages.Batches.Cancel(context.Background(), batchID)
+		if cancelErr != nil {
+			w.client.log().Warn("failed to cancel batch after run cancellation",
+				"batch_id", batchID,
+				"run_id", runID,
+				"error", cancelErr,
+			)
+		}
+	}()
+}
+
 func (w *runWorker[TTx]) processRun(ctx context.Context, run *driver.Run) error {
 	store := w.client.driver.Store()
 	log := w.client.log()
+
+	// A run claimed from the queue must be non-terminal, but re-check in case
+	// a cancellation landed between the claim query and this goroutine.
+	if terminal, _ := w.isRunTerminal(ctx, run.ID); terminal {
+		log.Info("run already terminal before processing, skipping", "run_id", run.ID)
+		return nil
+	}
 
 	log.Info("processing run",
 		"run_id", run.ID,
@@ -88,30 +136,86 @@ func (w *runWorker[TTx]) processRun(ctx context.Context, run *driver.Run) error 
 	}
 
 	// Determine trigger type
-	triggerType := "user_prompt"
+	triggerType := TriggerTypeUserPrompt
 	if run.CurrentIteration > 0 {
-		triggerType = "tool_results"
+		triggerType = TriggerTypeToolResults
 	}
 
-	// For first iteration, create the user message with the prompt
+	// For first iteration, create the user message with the prompt.
+	// Idempotent: after a crash/restart the run may be reprocessed, and the
+	// prompt must not be written twice.
 	if run.CurrentIteration == 0 && run.Prompt != "" {
-		if _, createErr := store.CreateMessage(ctx, driver.CreateMessageParams{
-			SessionID: run.SessionID,
-			RunID:     &run.ID,
-			Role:      driver.MessageRole(MessageRoleUser),
-			Content: []driver.ContentBlock{
-				{
-					Type: ContentTypeText,
-					Text: run.Prompt,
+		existing, msgErr := store.GetMessagesByRun(ctx, run.ID)
+		if msgErr != nil {
+			return fmt.Errorf("failed to check existing messages: %w", msgErr)
+		}
+		hasUserMessage := false
+		for _, m := range existing {
+			if m.Role == string(MessageRoleUser) {
+				hasUserMessage = true
+				break
+			}
+		}
+		if !hasUserMessage {
+			if _, createErr := store.CreateMessage(ctx, driver.CreateMessageParams{
+				SessionID: run.SessionID,
+				RunID:     &run.ID,
+				Role:      driver.MessageRole(MessageRoleUser),
+				Content: []driver.ContentBlock{
+					{
+						Type: ContentTypeText,
+						Text: run.Prompt,
+					},
 				},
-			},
-		}); createErr != nil {
-			return fmt.Errorf("failed to create user message: %w", createErr)
+			}); createErr != nil {
+				return fmt.Errorf("failed to create user message: %w", createErr)
+			}
 		}
 	}
 
-	// Create iteration
+	// Cancellation may have arrived while we were writing the user message.
+	if terminal, _ := w.isRunTerminal(ctx, run.ID); terminal {
+		log.Info("run cancelled during preparation, aborting batch submission", "run_id", run.ID)
+		return nil
+	}
+
+	// Determine the next iteration number from persisted history so it stays
+	// stable even if run.current_iteration was reset by rescue. Any
+	// pre-existing iteration that never reached the batch API (no batch_id and
+	// no completion) is an orphan from a crashed/stuck worker: abandon it
+	// before creating the single authoritative replacement iteration. The
+	// iteration created for THIS processing attempt below is never touched
+	// again by this loop, and iterations with a persisted batch belong to the
+	// re-attach rescue path and are always left alone.
+	existingIters, iterErr := store.GetIterationsByRun(ctx, run.ID)
+	if iterErr != nil {
+		return fmt.Errorf("failed to load iterations: %w", iterErr)
+	}
+	maxNumber := 0
+	for _, it := range existingIters {
+		if it.IterationNumber > maxNumber {
+			maxNumber = it.IterationNumber
+		}
+		if it.BatchID == nil && it.CompletedAt == nil {
+			if abandonErr := store.UpdateIteration(ctx, it.ID, map[string]any{
+				"error_type":    "rescue_aborted",
+				"error_message": "iteration abandoned: previous worker never submitted the batch",
+				"completed_at":  time.Now(),
+			}); abandonErr != nil {
+				return fmt.Errorf("failed to abandon orphaned iteration: %w", abandonErr)
+			}
+			log.Info("abandoned orphaned unsubmitted iteration",
+				"run_id", run.ID,
+				"iteration_id", it.ID,
+			)
+		}
+	}
 	iterationNumber := run.CurrentIteration + 1
+	if maxNumber >= iterationNumber {
+		iterationNumber = maxNumber + 1
+	}
+
+	// Create iteration
 	iteration, err := store.CreateIteration(ctx, driver.CreateIterationParams{
 		RunID:           run.ID,
 		IterationNumber: iterationNumber,
@@ -119,6 +223,21 @@ func (w *runWorker[TTx]) processRun(ctx context.Context, run *driver.Run) error 
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create iteration: %w", err)
+	}
+
+	// If the run was cancelled while creating the iteration, abandon the
+	// iteration without ever calling Anthropic.
+	if terminal, _ := w.isRunTerminal(ctx, run.ID); terminal {
+		log.Info("run cancelled after iteration creation, abandoning iteration",
+			"run_id", run.ID,
+			"iteration_id", iteration.ID,
+		)
+		_ = store.UpdateIteration(ctx, iteration.ID, map[string]any{
+			"error_type":    "run_cancelled",
+			"error_message": "run cancelled before batch submission",
+			"completed_at":  time.Now(),
+		})
+		return nil
 	}
 
 	// Build messages for Claude API
@@ -172,7 +291,7 @@ func (w *runWorker[TTx]) processRun(ctx context.Context, run *driver.Run) error 
 		batchParams.Requests[0].Params.TopP = anthropic.Float(*agent.TopP)
 	}
 
-	// Submit batch
+	// Submit batch. This is the only external side effect in this flow.
 	batch, err := w.client.anthropic.Messages.Batches.New(ctx, batchParams)
 	if err != nil {
 		return fmt.Errorf("failed to submit batch: %w", err)
@@ -184,41 +303,64 @@ func (w *runWorker[TTx]) processRun(ctx context.Context, run *driver.Run) error 
 		"iteration_id", iteration.ID,
 	)
 
-	// Check if run was cancelled during batch submission
-	currentRun, checkErr := store.GetRun(ctx, run.ID)
-	if checkErr == nil && currentRun != nil && currentRun.State == string(RunStateCancelled) {
-		log.Info("run was cancelled during batch submission, cancelling batch", "run_id", run.ID, "batch_id", batch.ID)
-		go func() {
-			_, cancelErr := w.client.anthropic.Messages.Batches.Cancel(context.Background(), batch.ID)
-			if cancelErr != nil {
-				w.client.log().Warn("failed to cancel batch after run cancellation", "batch_id", batch.ID, "error", cancelErr)
-			}
-		}()
-		return nil
-	}
-
-	// Update iteration with batch info
-	batchStatus := BatchStatusInProgress
+	// Persist the batch binding FIRST. Until this commit lands, a crash is
+	// indistinguishable from "never submitted"; rescue deletes the orphaned
+	// iteration and retries exactly once. After this commit the batch is the
+	// single in-flight batch for the run and rescue only re-attaches to it.
 	now := time.Now()
 	expiresAt := now.Add(24 * time.Hour)
 	if err := store.UpdateIteration(ctx, iteration.ID, map[string]any{
 		"batch_id":           batch.ID,
 		"batch_request_id":   iteration.ID.String(),
-		"batch_status":       string(batchStatus),
+		"batch_status":       string(BatchStatusInProgress),
 		"batch_submitted_at": now,
 		"batch_expires_at":   expiresAt,
 		"started_at":         now,
 	}); err != nil {
-		return fmt.Errorf("failed to update iteration: %w", err)
+		return fmt.Errorf("failed to persist batch binding: %w", err)
 	}
 
-	// Update run state
-	if err := store.UpdateRunState(ctx, run.ID, driver.RunState(RunStateBatchPending), map[string]any{
+	// Check if run was cancelled while the batch call was in flight or while
+	// persisting the binding. The run state is the source of truth: if it is
+	// terminal the batch is cancelled on the API and we never move the run
+	// back into an active state.
+	currentRun, checkErr := store.GetRun(ctx, run.ID)
+	if checkErr != nil {
+		return fmt.Errorf("failed to reload run after batch submission: %w", checkErr)
+	}
+	if currentRun != nil && RunState(currentRun.State).IsTerminal() {
+		log.Info("run terminal after batch submission, cancelling batch and discarding",
+			"run_id", run.ID,
+			"batch_id", batch.ID,
+			"state", currentRun.State,
+		)
+		_ = store.UpdateIteration(ctx, iteration.ID, map[string]any{
+			"batch_status": string(BatchStatusCanceling),
+		})
+		w.requestAPICancel(batch.ID, run.ID)
+		return nil
+	}
+
+	// Guarded transition: if the run became terminal between the reload above
+	// and this update, the transition no-ops and no active state is written.
+	applied, err := store.TransitionRunIfActive(ctx, run.ID, driver.RunState(RunStateBatchPending), map[string]any{
 		"current_iteration":    iterationNumber,
 		"current_iteration_id": iteration.ID,
 		"started_at":           now,
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("failed to update run state: %w", err)
+	}
+	if !applied {
+		log.Info("run reached terminal state, cancelling freshly submitted batch",
+			"run_id", run.ID,
+			"batch_id", batch.ID,
+		)
+		_ = store.UpdateIteration(ctx, iteration.ID, map[string]any{
+			"batch_status": string(BatchStatusCanceling),
+		})
+		w.requestAPICancel(batch.ID, run.ID)
+		return nil
 	}
 
 	return nil
@@ -398,19 +540,19 @@ func (w *runWorker[TTx]) buildAllTools(ctx context.Context, agent *AgentDefiniti
 	return tools, nil
 }
 
+// failRun moves a run to the failed terminal state. The underlying update is
+// guarded so it never overwrites a run that was cancelled or completed
+// concurrently.
 func (w *runWorker[TTx]) failRun(ctx context.Context, runID uuid.UUID, errorType, errorMessage string) {
 	store := w.client.driver.Store()
-	now := time.Now()
-	if err := store.UpdateRunState(ctx, runID, driver.RunState(RunStateFailed), map[string]any{
-		"error_type":    errorType,
-		"error_message": errorMessage,
-		"finalized_at":  now,
-	}); err != nil {
+	if err := store.FailStuckRun(ctx, runID, errorType, errorMessage); err != nil {
 		w.client.log().Error("failed to mark run as failed",
 			"run_id", runID,
 			"error", err,
 		)
+		return
 	}
+	w.client.notifyFinalizedByUUID(ctx, runID)
 }
 
 // schemaPropertiesToMap converts tool schema properties to the format expected by Anthropic API

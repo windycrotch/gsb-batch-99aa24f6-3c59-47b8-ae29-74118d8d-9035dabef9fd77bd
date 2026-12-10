@@ -1921,7 +1921,7 @@ func collectRuns(rows *sql.Rows) ([]*driver.Run, error) {
 			&run.CacheCreationInputTokens, &run.CacheReadInputTokens, &run.IterationCount, &run.ToolIterations,
 			&run.ErrorMessage, &run.ErrorType, &run.CreatedByInstanceID, &run.ClaimedByInstanceID, &run.ClaimedAt,
 			&metadata, &run.CreatedAt, &run.StartedAt, &run.FinalizedAt,
-			&run.RescueAttempts, &run.LastRescueAt, &options,
+			&run.RescueAttempts, &run.LastRescueAt, &options, &run.StuckSince,
 		); err != nil {
 			return nil, err
 		}
@@ -2082,6 +2082,9 @@ func (s *Store) CompleteToolsAndContinueRun(ctx context.Context, sessionID, runI
 // Run rescue operations
 
 func (s *Store) GetStuckRuns(ctx context.Context, timeout time.Duration, maxRescueAttempts, limit int) ([]*driver.Run, error) {
+	// maxRescueAttempts is retained for API compatibility; the SQL function now
+	// also returns runs that have exhausted their budget so the rescuer can
+	// fail them directly instead of silently resetting again.
 	rows, err := s.db.QueryContext(ctx, "SELECT * FROM agentpg_get_stuck_runs($1, $2, $3)", timeout, maxRescueAttempts, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get stuck runs: %w", err)
@@ -2092,17 +2095,56 @@ func (s *Store) GetStuckRuns(ctx context.Context, timeout time.Duration, maxResc
 }
 
 func (s *Store) RescueRun(ctx context.Context, id uuid.UUID) error {
+	// Delegates to the SQL function which re-attaches to the in-flight batch
+	// when one exists and never resurrects terminal runs.
+	_, err := s.db.ExecContext(ctx, "SELECT agentpg_rescue_run($1)", id)
+	return err
+}
+
+// FailStuckRun marks an over-rescued run as failed. Terminal runs are left
+// untouched so concurrent cancellation always wins.
+func (s *Store) FailStuckRun(ctx context.Context, id uuid.UUID, errorType, errorMessage string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE agentpg_runs
-		SET state = 'pending'::agentpg_run_state,
-			claimed_by_instance_id = NULL,
-			claimed_at = NULL,
-			started_at = NULL,
-			rescue_attempts = rescue_attempts + 1,
-			last_rescue_at = NOW()
+		SET state = 'failed'::agentpg_run_state,
+		    previous_state = state,
+		    error_type = $2,
+		    error_message = $3,
+		    finalized_at = NOW()
 		WHERE id = $1
-	`, id)
+		  AND state NOT IN ('completed', 'cancelled', 'failed')
+	`, id, errorType, errorMessage)
 	return err
+}
+
+// TransitionRunIfActive applies a guarded non-terminal state transition.
+// Returns false without changing anything if the run is already terminal.
+func (s *Store) TransitionRunIfActive(ctx context.Context, id uuid.UUID, state driver.RunState, updates map[string]any) (bool, error) {
+	return s.guardedRunTransition(ctx, "agentpg_transition_run_if_active", id, state, updates)
+}
+
+// FinalizeRunIfActive applies a guarded terminal transition (completed/failed).
+func (s *Store) FinalizeRunIfActive(ctx context.Context, id uuid.UUID, state driver.RunState, updates map[string]any) (bool, error) {
+	return s.guardedRunTransition(ctx, "agentpg_finalize_run_if_active", id, state, updates)
+}
+
+func (s *Store) guardedRunTransition(ctx context.Context, fnName string, id uuid.UUID, state driver.RunState, updates map[string]any) (bool, error) {
+	if updates == nil {
+		updates = make(map[string]any)
+	}
+	data, err := json.Marshal(updates)
+	if err != nil {
+		return false, fmt.Errorf("failed to encode run updates: %w", err)
+	}
+
+	var applied bool
+	if err := s.db.QueryRowContext(ctx,
+		fmt.Sprintf("SELECT %s($1, $2::agentpg_run_state, $3)", fnName),
+		id, state, data,
+	).Scan(&applied); err != nil {
+		return false, fmt.Errorf("failed to transition run state: %w", err)
+	}
+	return applied, nil
 }
 
 // CancelRun atomically cancels a run and all its child runs via stored procedure.

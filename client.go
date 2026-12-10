@@ -81,6 +81,9 @@ func NewClient[TTx any](drv driver.Driver[TTx], config *ClientConfig) (*Client[T
 	if config.APIKey != "" {
 		opts = append(opts, option.WithAPIKey(config.APIKey))
 	}
+	if config.BaseURL != "" {
+		opts = append(opts, option.WithBaseURL(config.BaseURL))
+	}
 	anthropicClient := anthropic.NewClient(opts...)
 
 	// Generate instance ID if not provided
@@ -1293,6 +1296,21 @@ func (c *Client[TTx]) notifyRunWaiters(runID uuid.UUID, run *Run) {
 
 	// Clean up callbacks for finalized runs
 	c.cleanupRunCallbacks(runID)
+}
+
+// notifyFinalizedByUUID reloads a run that just reached a terminal state and
+// wakes local WaitForRun waiters. The database also emits an
+// agentpg_run_finalized NOTIFY, but this covers deployments/listeners where
+// LISTEN/NOTIFY delivery is unavailable.
+func (c *Client[TTx]) notifyFinalizedByUUID(ctx context.Context, runID uuid.UUID) {
+	run, err := c.driver.Store().GetRun(ctx, runID)
+	if err != nil || run == nil {
+		return
+	}
+	if !RunState(run.State).IsTerminal() {
+		return
+	}
+	c.notifyRunWaiters(runID, convertRun(run))
 }
 
 // runCallbackEntry holds the callbacks for a run.

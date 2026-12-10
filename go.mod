@@ -38,3 +38,9 @@ require (
 	golang.org/x/sys v0.35.0 // indirect
 	golang.org/x/text v0.27.0 // indirect
 )
+
+replace github.com/youssefsiam38/agentpg/driver/pgxv5 => ./driver/pgxv5
+
+replace github.com/youssefsiam38/agentpg/driver/databasesql => ./driver/databasesql
+
+replace github.com/youssefsiam38/agentpg/mcp => ./mcp

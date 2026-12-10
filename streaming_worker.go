@@ -93,20 +93,35 @@ func (w *streamingWorker[TTx]) processRun(ctx context.Context, run *driver.Run) 
 		triggerType = "tool_results"
 	}
 
-	// For first iteration, create the user message with the prompt
+	// For first iteration, create the user message with the prompt.
+	// Idempotent: a reprocessed run (after restart/rescue) must never get a
+	// second copy of the user prompt.
 	if run.CurrentIteration == 0 && run.Prompt != "" {
-		if _, createErr := store.CreateMessage(ctx, driver.CreateMessageParams{
-			SessionID: run.SessionID,
-			RunID:     &run.ID,
-			Role:      driver.MessageRole(MessageRoleUser),
-			Content: []driver.ContentBlock{
-				{
-					Type: ContentTypeText,
-					Text: run.Prompt,
+		existing, msgErr := store.GetMessagesByRun(ctx, run.ID)
+		if msgErr != nil {
+			return fmt.Errorf("failed to check existing messages: %w", msgErr)
+		}
+		hasUserMessage := false
+		for _, m := range existing {
+			if m.Role == string(MessageRoleUser) {
+				hasUserMessage = true
+				break
+			}
+		}
+		if !hasUserMessage {
+			if _, createErr := store.CreateMessage(ctx, driver.CreateMessageParams{
+				SessionID: run.SessionID,
+				RunID:     &run.ID,
+				Role:      driver.MessageRole(MessageRoleUser),
+				Content: []driver.ContentBlock{
+					{
+						Type: ContentTypeText,
+						Text: run.Prompt,
+					},
 				},
-			},
-		}); createErr != nil {
-			return fmt.Errorf("failed to create user message: %w", createErr)
+			}); createErr != nil {
+				return fmt.Errorf("failed to create user message: %w", createErr)
+			}
 		}
 	}
 
@@ -131,13 +146,28 @@ func (w *streamingWorker[TTx]) processRun(ctx context.Context, run *driver.Run) 
 		return fmt.Errorf("failed to update iteration start time: %w", updateIterErr)
 	}
 
-	// Update run with current iteration info
-	if updateRunErr := store.UpdateRun(ctx, run.ID, map[string]any{
+	// Update run with current iteration info. Guarded so a run cancelled while
+	// the iteration row was being created is never moved back into an active
+	// state; in that case the iteration is abandoned and the stream skipped.
+	applied, updateRunErr := store.TransitionRunIfActive(ctx, run.ID, driver.RunState(RunStateStreaming), map[string]any{
 		"current_iteration":    iterationNumber,
 		"current_iteration_id": iteration.ID,
 		"started_at":           now,
-	}); updateRunErr != nil {
+	})
+	if updateRunErr != nil {
 		return fmt.Errorf("failed to update run: %w", updateRunErr)
+	}
+	if !applied {
+		log.Info("run reached terminal state before streaming started, abandoning iteration",
+			"run_id", run.ID,
+			"iteration_id", iteration.ID,
+		)
+		_ = store.UpdateIteration(ctx, iteration.ID, map[string]any{
+			"error_type":    "run_cancelled",
+			"error_message": "run terminal before streaming started",
+			"completed_at":  time.Now(),
+		})
+		return nil
 	}
 
 	// Build messages for Claude API (reuse logic from runWorker)
@@ -211,7 +241,7 @@ func (w *streamingWorker[TTx]) processRun(ctx context.Context, run *driver.Run) 
 
 	// Check if run was cancelled during streaming — discard result if so
 	currentRun, checkErr := store.GetRun(ctx, run.ID)
-	if checkErr == nil && currentRun != nil && currentRun.State == string(RunStateCancelled) {
+	if checkErr == nil && currentRun != nil && RunState(currentRun.State).IsTerminal() {
 		log.Info("run was cancelled during streaming, discarding result", "run_id", run.ID)
 		return nil
 	}
@@ -223,6 +253,15 @@ func (w *streamingWorker[TTx]) processRun(ctx context.Context, run *driver.Run) 
 func (w *streamingWorker[TTx]) processResult(ctx context.Context, iter *driver.Iteration, run *driver.Run, msg *anthropic.Message) error {
 	store := w.client.driver.Store()
 	log := w.client.log()
+
+	// Convergence guard: a terminal run never receives new messages or state.
+	if RunState(run.State).IsTerminal() {
+		log.Info("run terminal before streaming result write, discarding",
+			"run_id", iter.RunID,
+			"state", run.State,
+		)
+		return nil
+	}
 
 	now := time.Now()
 
@@ -254,6 +293,18 @@ func (w *streamingWorker[TTx]) processResult(ctx context.Context, iter *driver.I
 
 		contentBlocks = append(contentBlocks, cb)
 	}
+
+	// Re-check termination right before writing (cancel may have landed while
+	// the stream was being consumed).
+	current, err := store.GetRun(ctx, iter.RunID)
+	if err != nil {
+		return fmt.Errorf("failed to reload run: %w", err)
+	}
+	if RunState(current.State).IsTerminal() {
+		log.Info("run became terminal before streaming result write, discarding", "run_id", iter.RunID)
+		return nil
+	}
+	run = current
 
 	// Create assistant message
 	messageParams := driver.CreateMessageParams{
@@ -322,27 +373,37 @@ func (w *streamingWorker[TTx]) processResult(ctx context.Context, iter *driver.I
 		// Build tool execution params
 		toolParams := w.buildToolParams(ctx, iter, run, msg.Content)
 
-		// Atomically create tool executions AND update run state
+		// Atomically create tool executions AND update run state (the SQL
+		// function refuses terminal runs).
 		if len(toolParams) > 0 {
 			if _, err := store.CreateToolExecutionsAndUpdateRunState(ctx, toolParams, iter.RunID, driver.RunState(nextState), runUpdates); err != nil {
 				return fmt.Errorf("failed to create tool executions and update run: %w", err)
 			}
 		} else {
-			// No tool params but still need to update state
-			if err := store.UpdateRunState(ctx, iter.RunID, driver.RunState(nextState), runUpdates); err != nil {
+			applied, err := store.TransitionRunIfActive(ctx, iter.RunID, driver.RunState(nextState), runUpdates)
+			if err != nil {
 				return fmt.Errorf("failed to update run state: %w", err)
+			}
+			if !applied {
+				log.Info("run terminal while processing streaming tool result, state update suppressed", "run_id", iter.RunID)
+				return nil
 			}
 		}
 	} else {
-		// Run completed
+		// Run completed: guarded finalization so cancellation always wins.
 		nextState = RunStateCompleted
 		runUpdates["response_text"] = responseText
 		runUpdates["stop_reason"] = string(msg.StopReason)
-		runUpdates["finalized_at"] = now
 
-		if err := store.UpdateRunState(ctx, iter.RunID, driver.RunState(nextState), runUpdates); err != nil {
+		applied, err := store.FinalizeRunIfActive(ctx, iter.RunID, driver.RunState(nextState), runUpdates)
+		if err != nil {
 			return fmt.Errorf("failed to update run state: %w", err)
 		}
+		if !applied {
+			log.Info("run already terminal, streaming completion suppressed", "run_id", iter.RunID)
+			return nil
+		}
+		w.client.notifyFinalizedByUUID(ctx, iter.RunID)
 	}
 
 	// Auto-compaction: check if session needs compaction after run completes
@@ -570,18 +631,20 @@ func (w *streamingWorker[TTx]) buildAllTools(ctx context.Context, agent *AgentDe
 	return tools, nil
 }
 
+// failRun moves a run to the failed terminal state using a guarded update so
+// it never overwrites a run that was cancelled or completed concurrently.
 func (w *streamingWorker[TTx]) failRun(ctx context.Context, runID uuid.UUID, errorType, errorMessage string) {
 	store := w.client.driver.Store()
-	now := time.Now()
-	if err := store.UpdateRunState(ctx, runID, driver.RunState(RunStateFailed), map[string]any{
+	if applied, err := store.FinalizeRunIfActive(ctx, runID, driver.RunState(RunStateFailed), map[string]any{
 		"error_type":    errorType,
 		"error_message": errorMessage,
-		"finalized_at":  now,
 	}); err != nil {
 		w.client.log().Error("failed to mark run as failed",
 			"run_id", runID,
 			"error", err,
 		)
+	} else if applied {
+		w.client.notifyFinalizedByUUID(ctx, runID)
 	}
 }
 

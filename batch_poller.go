@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -94,13 +95,22 @@ func (p *batchPoller[TTx]) pollIteration(ctx context.Context, iter *driver.Itera
 
 	// Check if processing
 	if batch.ProcessingStatus == anthropic.MessageBatchProcessingStatusInProgress {
-		// Update run state to batch_processing if needed
+		// Update run state to batch_processing if it is still active. The
+		// guarded transition no-ops when the run was cancelled, so a cancelled
+		// run is never moved back into a polling state.
 		run, err := store.GetRun(ctx, iter.RunID)
 		if err != nil {
 			return fmt.Errorf("failed to get run: %w", err)
 		}
+		if RunState(run.State).IsTerminal() {
+			log.Info("run is terminal while batch in progress, skipping state update",
+				"run_id", iter.RunID,
+				"state", run.State,
+			)
+			return nil
+		}
 		if run.State == string(RunStateBatchPending) {
-			if err := store.UpdateRunState(ctx, iter.RunID, driver.RunState(RunStateBatchProcessing), nil); err != nil {
+			if _, err := store.TransitionRunIfActive(ctx, iter.RunID, driver.RunState(RunStateBatchProcessing), nil); err != nil {
 				return fmt.Errorf("failed to update run state: %w", err)
 			}
 		}
@@ -148,13 +158,14 @@ func (p *batchPoller[TTx]) handleBatchComplete(ctx context.Context, iter *driver
 	// Stream results to find our request
 	result, err := p.fetchBatchResult(ctx, batch.ID, iter.ID.String())
 	if err != nil {
-		// Mark run as failed
-		if updateErr := store.UpdateRunState(ctx, iter.RunID, driver.RunState(RunStateFailed), map[string]any{
+		// Mark run as failed (guarded: never overwrites a cancelled run).
+		if applied, updateErr := store.FinalizeRunIfActive(ctx, iter.RunID, driver.RunState(RunStateFailed), map[string]any{
 			"error_type":    "batch_error",
 			"error_message": err.Error(),
-			"finalized_at":  now,
 		}); updateErr != nil {
 			log.Error("failed to mark run as failed", "error", updateErr)
+		} else if applied {
+			p.client.notifyFinalizedByUUID(ctx, iter.RunID)
 		}
 		return fmt.Errorf("failed to fetch batch result: %w", err)
 	}
@@ -169,12 +180,13 @@ func (p *batchPoller[TTx]) handleBatchComplete(ctx context.Context, iter *driver
 		if result.Result.Error != nil {
 			errorMsg = result.Result.Error.Message
 		}
-		if err := store.UpdateRunState(ctx, iter.RunID, driver.RunState(RunStateFailed), map[string]any{
+		if applied, err := store.FinalizeRunIfActive(ctx, iter.RunID, driver.RunState(RunStateFailed), map[string]any{
 			"error_type":    "batch_error",
 			"error_message": errorMsg,
-			"finalized_at":  now,
 		}); err != nil {
 			log.Error("failed to mark run as failed", "error", err)
+		} else if applied {
+			p.client.notifyFinalizedByUUID(ctx, iter.RunID)
 		}
 		return nil
 	}
@@ -217,8 +229,14 @@ type batchResultLine struct {
 }
 
 func (p *batchPoller[TTx]) fetchBatchResult(ctx context.Context, batchID, requestID string) (*batchResultLine, error) {
-	// Use the streaming results endpoint
-	url := fmt.Sprintf("https://api.anthropic.com/v1/messages/batches/%s/results", batchID)
+	// Use the streaming results endpoint. When a custom BaseURL is configured
+	// (tests or compatible gateways) the result fetch goes there as well;
+	// otherwise the production Anthropic endpoint is used.
+	baseURL := p.client.config.BaseURL
+	if baseURL == "" {
+		baseURL = "https://api.anthropic.com"
+	}
+	url := fmt.Sprintf("%s/v1/messages/batches/%s/results", strings.TrimRight(baseURL, "/"), batchID)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, http.NoBody)
 	if err != nil {
@@ -269,10 +287,15 @@ func (p *batchPoller[TTx]) processResult(ctx context.Context, iter *driver.Itera
 	store := p.client.driver.Store()
 	log := p.client.log()
 
-	// Check if run was cancelled before processing batch result
+	// Check if run was cancelled before processing batch result.
+	// This is the core convergence guard: once terminal, the run must never
+	// gain a new assistant message, tool executions, or another submission.
 	run, runErr := store.GetRun(ctx, iter.RunID)
-	if runErr == nil && run != nil && run.State == string(RunStateCancelled) {
-		log.Info("run was cancelled, discarding batch result", "run_id", iter.RunID)
+	if runErr == nil && run != nil && RunState(run.State).IsTerminal() {
+		log.Info("run was terminal, discarding batch result",
+			"run_id", iter.RunID,
+			"state", run.State,
+		)
 		return nil
 	}
 
@@ -307,9 +330,20 @@ func (p *batchPoller[TTx]) processResult(ctx context.Context, iter *driver.Itera
 		contentBlocks = append(contentBlocks, cb)
 	}
 
+	// Re-check cancellation right before the write: a cancel landing between
+	// the first check and here must still suppress the assistant message.
+	run, err := store.GetRun(ctx, iter.RunID)
+	if err != nil {
+		return fmt.Errorf("failed to get run: %w", err)
+	}
+	if RunState(run.State).IsTerminal() {
+		log.Info("run became terminal before result write, discarding", "run_id", iter.RunID)
+		return nil
+	}
+
 	// Create assistant message
 	messageParams := driver.CreateMessageParams{
-		SessionID: iter.RunID, // Will be updated below
+		SessionID: run.SessionID,
 		RunID:     &iter.RunID,
 		Role:      driver.MessageRole(MessageRoleAssistant),
 		Content:   contentBlocks,
@@ -320,13 +354,6 @@ func (p *batchPoller[TTx]) processResult(ctx context.Context, iter *driver.Itera
 			CacheReadInputTokens:     msg.Usage.CacheReadInputTokens,
 		},
 	}
-
-	// Get run to get session ID
-	run, err := store.GetRun(ctx, iter.RunID)
-	if err != nil {
-		return fmt.Errorf("failed to get run: %w", err)
-	}
-	messageParams.SessionID = run.SessionID
 
 	message, err := store.CreateMessage(ctx, messageParams)
 	if err != nil {
@@ -380,27 +407,39 @@ func (p *batchPoller[TTx]) processResult(ctx context.Context, iter *driver.Itera
 		// Build tool execution params
 		toolParams := p.buildToolParams(ctx, iter, run, msg.Content)
 
-		// Atomically create tool executions AND update run state
+		// Atomically create tool executions AND update run state. The SQL
+		// function refuses terminal runs, so a late result for a cancelled run
+		// creates neither tools nor active state.
 		if len(toolParams) > 0 {
 			if _, err := store.CreateToolExecutionsAndUpdateRunState(ctx, toolParams, iter.RunID, driver.RunState(nextState), runUpdates); err != nil {
 				return fmt.Errorf("failed to create tool executions and update run: %w", err)
 			}
 		} else {
-			// No tool params but still need to update state
-			if err := store.UpdateRunState(ctx, iter.RunID, driver.RunState(nextState), runUpdates); err != nil {
+			// No tool params but still need to update state (guarded).
+			applied, err := store.TransitionRunIfActive(ctx, iter.RunID, driver.RunState(nextState), runUpdates)
+			if err != nil {
 				return fmt.Errorf("failed to update run state: %w", err)
+			}
+			if !applied {
+				log.Info("run terminal while processing tool result, state update suppressed", "run_id", iter.RunID)
+				return nil
 			}
 		}
 	} else {
-		// Run completed
+		// Run completed: guarded finalization so cancellation always wins.
 		nextState = RunStateCompleted
 		runUpdates["response_text"] = responseText
 		runUpdates["stop_reason"] = msg.StopReason
-		runUpdates["finalized_at"] = now
 
-		if err := store.UpdateRunState(ctx, iter.RunID, driver.RunState(nextState), runUpdates); err != nil {
+		applied, err := store.FinalizeRunIfActive(ctx, iter.RunID, driver.RunState(nextState), runUpdates)
+		if err != nil {
 			return fmt.Errorf("failed to update run state: %w", err)
 		}
+		if !applied {
+			log.Info("run already terminal, completion suppressed", "run_id", iter.RunID)
+			return nil
+		}
+		p.client.notifyFinalizedByUUID(ctx, iter.RunID)
 	}
 
 	// Auto-compaction: check if session needs compaction after run completes

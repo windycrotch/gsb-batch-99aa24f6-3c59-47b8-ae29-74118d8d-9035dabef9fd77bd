@@ -134,11 +134,31 @@ type Store[TTx any] interface {
 
 	// Run rescue operations
 	// GetStuckRuns returns runs stuck in non-terminal states eligible for rescue.
+	// Runs that have exhausted their rescue budget (rescue_attempts >= maxRescueAttempts)
+	// are included as well; the rescuer must fail those directly instead of
+	// resetting them again. Terminal (completed/cancelled/failed) runs are never returned.
 	GetStuckRuns(ctx context.Context, timeout time.Duration, maxRescueAttempts, limit int) ([]*Run, error)
 
-	// RescueRun resets a stuck run to pending state for reprocessing.
-	// Increments rescue_attempts and sets last_rescue_at.
+	// RescueRun re-attaches a stuck run to its existing in-flight batch when one
+	// exists, or resets it for a single fresh claim otherwise. It never
+	// resurrects a terminal run and never causes a duplicate batch submission.
 	RescueRun(ctx context.Context, id uuid.UUID) error
+
+	// FailStuckRun marks a stuck run that has exhausted its rescue budget as
+	// failed. It is a no-op if the run has already reached a terminal state.
+	FailStuckRun(ctx context.Context, id uuid.UUID, errorType, errorMessage string) error
+
+	// TransitionRunIfActive moves a run to a non-terminal state only while the
+	// run is still active. It returns false (and changes nothing) when the run
+	// has already reached a terminal state, so cancelled/failed runs can never
+	// gain new assistant messages, tool executions, or batch submissions.
+	TransitionRunIfActive(ctx context.Context, id uuid.UUID, state RunState, updates map[string]any) (bool, error)
+
+	// FinalizeRunIfActive moves an active run into a terminal state
+	// (completed or failed), stamping finalized_at. Returns false without
+	// changes when the run is already terminal, so a late worker result can
+	// never overwrite an accepted cancellation.
+	FinalizeRunIfActive(ctx context.Context, id uuid.UUID, state RunState, updates map[string]any) (bool, error)
 
 	// Message operations
 	CreateMessage(ctx context.Context, params CreateMessageParams) (*Message, error)
@@ -418,6 +438,10 @@ type (
 		// Rescue tracking
 		RescueAttempts int
 		LastRescueAt   *time.Time
+		// StuckSince marks the start of the current unproductive stretch.
+		// It is independent of ownership changes (e.g. poller adoption) and
+		// drives the stuck-run rescue scan.
+		StuckSince *time.Time
 		// Per-run options (instruction overrides)
 		Options map[string]any
 	}

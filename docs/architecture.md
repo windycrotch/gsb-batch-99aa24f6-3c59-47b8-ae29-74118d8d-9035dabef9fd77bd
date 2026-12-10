@@ -662,23 +662,45 @@ return fmt.Errorf("temporary failure: %w", err)
 
 ### Stuck Run Rescue
 
-The rescuer worker (leader-only) handles runs stuck in non-terminal states:
+The rescuer worker (leader-only) handles runs stuck in non-terminal states.
+Stuckness is measured with a dedicated `stuck_since` timestamp (independent of
+ownership changes such as batch-poller adoption), so a run that is making
+progress is never mistaken for a stuck one.
 
 ```go
 // Runs every RescueInterval (default: 1 minute)
 // Finds runs:
 // - In non-terminal state (batch_*, streaming, pending_tools)
-// - claimed_at > StuckRunTimeout (default: 5 minutes)
-// - rescue_attempts < MaxRescueAttempts (default: 3)
+// - stuck_since older than RescueTimeout (default: 5 minutes)
 // - No pending/running tool executions
+// Terminal (completed/cancelled/failed) runs are never selected.
 
 // Action:
 if run.RescueAttempts >= MaxRescueAttempts {
-    // Mark as failed with error_type='rescue_failed'
+    // Fail directly (finalized_at set); never reset again.
+} else if run has an in-flight batch {
+    // Re-attach to the SAME batch: state -> batch_pending, no new submission,
+    // no rewritten messages. The poller adopts and continues that batch.
 } else {
-    // Reset to 'pending' state for reprocessing
+    // Worker died before persisting a batch: reset to pending for exactly one
+    // fresh claim; the replacement worker abandons the orphaned iteration and
+    // creates a single authoritative one.
 }
 ```
+
+Key lifecycle guarantees enforced together by the guarded SQL transitions
+(`agentpg_transition_run_if_active`, `agentpg_finalize_run_if_active`) and the
+workers:
+
+- An accepted cancellation can never be followed by a new assistant message or
+  a new batch submission; terminal runs cannot leave their terminal state.
+- At most one batch is in flight per run at any time, and rescue continues the
+  original batch instead of starting a duplicate one (no duplicate replies or
+  billing).
+- Runs that exhaust their rescue budget are failed with `finalized_at` and are
+  never selected again.
+- Reprocessing after a restart writes the first-iteration user message
+  idempotently, so it is never duplicated.
 
 ### Orphaned Work Cleanup
 

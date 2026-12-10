@@ -18,3 +18,5 @@ require (
 	golang.org/x/oauth2 v0.30.0 // indirect
 	golang.org/x/sys v0.35.0 // indirect
 )
+
+replace github.com/youssefsiam38/agentpg => ..

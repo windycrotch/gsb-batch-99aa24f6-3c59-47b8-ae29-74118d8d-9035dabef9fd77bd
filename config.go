@@ -25,6 +25,11 @@ type ClientConfig struct {
 	// Falls back to ANTHROPIC_API_KEY environment variable if not set.
 	APIKey string
 
+	// BaseURL overrides the Anthropic API base URL. When empty the SDK default
+	// (https://api.anthropic.com) is used. Intended for testing against a local
+	// fake batch service or for compatible gateways.
+	BaseURL string
+
 	// Name identifies this service instance for logging and debugging.
 	// Defaults to hostname if not set.
 	Name string
