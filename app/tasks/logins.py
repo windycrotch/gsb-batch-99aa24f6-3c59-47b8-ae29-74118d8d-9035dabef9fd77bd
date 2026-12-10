@@ -11,7 +11,11 @@ class LoginManager:
     def __init__(self) -> None:
         self.packet_threshold = 10000 * (config.BANCHO_WORKERS // 6)
         self.login_threshold = 100 * (config.BANCHO_WORKERS // 8)
-        self.login_priority = 1
+
+        # Queued logins must be processed before any background fan-out
+        # (presence broadcasts etc., which use priority >= 0), so that
+        # players waiting to log in are not stuck behind them
+        self.login_priority = -1
 
     @property
     def queue_enabled(self) -> bool:

@@ -122,6 +122,8 @@ class OsuClient(Client):
             self.io.protocol_version
         )
 
+        unverified_client_warning = ""
+
         with app.session.database.managed_session() as session:
             if not (user := users.fetch_by_name_case_insensitive(username, session)):
                 self.logger.warning('Login Failed: User not found')
@@ -133,122 +135,139 @@ class OsuClient(Client):
                 self.on_login_failed(LoginError.InvalidLogin)
                 return
 
-            self.object = user
-            self.update_object(user.preferred_mode)
-            self.update_geolocation()
+            # Serialize concurrent logins of the same account, so that session
+            # replacement converges to exactly one active osu! session and the
+            # replaced session is always closed & removed explicitly
+            account_lock = app.session.players.account_lock(user.id)
+            account_lock.acquire()
 
-            # Preload relationships
-            self.object.target_relationships
-            self.object.relationships
-            self.object.groups
-            self.object.stats
+            try:
+                self.object = user
+                self.update_object(user.preferred_mode)
+                self.update_geolocation()
 
-            # Reload permissions
-            group_permissions = groups.fetch_bancho_permissions(self.id, session)
-            self.presence.permissions = Permissions(group_permissions)
+                # Preload relationships
+                self.object.target_relationships
+                self.object.relationships
+                self.object.groups
+                self.object.stats
 
-            if self.restricted:
-                self.logger.warning('Login Failed: Restricted')
-                self.on_login_failed(LoginError.UserBanned)
-                return
+                # Reload permissions
+                group_permissions = groups.fetch_bancho_permissions(self.id, session)
+                self.presence.permissions = Permissions(group_permissions)
 
-            if not user.activated:
-                self.logger.warning('Login Failed: Not activated')
-                self.on_login_failed(LoginError.UserInactive)
-                return
-
-            if config.BANCHO_MAINTENANCE:
-                if not self.is_staff:
-                    # Bancho is in maintenance mode
-                    self.logger.warning('Login Failed: Maintenance')
-                    self.on_login_failed(LoginError.ServerError, strings.MAINTENANCE_MODE)
+                if self.restricted:
+                    self.logger.warning('Login Failed: Restricted')
+                    self.on_login_failed(LoginError.UserBanned)
                     return
 
-                # Inform staff about maintenance mode
-                self.enqueue_announcement(strings.MAINTENANCE_MODE_ADMIN)
+                if not user.activated:
+                    self.logger.warning('Login Failed: Not activated')
+                    self.on_login_failed(LoginError.UserInactive)
+                    return
 
-            # Check client version & executable hash
-            unverified_client_warning = ""
-            valid, response_message = self.is_valid_client(session)
+                if config.BANCHO_MAINTENANCE:
+                    if not self.is_staff:
+                        # Bancho is in maintenance mode
+                        self.logger.warning('Login Failed: Maintenance')
+                        self.on_login_failed(LoginError.ServerError, strings.MAINTENANCE_MODE)
+                        return
 
-            if not valid:
-                unverified_client_warning = response_message + ' Scores submitted with this client will not be accepted.'
-                self.logger.warning('Login Warning: Unverified client')
+                    # Inform staff about maintenance mode
+                    self.enqueue_announcement(strings.MAINTENANCE_MODE_ADMIN)
 
-            if not self.is_tourney_client:
-                if (other_user := app.session.players.by_id_osu(user.id)):
-                    # Another user is online with this account
-                    other_user.on_login_failed(
+                # Check client version & executable hash
+                valid, response_message = self.is_valid_client(session)
+
+                if not valid:
+                    unverified_client_warning = response_message + ' Scores submitted with this client will not be accepted.'
+                    self.logger.warning('Login Warning: Unverified client')
+
+                if self.is_tourney_client:
+                    if not self.object.is_supporter:
+                        # Trying to use tournament client without supporter
+                        self.on_login_failed(LoginError.UnauthorizedTestBuild)
+                        return
+
+                    # Check amount of tournament clients that are online
+                    tourney_clients = app.session.players.tournament_clients(self.id)
+
+                    if len(tourney_clients) >= config.MULTIPLAYER_MAX_SLOTS + 2:
+                        # Clear connection of oldest tournament client
+                        tourney_clients.sort(key=lambda x: x.last_response)
+                        tourney_clients[0].close_connection()
+
+                self.status.mode = GameMode(self.object.preferred_mode)
+
+                if not self.object.stats:
+                    self.object.stats = [
+                        stats.create(self.id, mode, session)
+                        for mode in range(4)
+                    ]
+                    session.commit()
+                    self.reload(self.object.preferred_mode)
+                    self.enqueue_infringement_length(-1)
+
+                # Check for new hardware & multiaccounting
+                self.check_hardware_info(session)
+
+                if self.object.country.upper() == 'XX':
+                    # We failed to get the users country on registration
+                    self.object.country = self.location.country_code.upper()
+                    leaderboards.remove_country(self.id, self.object.country)
+                    users.update(self.id, {'country': self.object.country}, session)
+
+                if self.info.friendonly_dms is None:
+                    # Revert to global setting
+                    self.info.friendonly_dms = self.object.friendonly_dms
+
+                # Update rank, status & rankings
+                self.update_cache()
+
+                # Create login attempt in db
+                app.session.tasks.do_later(
+                    logins.create,
+                    self.id,
+                    self.address,
+                    self.info.version.string,
+                    country=self.location.country_code,
+                    priority=4
+                )
+
+                activity.submit(
+                    self.id, None,
+                    UserActivity.UserLogin,
+                    {
+                        'username': self.name,
+                        'location': 'bancho',
+                        'client': 'osu',
+                        'version': self.info.version.string
+                    },
+                    is_hidden=True,
+                    session=session
+                )
+
+                self.logged_in = True
+
+                # Remember the session this login is going to replace (if any)
+                previous_session = (
+                    None if self.is_tourney_client
+                    else app.session.players.by_id_osu(self.id)
+                )
+
+                self.on_login_success()
+
+                if previous_session is not None and previous_session is not self:
+                    # Another session is online with this account - this login
+                    # replaces it, so close it explicitly. Its cleanup will not
+                    # affect this session's mappings or online status.
+                    previous_session.logger.info('Session was replaced by a new login.')
+                    previous_session.on_login_failed(
                         LoginError.InvalidLogin,
                         strings.LOGGED_IN_FROM_ANOTHER_LOCATION
                     )
-
-            elif not self.object.is_supporter:
-                # Trying to use tournament client without supporter
-                self.on_login_failed(LoginError.UnauthorizedTestBuild)
-                return
-
-            else:
-                # Check amount of tournament clients that are online
-                tourney_clients = app.session.players.tournament_clients(self.id)
-
-                if len(tourney_clients) >= config.MULTIPLAYER_MAX_SLOTS + 2:
-                    # Clear connection of oldest tournament client
-                    tourney_clients.sort(key=lambda x: x.last_response)
-                    tourney_clients[0].close_connection()
-
-            self.status.mode = GameMode(self.object.preferred_mode)
-
-            if not self.object.stats:
-                self.object.stats = [
-                    stats.create(self.id, mode, session)
-                    for mode in range(4)
-                ]
-                session.commit()
-                self.reload(self.object.preferred_mode)
-                self.enqueue_infringement_length(-1)
-
-            # Check for new hardware & multiaccounting
-            self.check_hardware_info(session)
-
-            if self.object.country.upper() == 'XX':
-                # We failed to get the users country on registration
-                self.object.country = self.location.country_code.upper()
-                leaderboards.remove_country(self.id, self.object.country)
-                users.update(self.id, {'country': self.object.country}, session)
-
-            if self.info.friendonly_dms is None:
-                # Revert to global setting
-                self.info.friendonly_dms = self.object.friendonly_dms
-
-            # Update rank, status & rankings
-            self.update_cache()
-
-            # Create login attempt in db
-            app.session.tasks.do_later(
-                logins.create,
-                self.id,
-                self.address,
-                self.info.version.string,
-                country=self.location.country_code,
-                priority=4
-            )
-
-            activity.submit(
-                self.id, None,
-                UserActivity.UserLogin,
-                {
-                    'username': self.name,
-                    'location': 'bancho',
-                    'client': 'osu',
-                    'version': self.info.version.string
-                },
-                is_hidden=True,
-                session=session
-            )
-
-        self.logged_in = True
-        self.on_login_success()
+            finally:
+                account_lock.release()
 
         if unverified_client_warning:
             # User logged in with a client that was not whitelisted / approved
@@ -287,8 +306,8 @@ class OsuClient(Client):
             app.session.players
         )
 
-        # Append to player collection
-        app.session.players.add(self)
+        # Append to player collection & refresh the cached online status
+        app.session.players.register_session(self)
 
         # Update cached usercount
         app.session.tasks.do_later(
@@ -374,12 +393,17 @@ class OsuClient(Client):
         self.close_connection("Restricted")
 
     def close_connection(self, reason: str = "") -> None:
-        if not self.logged_in:
+        # Ensure the cleanup below only runs once, even if the connection
+        # is closed concurrently (e.g. client quit & heartbeat timeout)
+        if not self.begin_close():
             return
 
-        self.logged_in = False
         self.spectator_backlog_active = False
-        app.session.players.remove(self)
+
+        # Remove the session & clear the online status if it was the last
+        # one, atomically with respect to other sessions of this account
+        app.session.players.unregister_session(self)
+        app.session.players.update_usercount()
         app.session.channels.remove(self.spectator_chat)
 
         if reason:
@@ -395,9 +419,7 @@ class OsuClient(Client):
             channel.remove(self)
 
         def update_cache():
-            status.delete(self.id)
             users.update(self.id, {'latest_activity': datetime.now()})
-            app.session.players.update_usercount()
 
         app.session.tasks.do_later(
             update_cache,

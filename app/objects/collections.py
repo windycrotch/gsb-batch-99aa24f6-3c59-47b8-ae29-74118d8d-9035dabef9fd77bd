@@ -13,7 +13,7 @@ from collections.abc import (
 
 from app.objects.locks import LockedDict, LockedSet
 from app.protocols.osu.http import HttpOsuClient
-from app.common.cache import activity
+from app.common.cache import activity, status
 from app.clients.base import Client
 from app.clients.osu import OsuClient
 from app.clients.irc import IrcClient
@@ -40,6 +40,46 @@ class Players(MutableMapping[int | str, Client]):
         self.irc_id_mapping: LockedDict[int, IrcClient] = LockedDict()
         self.irc_name_mapping: LockedDict[str, IrcClient] = LockedDict()
         self.irc_safe_name_mapping: LockedDict[str, IrcClient] = LockedDict()
+
+        # Per-account locks that serialize session registration, cleanup
+        # and replacement for the same account, so that concurrent logins
+        # & disconnects always converge to a consistent online state
+        self.account_locks: LockedDict[int, RLock] = LockedDict()
+
+    def account_lock(self, user_id: int) -> RLock:
+        """Get (or create) the session lock for the given account"""
+        return self.account_locks.setdefault(user_id, RLock())
+
+    def register_session(self, player: Client) -> None:
+        """
+        Add a session to the collection and refresh its cached online status.
+        This is atomic with respect to session cleanup of the same account,
+        so a concurrent disconnect cannot clear the status of this session.
+        """
+        with self.account_lock(player.id):
+            self.add(player)
+            player.update_status_cache()
+
+    def unregister_session(self, player: Client) -> None:
+        """
+        Remove a session from the collection and clear the cached online
+        status, if no session of this account remains. This is atomic with
+        respect to session registration of the same account.
+        """
+        with self.account_lock(player.id):
+            self.remove(player)
+            self.remove_status_if_offline(player.id)
+
+    def remove_status_if_offline(self, user_id: int) -> bool:
+        """
+        Delete the cached online status, if no session of this account
+        remains. Must be called while holding the account lock.
+        """
+        if self.by_id(user_id) is not None:
+            return False
+
+        status.delete(user_id)
+        return True
 
     @property
     def osu_clients(self) -> Iterable[OsuClient]:
@@ -152,7 +192,21 @@ class Players(MutableMapping[int | str, Client]):
             if player.is_tourney_client:
                 self.osu_tournament_clients.add(player)
 
-        self.send_player_to_osu(player)
+        self.broadcast_player(player)
+
+    def broadcast_player(self, player: Client) -> None:
+        """
+        Broadcast the presence of a player to all osu! clients.
+        This is deferred, because it is O(online players) and should not
+        block the login path. Quit broadcasts are submitted to the same
+        queue, so the presence/quit ordering per player is preserved.
+        """
+        import app
+        app.session.tasks.do_later(
+            self.send_player_to_osu,
+            player,
+            priority=2
+        )
 
     def remove_osu(self, player: OsuClient | HttpOsuClient) -> None:
         """Remove a player from the collection"""
@@ -163,13 +217,15 @@ class Players(MutableMapping[int | str, Client]):
             if player.is_tourney_client:
                 self.remove_from_collection('osu_tournament_clients', player)
 
-            self.remove_from_mapping('osu_id_mapping', player.id)
-            self.remove_from_mapping('osu_name_mapping', player.name)
-            self.remove_from_mapping('osu_safe_name_mapping', player.safe_name)
+            # Only remove mappings that still point to this session, so that
+            # the cleanup of a replaced session cannot remove its successor
+            self.remove_mapping_if_current('osu_id_mapping', player.id, player)
+            self.remove_mapping_if_current('osu_name_mapping', player.name, player)
+            self.remove_mapping_if_current('osu_safe_name_mapping', player.safe_name, player)
 
             if player.protocol == 'http':
                 assert isinstance(player, HttpOsuClient)
-                self.remove_from_mapping('osu_token_mapping', player.token)
+                self.remove_mapping_if_current('osu_token_mapping', player.token, player)
 
     def add_irc(self, player: IrcClient) -> None:
         """Append a player to the collection"""
@@ -178,34 +234,46 @@ class Players(MutableMapping[int | str, Client]):
             self.irc_id_mapping[player.id] = player
             self.irc_name_mapping[player.name] = player
             self.irc_safe_name_mapping[player.safe_name] = player
-        self.send_player_to_osu(player)
+        self.broadcast_player(player)
 
     def remove_irc(self, player: IrcClient) -> None:
         """Remove a player from the collection"""
         with self.lock:
             self.irc_clients_set.discard(player)
-            self.remove_from_mapping('irc_id_mapping', player.id)
-            self.remove_from_mapping('irc_name_mapping', player.name)
-            self.remove_from_mapping('irc_safe_name_mapping', player.safe_name)
 
-            # Check if other session remain & assign them to mapping
-            other_irc_session = next((session for session in self.irc_clients if session.id == player.id), None)
+            # Only remove mappings that still point to this session, so that
+            # the cleanup of a closed session cannot remove another session
+            # of the same account
+            self.remove_mapping_if_current('irc_id_mapping', player.id, player)
+            self.remove_mapping_if_current('irc_name_mapping', player.name, player)
+            self.remove_mapping_if_current('irc_safe_name_mapping', player.safe_name, player)
+
+            if player.id in self.irc_id_mapping:
+                # Another session of this account is still mapped
+                return
+
+            # Check if other sessions remain & assign them to the mapping
+            other_irc_session = next(
+                (session for session in self.irc_clients_set.snapshot_list() if session.id == player.id),
+                None
+            )
 
             if not other_irc_session:
                 # User has logged out of all irc sessions
                 return
 
             # Set new "primary" irc session
-            self.irc_id_mapping[player.id] = other_irc_session
-            self.irc_name_mapping[player.name] = other_irc_session
-            self.irc_safe_name_mapping[player.safe_name] = other_irc_session
+            self.irc_id_mapping[other_irc_session.id] = other_irc_session
+            self.irc_name_mapping[other_irc_session.name] = other_irc_session
+            self.irc_safe_name_mapping[other_irc_session.safe_name] = other_irc_session
 
-    def remove_from_mapping(self, name: str, key: Any) -> None:
+    def remove_mapping_if_current(self, name: str, key: Any, player: Client) -> None:
+        """Remove a mapping entry only if it still points to the given session"""
         with self.lock:
-            try:
-                del getattr(self, name)[key]
-            except (KeyError, ValueError, AttributeError):
-                pass
+            mapping: LockedDict = getattr(self, name)
+
+            if mapping.get(key) is player:
+                mapping.pop(key, None)
 
     def remove_from_collection(self, name: str, player: Client) -> None:
         """Remove a player from the collection"""

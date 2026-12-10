@@ -141,13 +141,25 @@ def setup_servers():
     osu_tcp_factory = TcpBanchoFactory()
     irc_tcp_factory = TcpIrcFactory()
 
+    # Use a large listen backlog, so that bursts of concurrent
+    # connections (e.g. many players logging in at the same time)
+    # are accepted promptly instead of being dropped & retried
+    backlog = getattr(config, 'BANCHO_LISTEN_BACKLOG', 1024)
+
+    if sys.platform == 'win32':
+        # On Windows, twisted accepts only one connection per event loop
+        # iteration by default. Lift that limit, so that connection bursts
+        # are accepted as fast as on other platforms.
+        from twisted.internet import tcp
+        tcp.platformType = 'posix'
+
     reactor.suggestThreadPoolSize(config.BANCHO_WORKERS)
-    reactor.listenTCP(config.BANCHO_HTTP_PORT, osu_http_factory)
-    reactor.listenTCP(config.BANCHO_WS_PORT, osu_ws_factory)
-    reactor.listenTCP(config.BANCHO_IRC_PORT, irc_tcp_factory)
+    reactor.listenTCP(config.BANCHO_HTTP_PORT, osu_http_factory, backlog=backlog)
+    reactor.listenTCP(config.BANCHO_WS_PORT, osu_ws_factory, backlog=backlog)
+    reactor.listenTCP(config.BANCHO_IRC_PORT, irc_tcp_factory, backlog=backlog)
 
     for port in config.BANCHO_TCP_PORTS:
-        reactor.listenTCP(port, osu_tcp_factory)
+        reactor.listenTCP(port, osu_tcp_factory, backlog=backlog)
 
     if not config.BANCHO_SSL_ENABLED:
         return

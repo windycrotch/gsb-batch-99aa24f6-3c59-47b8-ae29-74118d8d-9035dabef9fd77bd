@@ -14,7 +14,6 @@ from app.common.database import users, groups, stats, logins
 from app.common.config import config_instance as config
 from app.common.constants import UserActivity, strings
 from app.common.helpers import activity
-from app.common.cache import status
 from app.clients.base import Client
 
 import logging
@@ -153,8 +152,8 @@ class IrcClient(Client):
         self.send_welcome_sequence()
         self.enqueue_infringement_length(self.remaining_silence)
 
-        # Append to player collection
-        app.session.players.add(self)
+        # Append to player collection & refresh the cached online status
+        app.session.players.register_session(self)
 
         # Update cached usercount
         app.session.tasks.do_later(
@@ -212,22 +211,21 @@ class IrcClient(Client):
         if reason is not None:
             self.logger.info(f'Closing connection -> <{self.address}> ({reason})')
 
-        if not self.logged_in:
+        # Ensure the cleanup below only runs once, even if the connection
+        # is closed concurrently (e.g. client quit & heartbeat timeout)
+        if not self.begin_close():
             return
 
-        app.session.players.remove(self)
-        self.logged_in = False
+        # Remove the session & clear the online status if it was the last
+        # one, atomically with respect to other sessions of this account
+        app.session.players.unregister_session(self)
+        app.session.players.update_usercount()
 
         for channel in copy(self.channels):
             channel.remove(self)
 
         def post_connection_close():
             users.update(self.id, {'latest_activity': datetime.now()})
-
-            # Only remove status when no irc sessions remain
-            if not app.session.players.by_id(self.id):
-                status.delete(self.id)
-                app.session.players.update_usercount()
 
         app.session.tasks.do_later(
             post_connection_close,

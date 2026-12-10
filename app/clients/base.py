@@ -61,6 +61,7 @@ class Client:
         self.message_limiter = RateLimiter(60, 60)
         self.invite_limiter = RateLimiter(10, 20)
         self.action_lock = Lock()
+        self.close_lock = Lock()
         self.logged_in = False
         self.hidden = False
         self.rankings = {}
@@ -417,6 +418,20 @@ class Client:
         self.update_status_cache()
         self.reload_rankings()
         self.reload_rank()
+
+    def begin_close(self) -> bool:
+        """
+        Atomically mark this session as closed.
+        Returns True for the first caller only, ensuring that the session
+        cleanup runs exactly once, even if the connection is closed
+        concurrently (e.g. client quit & heartbeat timeout).
+        """
+        with self.close_lock:
+            if not self.logged_in:
+                return False
+
+            self.logged_in = False
+            return True
 
     def close_connection(self, reason: str = "") -> None:
         """Closes the connection to the client"""
