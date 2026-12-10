@@ -147,6 +147,8 @@ The media gateway places the call, so it's handled like every other gateway call
 
 Both numbers are normalised to Indian E.164 (`+91XXXXXXXXXX`; `+91`, `91`, `0`-prefixed and bare 10-digit mobile numbers are accepted). Only the first-choice trunk is used; there's no failover between trunks. There's no `caller_id` override. Each number rings for up to 60 seconds.
 
+**One callback per agent phone at a time.** The gateway claims the normalised `agent_number` for the whole lifetime of a connect — from initiation until both legs are reaped and the record reaches its terminal state. A second `POST /v1/calls/connect` for the same agent number (in any dial format) while the first is still unsettled is refused with `409 Conflict` and does not dial anything or open another call row; retry once the first call has ended or failed. Every terminal path (either side hanging up first, either side's ring timeout, a bridge hangup) hangs the surviving leg up, stops the agent's hold music and settles the row to the cause table above, so no callback stays `ringing` or leaves a placeholder behind.
+
 ```bash
 curl -sS -X POST "$TRING_URL/v1/calls/connect" \
   -H "Authorization: Bearer $TRING_API_KEY" \
@@ -186,8 +188,10 @@ Poll [`GET /v1/calls/{id}`](#get-v1callsid) for the outcome. The call becomes `a
 | `400` | `invalid JSON body` |
 | `400` | `agent_number and client_number are required` |
 | `400` | `invalid destination number: agent_number: …` / `…: client_number: …` |
+| `409` | `agent already has a callback in progress` (the agent's phone has an unsettled connect) |
 | `422` | `no outbound trunk` |
 | `503` | `outbound calling not available` (the gateway's phone plug is off) |
+| `503` | `gateway restarting` (the gateway is draining; new callbacks are refused while in-flight ones finish) |
 | `502` | `media gateway unavailable` / `call not placed` |
 
 ## Reading the call log

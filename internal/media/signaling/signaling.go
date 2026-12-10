@@ -281,8 +281,14 @@ type Server struct {
 	agentLegs    map[room.ParticipantID]agentLeg                      // agent call legs counted in onCall, released when the participant leaves
 	dialing      map[room.RoomID]bool                                 // rooms with an agent-initiated outbound call in progress (outbound.go)
 	agentDials   map[string]int                                       // "tenant|sip" → that agent's outbound calls in progress
-	wrapUps      map[string]*wrapUp                                   // "tenant|sip" → agent in after-call wrap-up: never a ring candidate (wrapup.go)
-	pulled       pulls                                                // queued calls pulled, awaiting their INVITE (inbound.go)
+	// connectAgents holds "tenant|agent-E.164" keys of two-number connects
+	// (connect.go + connect_guard.go) that have not fully settled. One entry
+	// per agent phone: a second callback for the same handset is refused up
+	// front while the first runs, so it never rings twice or opens a second
+	// row. Released exactly once by runConnect's finish funnel.
+	connectAgents map[string]struct{}
+	wrapUps       map[string]*wrapUp // "tenant|sip" → agent in after-call wrap-up: never a ring candidate (wrapup.go)
+	pulled        pulls              // queued calls pulled, awaiting their INVITE (inbound.go)
 
 	draining  atomic.Bool  // shutting down: no new calls (drain.go)
 	portCalls atomic.Int64 // phone/connect calls in progress (drain.go)
@@ -307,34 +313,35 @@ func New(cfg Config) *Server {
 		cfg.Logger = slog.Default()
 	}
 	s := &Server{
-		cfg:          cfg,
-		sfu:          cfg.SFU,
-		log:          cfg.Logger.With("component", "signaling"),
-		joinTimeout:  defaultJoinTimeout,
-		setDeaf:      cfg.SFU.SetDeaf,
-		setAudience:  cfg.SFU.SetAudience,
-		brain:        brain.NewRunner(cfg.Logger),
-		conns:        make(map[room.ParticipantID]*conn),
-		agents:       make(map[string]map[string]*conn),
-		rings:        make(map[room.RoomID]chan struct{}),
-		declines:     make(map[room.RoomID]func(sip string)),
-		pstnCalls:    make(map[room.RoomID]room.CallID),
-		campaignLegs: make(map[room.RoomID]room.ParticipantID),
-		outboundLegs: make(map[room.RoomID]room.ParticipantID),
-		onCall:       make(map[string]int),
-		away:         make(map[string]bool),
-		callers:      make(map[room.RoomID]room.ParticipantID),
-		handoffs:     make(map[room.RoomID]*handoff),
-		holds:        make(map[room.RoomID]func()),
-		transfers:    make(map[room.RoomID]context.CancelFunc),
-		transferring: make(map[room.RoomID]*pendingTransfer),
-		invites:      make(map[room.RoomID]map[string]bool),
-		inviteClaims: make(map[room.RoomID]map[string]*routing.Claim),
-		inviteTeams:  make(map[room.RoomID]map[string]string),
-		agentLegs:    make(map[room.ParticipantID]agentLeg),
-		dialing:      make(map[room.RoomID]bool),
-		agentDials:   make(map[string]int),
-		wrapUps:      make(map[string]*wrapUp),
+		cfg:           cfg,
+		sfu:           cfg.SFU,
+		log:           cfg.Logger.With("component", "signaling"),
+		joinTimeout:   defaultJoinTimeout,
+		setDeaf:       cfg.SFU.SetDeaf,
+		setAudience:   cfg.SFU.SetAudience,
+		brain:         brain.NewRunner(cfg.Logger),
+		conns:         make(map[room.ParticipantID]*conn),
+		agents:        make(map[string]map[string]*conn),
+		rings:         make(map[room.RoomID]chan struct{}),
+		declines:      make(map[room.RoomID]func(sip string)),
+		pstnCalls:     make(map[room.RoomID]room.CallID),
+		campaignLegs:  make(map[room.RoomID]room.ParticipantID),
+		outboundLegs:  make(map[room.RoomID]room.ParticipantID),
+		onCall:        make(map[string]int),
+		away:          make(map[string]bool),
+		callers:       make(map[room.RoomID]room.ParticipantID),
+		handoffs:      make(map[room.RoomID]*handoff),
+		holds:         make(map[room.RoomID]func()),
+		transfers:     make(map[room.RoomID]context.CancelFunc),
+		transferring:  make(map[room.RoomID]*pendingTransfer),
+		invites:       make(map[room.RoomID]map[string]bool),
+		inviteClaims:  make(map[room.RoomID]map[string]*routing.Claim),
+		inviteTeams:   make(map[room.RoomID]map[string]string),
+		agentLegs:     make(map[room.ParticipantID]agentLeg),
+		dialing:       make(map[room.RoomID]bool),
+		agentDials:    make(map[string]int),
+		connectAgents: make(map[string]struct{}),
+		wrapUps:       make(map[string]*wrapUp),
 	}
 	// Build the shared routing engine from Redis-backed backends when a cache is
 	// wired (so the queue/reservations/depth line up with the FreeSWITCH plane on
