@@ -11,4 +11,10 @@ type NetworkHit struct {
 	Headers    map[string]string
 	PostData   string
 	Confidence float64
+
+	// Seq is the request's arrival order within one probe window. It is
+	// assigned when the request is first observed (before its response is
+	// loaded) and is the deterministic tie-breaker when two candidates have
+	// exactly equal confidence: the lower Seq arrived first and wins.
+	Seq int64
 }
