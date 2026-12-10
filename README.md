@@ -26,6 +26,10 @@ A few more details:
   - the event type is provided as the first flag on the command line
   - the unique delivery ID is provided as the second flag on the command line (this can be used to de-duplicate events, which may be re-delivered in some cases)
   - the event payload is sent to the command as standard input (in JSON format)
+- delivery semantics are observable and safe:
+  - each delivery ID is executed at most once per process lifetime - redeliveries are acknowledged with success but not re-executed, while distinct deliveries run concurrently
+  - commands that exit non-zero are logged as errors, but the callback still reports success to GitHub
+  - on interrupt/termination signals, new callbacks stop being accepted and in-flight commands are awaited up to `--shutdown-timeout` (default 30s) before being terminated; the process then exits normally
 - logs are output as structured JSON, or in a slightly easier-to-read format when run in an interactive terminal
 - github-responder can be used as a library in other Go programs
 

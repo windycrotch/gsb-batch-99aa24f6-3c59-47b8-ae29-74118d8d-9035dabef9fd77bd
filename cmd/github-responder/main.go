@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
 	"github.com/caddyserver/certmagic"
 	responder "github.com/hairyhenderson/github-responder"
@@ -15,12 +16,13 @@ import (
 )
 
 type config struct {
-	domain   string
-	repos    []string
-	events   []string
-	env      []string
-	printVer bool
-	verbose  bool
+	domain          string
+	repos           []string
+	events          []string
+	env             []string
+	shutdownTimeout time.Duration
+	printVer        bool
+	verbose         bool
 }
 
 func printVersion(name string) {
@@ -67,6 +69,8 @@ func newCmd(cfg *config) *cobra.Command {
 				return err
 			}
 
+			r.SetShutdownTimeout(cfg.shutdownTimeout)
+
 			return r.RegisterAndListen(ctx, cfg.events)
 		},
 	}
@@ -108,6 +112,10 @@ func initFlags(cfg *config, command *cobra.Command) {
 
 	command.Flags().BoolVarP(&cfg.verbose, "verbose", "V", false, "Output extra logs")
 	command.Flags().BoolVarP(&cfg.printVer, "version", "v", false, "Print the version")
+	command.Flags().DurationVar(
+		&cfg.shutdownTimeout, "shutdown-timeout", responder.DefaultShutdownTimeout,
+		"Maximum time to wait for in-flight webhook commands to complete during shutdown, before terminating them.",
+	)
 }
 
 func main() {

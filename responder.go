@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"filippo.io/mostly-harmless/cryptosource"
@@ -33,12 +35,12 @@ type repository struct {
 
 // Responder -
 type Responder struct {
+	ghclient    *github.Client
+	executor    *Executor
 	secret      string
 	callbackURL string
 	domain      string
-	ghclient    *github.Client
 	repos       []repository
-	actions     []HookHandler
 }
 
 // New -
@@ -82,8 +84,15 @@ func New(repos []string, domain string, actions ...HookHandler) (*Responder, err
 		repos:       repositories,
 		domain:      domain,
 		callbackURL: callbackURL,
-		actions:     actions,
+		executor:    NewExecutor(DefaultShutdownTimeout, actions...),
 	}, nil
+}
+
+// SetShutdownTimeout sets the maximum time RegisterAndListen will wait for
+// in-flight webhook commands to complete during shutdown before terminating
+// them. It must be called before Listen/RegisterAndListen to take effect.
+func (r *Responder) SetShutdownTimeout(d time.Duration) {
+	r.executor = NewExecutor(d, r.executor.handlers...)
 }
 
 func buildCallbackURL(domain string) string {
@@ -173,7 +182,8 @@ func slogHandler(next http.Handler) http.Handler {
 			level = slog.LevelWarn
 		}
 
-		slog.Log(r.Context(), level, fmt.Sprintf("%s %s - %d", r.Method, r.URL, lrw.statusCode),
+		// logging request metadata is intentional, not a log-injection vector
+		slog.Log(r.Context(), level, fmt.Sprintf("%s %s - %d", r.Method, r.URL, lrw.statusCode), //nolint:gosec
 			"method", r.Method,
 			"url", r.URL.String(),
 			"remoteAddr", r.RemoteAddr,
@@ -206,14 +216,36 @@ func (lrw *loggingResponseWriter) Write(b []byte) (int, error) {
 	return size, err
 }
 
-// Listen for webhooks
-func (r *Responder) Listen(_ context.Context) {
+// Servers tracks the HTTP servers started by Listen, so they can be shut
+// down gracefully.
+type Servers struct {
+	servers []*http.Server
+}
+
+// Shutdown gracefully stops all servers (they stop accepting new connections
+// and in-flight requests are allowed to finish until ctx expires).
+func (s *Servers) Shutdown(ctx context.Context) error {
+	var errs []error
+
+	for _, srv := range s.servers {
+		if err := srv.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// Listen for webhooks. The returned Servers must be shut down (see Shutdown)
+// to stop accepting callbacks gracefully.
+func (r *Responder) Listen(ctx context.Context) *Servers {
 	initMetrics()
 
 	// now listen for events
 	c := alice.New(slogHandler)
 
-	http.Handle("/metrics", c.Append(filterByIP).
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", c.Append(filterByIP).
 		Then(
 			promhttp.InstrumentMetricHandler(
 				MetricsRegisterer,
@@ -222,32 +254,137 @@ func (r *Responder) Listen(_ context.Context) {
 				),
 			),
 		))
-	http.Handle(getPath(r.callbackURL), c.Extend(instrumentHTTP("callback")).Then(r))
-	http.Handle("/", c.Extend(instrumentHTTP("default")).ThenFunc(http.NotFound))
+	mux.Handle(getPath(r.callbackURL), c.Extend(instrumentHTTP("callback")).Then(r))
+	mux.Handle("/", c.Extend(instrumentHTTP("default")).ThenFunc(http.NotFound))
 
 	if tlsDisabled() {
-		go func() {
-			slog.Info("Listening for webhook callbacks", "port", certmagic.HTTPPort)
-			port := strconv.Itoa(certmagic.HTTPPort)
-			srv := &http.Server{
-				Addr:              ":" + port,
-				ReadHeaderTimeout: 5 * time.Second,
-			}
+		return r.listenHTTP(mux)
+	}
 
-			err := srv.ListenAndServe()
-			slog.Error("", "error", err)
-		}()
+	return r.listenTLS(ctx, mux)
+}
+
+// listenHTTP serves the webhook handler over plain HTTP.
+func (r *Responder) listenHTTP(mux *http.ServeMux) *Servers {
+	port := strconv.Itoa(certmagic.HTTPPort)
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	go func() {
-		slog.Info("Listening for webhook callbacks", "port", certmagic.HTTPSPort)
-		err := certmagic.HTTPS([]string{r.domain}, nil)
-		slog.Error("listening with certmagic", "error", err)
+		slog.Info("Listening for webhook callbacks", "port", certmagic.HTTPPort)
+
+		err := srv.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("", "error", err)
+		}
 	}()
+
+	return &Servers{servers: []*http.Server{srv}}
+}
+
+// listenTLS manages certificates with certmagic and serves the webhook
+// handler over HTTPS, plus an HTTP server that solves ACME challenges and
+// redirects to HTTPS. Unlike certmagic.HTTPS, the servers are created
+// explicitly so they can be shut down gracefully.
+func (r *Responder) listenTLS(ctx context.Context, mux *http.ServeMux) *Servers {
+	certmagic.DefaultACME.Agreed = true
+
+	cfg := certmagic.NewDefault()
+
+	err := cfg.ManageSync(ctx, []string{r.domain})
+	if err != nil {
+		slog.Error("failed to manage certificates", "error", err)
+
+		return &Servers{}
+	}
+
+	var httpHandler http.Handler = http.HandlerFunc(httpRedirectHandler)
+
+	if len(cfg.Issuers) > 0 {
+		if am, ok := cfg.Issuers[0].(*certmagic.ACMEIssuer); ok {
+			httpHandler = am.HTTPChallengeHandler(http.HandlerFunc(httpRedirectHandler))
+		}
+	}
+
+	httpSrv := &http.Server{
+		Addr:              ":" + strconv.Itoa(certmagic.HTTPPort),
+		Handler:           httpHandler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       5 * time.Second,
+	}
+
+	tlsConfig := cfg.TLSConfig()
+	tlsConfig.NextProtos = append([]string{"h2", "http/1.1"}, tlsConfig.NextProtos...)
+
+	httpsSrv := &http.Server{
+		Addr:              ":" + strconv.Itoa(certmagic.HTTPSPort),
+		Handler:           mux,
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      2 * time.Minute,
+		IdleTimeout:       5 * time.Minute,
+	}
+
+	go func() {
+		slog.Info("Listening for webhook callbacks",
+			"http_port", certmagic.HTTPPort,
+			"https_port", certmagic.HTTPSPort)
+
+		err := httpsSrv.ListenAndServeTLS("", "")
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("listening with TLS", "error", err)
+		}
+	}()
+
+	go func() {
+		err := httpSrv.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("listening for HTTP redirects/ACME challenges", "error", err)
+		}
+	}()
+
+	return &Servers{servers: []*http.Server{httpSrv, httpsSrv}}
+}
+
+// httpRedirectHandler redirects plain-HTTP requests to HTTPS.
+func httpRedirectHandler(w http.ResponseWriter, req *http.Request) {
+	toURL := "https://"
+
+	// since we redirect to the standard HTTPS port, we
+	// do not need to include it in the redirect URL
+	requestHost := hostOnly(req.Host)
+
+	toURL += requestHost
+	toURL += req.URL.RequestURI()
+
+	// get rid of this disgusting unencrypted HTTP connection 🤢
+	w.Header().Set("Connection", "close")
+
+	//nolint:gosec // redirect target is the request's own host - HTTP→HTTPS upgrade by design
+	http.Redirect(w, req, toURL, http.StatusMovedPermanently)
+}
+
+// hostOnly returns the host portion of a host:port string.
+func hostOnly(hostport string) string {
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return hostport
+	}
+
+	return host
 }
 
 // RegisterAndListen - unlike calling `Register` and `Listen` separately, this
-// will block while waiting for the context to be cancelled.
+// will block until an interrupt/termination signal is received (or the
+// context is cancelled), then shut down gracefully: servers stop accepting
+// new callbacks, in-flight commands are awaited up to the shutdown timeout
+// (then terminated and logged), and the process exits normally.
 func (r *Responder) RegisterAndListen(ctx context.Context, events []string) error {
 	cleanup, err := r.Register(ctx, events)
 	if err != nil {
@@ -255,23 +392,36 @@ func (r *Responder) RegisterAndListen(ctx context.Context, events []string) erro
 	}
 	defer cleanup()
 
-	r.Listen(ctx)
+	servers := r.Listen(ctx)
 
 	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt)
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(c)
 
 	select {
 	case s := <-c:
-		slog.Debug("shutting down gracefully...", "signal", s.String())
+		slog.Info("received signal, shutting down gracefully...", "signal", s.String())
 	case <-ctx.Done():
-		err = ctx.Err()
-		slog.Error("context cancelled", "error", err)
+		slog.Info("context cancelled, shutting down gracefully...", "error", ctx.Err())
 	}
 
-	return err
+	// stop accepting new callbacks - a fresh context is required here, as the
+	// parent context is typically already cancelled at this point
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	//nolint:contextcheck // intentional: parent context is already done
+	err = servers.Shutdown(shutdownCtx)
+
+	cancel()
+
+	if err != nil {
+		slog.Error("error shutting down HTTP servers", "error", err)
+	}
+
+	// wait for in-flight commands to finish (bounded by the shutdown
+	// timeout), terminating and logging any that overrun
+	r.executor.Shutdown()
+
+	return nil
 }
 
 func tlsDisabled() bool {
@@ -335,11 +485,21 @@ func (r *Responder) ServeHTTP(resp http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	for _, a := range r.actions {
-		go a(ctx, eventType, deliveryID, payload)
+	switch r.executor.Dispatch(eventType, deliveryID, payload) {
+	case Duplicate:
+		// already executed (or executing) - report success without re-running
+		slog.InfoContext(ctx, "duplicate delivery, not re-executing",
+			"eventType", eventType,
+			"deliveryID", deliveryID)
+		resp.WriteHeader(http.StatusNoContent)
+	case Rejected:
+		slog.WarnContext(ctx, "rejecting delivery, server is shutting down",
+			"eventType", eventType,
+			"deliveryID", deliveryID)
+		http.Error(resp, "server is shutting down", http.StatusServiceUnavailable)
+	case Dispatched:
+		resp.WriteHeader(http.StatusNoContent)
 	}
-
-	resp.WriteHeader(http.StatusNoContent)
 }
 
 // HookHandler - A function that will be executed by the callback.
