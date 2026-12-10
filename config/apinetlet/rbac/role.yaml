@@ -1,0 +1,78 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ipam.ironcore.dev
+  resources:
+  - prefixes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - networking.ironcore.dev
+  resources:
+  - loadbalancerroutings
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - networking.ironcore.dev
+  resources:
+  - loadbalancers
+  - natgateways
+  - networkinterfaces
+  - networkpolicies
+  - networks
+  - virtualips
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - networking.ironcore.dev
+  resources:
+  - loadbalancers/finalizers
+  - natgateways/finalizers
+  - networkinterfaces/finalizers
+  - networkpolicies/finalizers
+  - networks/finalizers
+  - virtualips/finalizers
+  verbs:
+  - patch
+  - update
+- apiGroups:
+  - networking.ironcore.dev
+  resources:
+  - loadbalancers/status
+  - natgateways/status
+  - networks/status
+  - virtualips/status
+  verbs:
+  - get
+  - patch
+  - update

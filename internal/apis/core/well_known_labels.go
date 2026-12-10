@@ -1,0 +1,15 @@
+// SPDX-FileCopyrightText: Contributors to the IronCore project
+// SPDX-License-Identifier: Apache-2.0
+
+package core
+
+const (
+	ControllerRevisionHashLabel = "apinet.ironcore.dev/controller-revision-hash"
+
+	IPFamilyLabel = "apinet.ironcore.dev/ip-family"
+	IPIPLabel     = "apinet.ironcore.dev/ip"
+
+	TopologyLabelPrefix    = "topology.core.apinet.ironcore.dev/"
+	TopologyPartitionLabel = TopologyLabelPrefix + "partition"
+	TopologyZoneLabel      = TopologyLabelPrefix + "zone"
+)
