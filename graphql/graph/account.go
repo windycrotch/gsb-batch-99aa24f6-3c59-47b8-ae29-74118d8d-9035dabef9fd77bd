@@ -40,10 +40,11 @@ func (resolver *accountResolver) Orders(ctx context.Context, obj *models.Account
 			})
 		}
 		orders = append(orders, &generated.Order{
-			ID:         int(order.ID),
-			CreatedAt:  order.CreatedAt,
-			TotalPrice: order.TotalPrice,
-			Products:   products,
+			ID:            int(order.ID),
+			CreatedAt:     order.CreatedAt,
+			TotalPrice:    order.TotalPrice,
+			PaymentStatus: order.PaymentStatus,
+			Products:      products,
 		})
 	}
 

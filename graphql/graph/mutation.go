@@ -167,10 +167,11 @@ func (resolver *mutationResolver) CreateOrder(ctx context.Context, in generated.
 	}
 
 	return &generated.Order{
-		ID:         int(postOrder.ID),
-		CreatedAt:  postOrder.CreatedAt,
-		TotalPrice: postOrder.TotalPrice,
-		Products:   orderedProducts,
+		ID:            int(postOrder.ID),
+		CreatedAt:     postOrder.CreatedAt,
+		TotalPrice:    postOrder.TotalPrice,
+		PaymentStatus: postOrder.PaymentStatus,
+		Products:      orderedProducts,
 	}, nil
 }
 

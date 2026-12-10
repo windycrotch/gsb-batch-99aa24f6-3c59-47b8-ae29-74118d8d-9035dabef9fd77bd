@@ -261,6 +261,34 @@ func TestRepository_RegisterTransaction(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotZero(t, transaction.ID)
 	})
+
+	t.Run("redelivered webhook with same payment id is rejected as duplicate", func(t *testing.T) {
+		first := &models.Transaction{
+			OrderId:    2,
+			PaymentId:  "pay-redelivered",
+			TotalPrice: 100,
+			Status:     models.Success.String(),
+		}
+		require.NoError(t, repo.RegisterTransaction(ctx, first))
+
+		redelivered := &models.Transaction{
+			OrderId:    2,
+			PaymentId:  "pay-redelivered",
+			TotalPrice: 100,
+			Status:     models.Success.String(),
+		}
+		err := repo.RegisterTransaction(ctx, redelivered)
+		assert.ErrorIs(t, err, internal.ErrTransactionDuplicate)
+
+		// Exactly one row exists for the payment.
+		var count int64
+		db.Model(&models.Transaction{}).Where("payment_id = ?", "pay-redelivered").Count(&count)
+		assert.Equal(t, int64(1), count)
+
+		stored, lookupErr := repo.GetTransactionByPaymentID(ctx, "pay-redelivered")
+		require.NoError(t, lookupErr)
+		assert.Equal(t, uint64(2), stored.OrderId)
+	})
 }
 
 func TestRepository_UpdateTransaction(t *testing.T) {

@@ -74,6 +74,14 @@ func (m *MockRepository) RegisterTransaction(ctx context.Context, transaction *m
 	return args.Error(0)
 }
 
+func (m *MockRepository) GetTransactionByPaymentID(ctx context.Context, paymentId string) (*models.Transaction, error) {
+	args := m.Called(ctx, paymentId)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*models.Transaction), args.Error(1)
+}
+
 func (m *MockRepository) UpdateTransaction(ctx context.Context, transaction *models.Transaction) error {
 	args := m.Called(ctx, transaction)
 	return args.Error(0)
@@ -305,11 +313,70 @@ func TestPaymentService_HandlePaymentWebhook(t *testing.T) {
 		mockClient.On("HandleWebhook", w, r).Return(transaction, nil).Once()
 		mockRepo.On("RegisterTransaction", ctx, transaction).Return(nil).Once()
 
-		result, err := service.HandlePaymentWebhook(ctx, w, r)
+		result, duplicate, err := service.HandlePaymentWebhook(ctx, w, r)
 
 		assert.NoError(t, err)
+		assert.False(t, duplicate)
 		assert.Equal(t, transaction, result)
 		mockClient.AssertExpectations(t)
 		mockRepo.AssertExpectations(t)
 	})
+
+	t.Run("Redelivered webhook is idempotent and returns stored transaction", func(t *testing.T) {
+		incoming := &models.Transaction{PaymentId: "pay-dup", Status: models.Success.String()}
+		stored := &models.Transaction{
+			PaymentId: "pay-dup",
+			OrderId:   42,
+			Status:    models.Success.String(),
+		}
+		w := httptest.NewRecorder()
+		r := &http.Request{}
+
+		mockClient.On("HandleWebhook", w, r).Return(incoming, nil).Once()
+		mockRepo.On("RegisterTransaction", ctx, incoming).Return(internal.ErrTransactionDuplicate).Once()
+		mockRepo.On("GetTransactionByPaymentID", ctx, "pay-dup").Return(stored, nil).Once()
+
+		result, duplicate, err := service.HandlePaymentWebhook(ctx, w, r)
+
+		assert.NoError(t, err)
+		assert.True(t, duplicate)
+		assert.Equal(t, stored, result)
+		mockClient.AssertExpectations(t)
+		mockRepo.AssertExpectations(t)
+	})
+
+	t.Run("Invalid webhook signature is classified distinctly", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		r := &http.Request{}
+
+		mockClient.On("HandleWebhook", w, r).Return((*models.Transaction)(nil), errors.New("bad signature")).Once()
+
+		result, duplicate, err := service.HandlePaymentWebhook(ctx, w, r)
+
+		assert.Error(t, err)
+		assert.ErrorIs(t, err, internal.ErrInvalidWebhook)
+		assert.Nil(t, result)
+		assert.False(t, duplicate)
+		mockClient.AssertExpectations(t)
+	})
+
+	t.Run("Transaction without payment id is rejected", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		r := &http.Request{}
+
+		mockClient.On("HandleWebhook", w, r).Return(&models.Transaction{PaymentId: ""}, nil).Once()
+
+		result, _, err := service.HandlePaymentWebhook(ctx, w, r)
+
+		assert.Error(t, err)
+		assert.ErrorIs(t, err, internal.ErrInvalidWebhook)
+		assert.Nil(t, result)
+		mockClient.AssertExpectations(t)
+	})
+}
+
+func TestTransaction_OrderPaymentStatus(t *testing.T) {
+	assert.Equal(t, "paid", (&models.Transaction{Status: models.Success.String()}).OrderPaymentStatus())
+	assert.Equal(t, "failed", (&models.Transaction{Status: models.Failed.String()}).OrderPaymentStatus())
+	assert.Equal(t, "", (&models.Transaction{Status: "mystery"}).OrderPaymentStatus())
 }

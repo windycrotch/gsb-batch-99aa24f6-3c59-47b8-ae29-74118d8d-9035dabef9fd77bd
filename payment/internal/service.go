@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/dodopayments/dodopayments-go"
@@ -31,7 +32,11 @@ type Service interface {
 		products []*pb.CartItem, orderId uint64,
 	) (checkoutURL string, err error)
 
-	HandlePaymentWebhook(ctx context.Context, w http.ResponseWriter, r *http.Request) (*models.Transaction, error)
+	// HandlePaymentWebhook validates and stores a provider webhook.
+	// duplicate is true when the exact same payment_id was already processed
+	// (a redelivered callback): the stored transaction is returned and the
+	// caller must converge idempotently without creating any new side effect.
+	HandlePaymentWebhook(ctx context.Context, w http.ResponseWriter, r *http.Request) (transaction *models.Transaction, duplicate bool, err error)
 }
 
 type paymentService struct {
@@ -160,16 +165,40 @@ func (d *paymentService) FindOrCreateCustomer(ctx context.Context, userId uint64
 	return customer, err
 }
 
-func (d *paymentService) HandlePaymentWebhook(ctx context.Context, w http.ResponseWriter, r *http.Request) (*models.Transaction, error) {
+// HandlePaymentWebhook turns a provider callback into a stored transaction.
+//
+// Idempotency is keyed on the provider payment_id:
+//   - first delivery: parse/verify via the SDK, persist a new transaction.
+//   - redelivery: the unique index rejects the second insert, the previously
+//     stored transaction is returned with duplicate=true and nothing is
+//     overwritten.
+//
+// The method never swallows errors: signature/parse failures and persistence
+// failures are returned distinctly so the HTTP layer can answer correctly.
+func (d *paymentService) HandlePaymentWebhook(ctx context.Context, w http.ResponseWriter, r *http.Request) (*models.Transaction, bool, error) {
 	updatedTransaction, err := d.client.HandleWebhook(w, r)
 	if err != nil {
-		return nil, err
+		return nil, false, fmt.Errorf("%w: %v", ErrInvalidWebhook, err)
+	}
+
+	if updatedTransaction == nil || updatedTransaction.PaymentId == "" {
+		return nil, false, fmt.Errorf("%w: missing payment identifier", ErrInvalidWebhook)
 	}
 
 	err = d.paymentRepository.RegisterTransaction(ctx, updatedTransaction)
-	if err != nil {
-		return nil, err
+	if err == nil {
+		return updatedTransaction, false, nil
 	}
 
-	return updatedTransaction, nil
+	if !errors.Is(err, ErrTransactionDuplicate) {
+		return nil, false, err
+	}
+
+	// Redelivered webhook: return the authoritative stored record so the
+	// caller can re-confirm the (idempotent) order status without side effects.
+	existing, lookupErr := d.paymentRepository.GetTransactionByPaymentID(ctx, updatedTransaction.PaymentId)
+	if lookupErr != nil {
+		return nil, false, fmt.Errorf("duplicate webhook but lookup failed: %w", lookupErr)
+	}
+	return existing, true, nil
 }

@@ -2,7 +2,9 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"log"
+	"strings"
 
 	"github.com/rasadov/EcommerceAPI/payment/models"
 	"gorm.io/gorm"
@@ -22,6 +24,10 @@ type Repository interface {
 	DeleteProduct(ctx context.Context, productId string) error
 
 	RegisterTransaction(ctx context.Context, transaction *models.Transaction) error
+	// GetTransactionByPaymentID loads a previously stored transaction using
+	// the provider-unique payment id. Returns gorm.ErrRecordNotFound when
+	// this payment has not been seen before.
+	GetTransactionByPaymentID(ctx context.Context, paymentId string) (*models.Transaction, error)
 	UpdateTransaction(ctx context.Context, transaction *models.Transaction) error
 }
 
@@ -122,9 +128,45 @@ func (repository *postgresRepository) DeleteProduct(ctx context.Context, product
 }
 
 func (repository *postgresRepository) RegisterTransaction(ctx context.Context, transaction *models.Transaction) error {
-	return repository.db.WithContext(ctx).Create(&transaction).Error
+	// The unique index on payment_id turns a redelivered webhook into a
+	// constraint violation instead of a duplicate row. The service layer
+	// recognizes this and treats it as an idempotent no-op.
+	err := repository.db.WithContext(ctx).Create(transaction).Error
+	if err != nil {
+		if isUniqueViolation(err) {
+			return ErrTransactionDuplicate
+		}
+		return err
+	}
+	return nil
+}
+
+func (repository *postgresRepository) GetTransactionByPaymentID(ctx context.Context, paymentId string) (*models.Transaction, error) {
+	var transaction models.Transaction
+	err := repository.db.WithContext(ctx).
+		First(&transaction, "payment_id = ?", paymentId).Error
+	if err != nil {
+		return nil, err
+	}
+	return &transaction, nil
 }
 
 func (repository *postgresRepository) UpdateTransaction(ctx context.Context, transaction *models.Transaction) error {
 	return repository.db.WithContext(ctx).Save(&transaction).Error
+}
+
+// isUniqueViolation detects unique-constraint failures across PostgreSQL
+// (production) and SQLite (tests).
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate key") ||
+		strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "duplicated key") ||
+		strings.Contains(msg, "unique index")
 }

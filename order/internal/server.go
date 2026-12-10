@@ -2,6 +2,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -11,8 +12,11 @@ import (
 	"github.com/rasadov/EcommerceAPI/order/models"
 	"github.com/rasadov/EcommerceAPI/order/proto/pb"
 	product "github.com/rasadov/EcommerceAPI/product/client"
+	productmodels "github.com/rasadov/EcommerceAPI/product/models"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -56,56 +60,84 @@ func ListenGRPC(service Service, accountURL string, productURL string, port int)
 }
 
 func (server *grpcServer) PostOrder(ctx context.Context, request *pb.PostOrderRequest) (*pb.PostOrderResponse, error) {
-	_, err := server.accountClient.GetAccount(ctx, request.AccountId)
-	if err != nil {
-		log.Println("Error getting account", err)
-		return nil, err
+	if len(request.Products) == 0 {
+		return nil, status.Errorf(codes.InvalidArgument, "%s: empty cart", ErrInvalidOrder)
 	}
-	var productIDs []string
+
+	// Validate every line up-front: duplicate product ids or non-positive
+	// quantities are rejected rather than silently aggregated/dropped.
+	requestedIDs := mapset.NewSet[string]()
 	for _, p := range request.Products {
-		productIDs = append(productIDs, p.Id)
+		if p == nil || p.Id == "" || p.Quantity == 0 {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"%s: product id and positive quantity are required", ErrInvalidOrder)
+		}
+		if requestedIDs.Contains(p.Id) {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"%s: duplicated product line %q", ErrInvalidOrder, p.Id)
+		}
+		requestedIDs.Add(p.Id)
 	}
+
+	if _, err := server.accountClient.GetAccount(ctx, request.AccountId); err != nil {
+		log.Println("Error getting account", err)
+		return nil, status.Errorf(codes.Unavailable, "%s: %v", ErrAccountValidationFailed, err)
+	}
+
+	productIDs := requestedIDs.ToSlice()
 	orderedProducts, err := server.productClient.GetProducts(ctx, 0, 0, productIDs, "")
 	if err != nil {
 		log.Println("Error getting ordered products", err)
-		return nil, err
+		return nil, status.Errorf(codes.Unavailable, "%s: %v", ErrProductServiceUnavailable, err)
+	}
+
+	// Reject the whole order if the product service cannot confirm every
+	// requested product. We never price and persist the surviving subset.
+	returnedIDs := mapset.NewSet[string]()
+	for _, p := range orderedProducts {
+		returnedIDs.Add(p.ID)
+	}
+	if returnedIDs.Cardinality() != requestedIDs.Cardinality() || !returnedIDs.IsSuperset(requestedIDs) {
+		missing := requestedIDs.Difference(returnedIDs).ToSlice()
+		log.Printf("order rejected: product service returned %d of %d products, missing=%v",
+			returnedIDs.Cardinality(), requestedIDs.Cardinality(), missing)
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"%s: missing products %v", ErrProductValidationFailed, missing)
+	}
+
+	// Build one priced line per request line.
+	productsByID := make(map[string]productmodels.Product, len(orderedProducts))
+	for _, p := range orderedProducts {
+		productsByID[p.ID] = p
 	}
 
 	var products []*models.OrderedProduct
 	totalPrice := 0.0
-
-	for _, p := range orderedProducts {
+	for _, requestProduct := range request.Products {
+		p := productsByID[requestProduct.Id]
 		productObj := &models.OrderedProduct{
 			ID:          p.ID,
 			Name:        p.Name,
 			Description: p.Description,
 			Price:       p.Price,
-			Quantity:    0,
+			Quantity:    requestProduct.Quantity,
 		}
-		for _, requestProduct := range request.Products {
-			if requestProduct.Id == p.ID {
-				productObj.Quantity = requestProduct.Quantity
-				break
-			}
-		}
-
-		if productObj.Quantity != 0 {
-			products = append(products, productObj)
-			totalPrice += productObj.Price * float64(productObj.Quantity)
-		}
+		products = append(products, productObj)
+		totalPrice += productObj.Price * float64(productObj.Quantity)
 	}
 
 	postOrder, err := server.service.PostOrder(ctx, request.AccountId, totalPrice, products)
 	if err != nil {
-		log.Println("Error posting postOrder", err)
-		return nil, err
+		log.Println("Error posting order", err)
+		return nil, mapOrderError(err)
 	}
 
 	orderProto := &pb.Order{
-		Id:         uint64(postOrder.ID),
-		AccountId:  postOrder.AccountID,
-		TotalPrice: postOrder.TotalPrice,
-		Products:   []*pb.ProductInfo{},
+		Id:            uint64(postOrder.ID),
+		AccountId:     postOrder.AccountID,
+		TotalPrice:    postOrder.TotalPrice,
+		PaymentStatus: postOrder.PaymentStatus,
+		Products:      []*pb.ProductInfo{},
 	}
 	orderProto.CreatedAt, _ = postOrder.CreatedAt.MarshalBinary()
 	for _, p := range postOrder.Products {
@@ -127,7 +159,7 @@ func (server *grpcServer) GetOrdersForAccount(ctx context.Context, request *wrap
 	accountOrders, err := server.service.GetOrdersForAccount(ctx, request.Value)
 	if err != nil {
 		log.Println(err)
-		return nil, err
+		return nil, mapOrderError(err)
 	}
 
 	// Taking unique products. We use set to avoid repeating
@@ -140,10 +172,16 @@ func (server *grpcServer) GetOrdersForAccount(ctx context.Context, request *wrap
 
 	productIDs := productIDsSet.ToSlice()
 
-	products, err := server.productClient.GetProducts(ctx, 0, 0, productIDs, "")
-	if err != nil {
-		log.Println("Error getting account products: ", err)
-		return nil, err
+	var products []productmodels.Product
+	// Only call the product service when there is something to decorate; an
+	// empty slice would otherwise be an unnecessary remote round trip on the
+	// latency-sensitive query path.
+	if len(productIDs) > 0 {
+		products, err = server.productClient.GetProducts(ctx, 0, 0, productIDs, "")
+		if err != nil {
+			log.Println("Error getting account products: ", err)
+			return nil, status.Errorf(codes.Unavailable, "%s: %v", ErrProductServiceUnavailable, err)
+		}
 	}
 
 	// Collecting orders
@@ -152,10 +190,11 @@ func (server *grpcServer) GetOrdersForAccount(ctx context.Context, request *wrap
 	for _, order := range accountOrders {
 		// Encode order
 		encodedOrder := &pb.Order{
-			AccountId:  order.AccountID,
-			Id:         uint64(order.ID),
-			TotalPrice: order.TotalPrice,
-			Products:   []*pb.ProductInfo{},
+			AccountId:     order.AccountID,
+			Id:            uint64(order.ID),
+			TotalPrice:    order.TotalPrice,
+			PaymentStatus: order.PaymentStatus,
+			Products:      []*pb.ProductInfo{},
 		}
 		encodedOrder.CreatedAt, _ = order.CreatedAt.MarshalBinary()
 
@@ -186,12 +225,42 @@ func (server *grpcServer) GetOrdersForAccount(ctx context.Context, request *wrap
 }
 
 func (server *grpcServer) UpdateOrderStatus(ctx context.Context, request *pb.UpdateOrderStatusRequest) (*emptypb.Empty, error) {
-	err := server.service.UpdateOrderPaymentStatus(ctx, request.OrderId, request.Status)
-
+	alreadyApplied, err := server.service.UpdateOrderPaymentStatus(ctx, request.OrderId, request.Status)
 	if err != nil {
 		log.Println("Error updating order status", err)
-		return nil, err
+		return nil, mapOrderError(err)
 	}
 
+	// Both first-time application and duplicate convergence return success;
+	// the difference is logged/observable but never produces another event.
+	log.Printf("order %d payment status=%s processed (duplicate=%v)",
+		request.OrderId, request.Status, alreadyApplied)
 	return &emptypb.Empty{}, nil
+}
+
+// mapOrderError translates internal, classifiable errors into gRPC status
+// codes so every failure path is distinguishable by clients instead of being
+// reported as a generic internal error.
+func mapOrderError(err error) error {
+	switch {
+	case errors.Is(err, ErrInvalidOrder):
+		return status.Errorf(codes.InvalidArgument, "%v", err)
+	case errors.Is(err, ErrInvalidPaymentStatus):
+		return status.Errorf(codes.InvalidArgument, "%v", err)
+	case errors.Is(err, ErrProductValidationFailed):
+		return status.Errorf(codes.FailedPrecondition, "%v", err)
+	case errors.Is(err, ErrOrderNotFound):
+		return status.Errorf(codes.NotFound, "%v", err)
+	case errors.Is(err, ErrPaymentStatusConflict):
+		return status.Errorf(codes.FailedPrecondition, "%v", err)
+	case errors.Is(err, ErrProductServiceUnavailable),
+		errors.Is(err, ErrAccountValidationFailed),
+		errors.Is(err, ErrOutboxUnavailable):
+		return status.Errorf(codes.Unavailable, "%v", err)
+	case errors.Is(err, ErrEventAlreadyEnqueued):
+		// Idempotent re-enqueue is effectively success.
+		return status.Errorf(codes.OK, "%v", err)
+	default:
+		return status.Errorf(codes.Internal, "internal order service error: %v", err)
+	}
 }

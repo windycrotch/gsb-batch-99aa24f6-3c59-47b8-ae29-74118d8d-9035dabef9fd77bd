@@ -19,6 +19,7 @@ type Order {
     id: Int!
     createdAt: Time!
     totalPrice: Float!
+    paymentStatus: String!
     products: [OrderedProduct!]!
 }
 

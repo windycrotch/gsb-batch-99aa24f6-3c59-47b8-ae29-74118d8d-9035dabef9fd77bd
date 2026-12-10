@@ -2,7 +2,7 @@ package models
 
 type ProductsInfo struct {
 	ID        uint `gorm:"primaryKey;autoIncrement"`
-	OrderID   uint
+	OrderID   uint `gorm:"index:idx_order_products_order_id"`
 	ProductID string
 	Quantity  int
 }

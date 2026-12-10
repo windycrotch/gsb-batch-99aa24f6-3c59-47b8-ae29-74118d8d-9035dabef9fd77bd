@@ -64,11 +64,12 @@ func (client *Client) PostOrder(
 		return nil, err
 	}
 	return &models.Order{
-		ID:         uint(r.Order.GetId()),
-		CreatedAt:  newOrderCreatedAt,
-		TotalPrice: newOrder.TotalPrice,
-		AccountID:  newOrder.AccountId,
-		Products:   products,
+		ID:            uint(r.Order.GetId()),
+		CreatedAt:     newOrderCreatedAt,
+		TotalPrice:    newOrder.TotalPrice,
+		AccountID:     newOrder.AccountId,
+		PaymentStatus: newOrder.PaymentStatus,
+		Products:      products,
 	}, nil
 }
 
@@ -85,9 +86,10 @@ func (client *Client) GetOrdersForAccount(ctx context.Context, accountID uint64)
 	var orders []models.Order
 	for _, orderProto := range r.Orders {
 		newOrder := models.Order{
-			ID:         uint(orderProto.Id),
-			TotalPrice: orderProto.TotalPrice,
-			AccountID:  orderProto.AccountId,
+			ID:            uint(orderProto.Id),
+			TotalPrice:    orderProto.TotalPrice,
+			AccountID:     orderProto.AccountId,
+			PaymentStatus: orderProto.PaymentStatus,
 		}
 		newOrder.CreatedAt = time.Time{}
 		err = newOrder.CreatedAt.UnmarshalBinary(orderProto.CreatedAt)

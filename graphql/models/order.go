@@ -3,10 +3,11 @@ package models
 import "time"
 
 type Order struct {
-	ID         int               `json:"id"`
-	CreatedAt  time.Time         `json:"createdAt"`
-	TotalPrice float64           `json:"totalPrice"`
-	Products   []*OrderedProduct `json:"products"`
+	ID            int               `json:"id"`
+	CreatedAt     time.Time         `json:"createdAt"`
+	TotalPrice    float64           `json:"totalPrice"`
+	PaymentStatus string            `json:"paymentStatus"`
+	Products      []*OrderedProduct `json:"products"`
 }
 
 type OrderedProduct struct {

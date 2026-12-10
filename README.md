@@ -60,6 +60,64 @@ Below is a high-level overview of the system architecture:
 
 ---
 
+## 🛡 Order-to-Payment Reliability
+
+The order/payment/recommendation path is built to be **consistent, replayable
+and recoverable** instead of relying on in-process goroutines that can lose
+events.
+
+### Transactional outbox
+
+Purchase events are never sent directly from a request handler. When an order
+reaches the `paid` state, the order service writes one `outbox_events` row per
+order line **in the same database transaction** as the payment-status update:
+
+- If the transaction rolls back, neither the status change nor any event
+  exists — an event can never be visible before its state change.
+- A background **outbox relay** claims due rows, publishes them to Kafka with a
+  synchronous, idempotent producer, and marks a row `sent` only after the broker
+  acknowledges it.
+- Failed publishes return the row to `pending` with exponential backoff; rows
+  stuck in `processing` after a crash are recovered on restart. Events are
+  therefore never lost and never amplified (at-least-once delivery with
+  idempotent consumers). Permanently undeliverable payloads are parked in a
+  `dead_letter` state instead of looping forever.
+
+### Idempotent payment state machine
+
+Order `payment_status` follows an explicit transition table
+(`pending → paid|failed|cancelled`, `failed → paid`, `paid → paid`).
+Duplicate callbacks converge to one deterministic state: an already-paid order
+is a side-effect-free no-op that emits no additional event. Rows are locked per
+order so concurrent callbacks serialize, and every outbox row carries a unique
+idempotency key (`purchase:<orderID>:<productID>`).
+
+The payment service additionally stores each provider transaction under a
+unique `payment_id`, so redelivered webhooks cannot create duplicate rows.
+Webhook failures return distinct HTTP status codes (`400` for bad requests,
+`502/503` for retryable downstream failures) — nothing is swallowed silently.
+
+### Consumer-side deduplication
+
+Recommendation interaction rows carry the originating `event_id` with a unique
+constraint, and the Kafka consumer commits offsets only after durable handling.
+A redelivered event is recognized and skipped, so replay cannot duplicate a
+purchase.
+
+### Whole-order product validation
+
+When creating an order, the product service must confirm **every** requested
+product. If only a subset is returned, the entire order is rejected with a
+`FailedPrecondition` error rather than pricing and persisting the surviving
+products.
+
+### Observable payment status
+
+`paymentStatus` is exposed end-to-end (gRPC → GraphQL), so order details always
+reflect the converged payment state instead of an outdated default.
+
+---
+
 ## ⚙ Services
 
 ### 🧑‍💼 Account Service (Go)

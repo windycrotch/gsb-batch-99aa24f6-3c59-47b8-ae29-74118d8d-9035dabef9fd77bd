@@ -90,10 +90,7 @@ func listenWebhook(service Service, orderURL string, port int) error {
 	}
 	defer orderClient.Close()
 
-	webhookServer := &WebhookServer{
-		service:     service,
-		orderClient: orderClient,
-	}
+	webhookServer := NewWebhookServer(service, orderClient)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/webhook/payment", webhookServer.HandlePaymentWebhook)

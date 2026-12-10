@@ -1,4 +1,5 @@
 import pandas as pd
+from sqlalchemy.exc import IntegrityError
 
 from recommendations.weights import PURCHASE_WEIGHT, VIEW_WEIGHT
 from shared.db.models import Interaction, Product
@@ -41,20 +42,55 @@ def get_interacted_ids_for_user(session, user_id: str) -> set[str]:
     }
 
 
-def record_interaction(session, event: dict) -> None:
+class DuplicateInteractionError(Exception):
+    """Raised when an interaction event is redelivered (event_id already seen).
+
+    It is a control-flow signal, not a failure: the consumer treats it as a
+    successful, idempotent no-op and commits the Kafka offset.
+    """
+
+
+def record_interaction(session, event: dict) -> bool:
+    """Persist one interaction idempotently.
+
+    Returns True when a new row was inserted, False when the event was a
+    redelivery (an interaction with the same event_id already exists). The
+    unique index on event_id is the authoritative guard; the pre-check is a
+    fast path that keeps the SQLAlchemy session clean on common duplicates.
+    """
     data = event["data"]
     user_id = data.get("user_id", data.get("accountID", data.get("account_id")))
     if user_id is None:
         raise ValueError(f"Interaction event missing user identifier: {event}")
+
+    event_id = event.get("event_id")
+    if event_id:
+        existing = (
+            session.query(Interaction.id)
+            .filter(Interaction.event_id == event_id)
+            .first()
+        )
+        if existing is not None:
+            raise DuplicateInteractionError(event_id)
 
     session.add(
         Interaction(
             user_id=str(user_id),
             product_id=data["product_id"],
             interaction_type=event["type"],
+            event_id=event_id,
         )
     )
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        # Concurrent consumers can race past the pre-check; the unique index
+        # still guarantees one row. Roll back and signal the duplicate.
+        session.rollback()
+        if event_id:
+            raise DuplicateInteractionError(event_id) from exc
+        raise
+    return True
 
 
 def create_product(session, product_data: dict) -> None:

@@ -31,6 +31,14 @@ class Interaction(Base):
     product_id: Mapped[str] = mapped_column(String, ForeignKey("products.id"))
     interaction_type: Mapped[str] = mapped_column(String)
     timestamp: Mapped[DateTime] = mapped_column(DateTime, default=func.now())
+    # Stable identifier of the business event that produced this interaction
+    # (matches the order service outbox idempotency key). The unique index is
+    # the consumer-side dedup guard: an at-least-once redelivery of the same
+    # event can never create a second interaction row. Nullable so legacy
+    # events without an id keep their previous behaviour.
+    event_id: Mapped[str | None] = mapped_column(
+        String, unique=True, index=True, nullable=True
+    )
 
     product: Mapped["Product"] = relationship(
         "Product", back_populates="interactions")

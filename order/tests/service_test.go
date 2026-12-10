@@ -27,8 +27,41 @@ func (m *MockRepository) GetOrdersForAccount(ctx context.Context, accountId uint
 	return args.Get(0).([]*models.Order), args.Error(1)
 }
 
-func (m *MockRepository) UpdateOrderPaymentStatus(ctx context.Context, orderId uint64, status string) error {
+func (m *MockRepository) UpdateOrderPaymentStatus(ctx context.Context, orderId uint64, status string) (bool, error) {
 	args := m.Called(ctx, orderId, status)
+	return args.Bool(0), args.Error(1)
+}
+
+func (m *MockRepository) EnqueueOutbox(ctx context.Context, event *models.OutboxEvent) error {
+	args := m.Called(ctx, event)
+	return args.Error(0)
+}
+
+func (m *MockRepository) ClaimPendingOutbox(ctx context.Context, batchSize int) ([]models.OutboxEvent, error) {
+	args := m.Called(ctx, batchSize)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]models.OutboxEvent), args.Error(1)
+}
+
+func (m *MockRepository) MarkOutboxSent(ctx context.Context, eventID uint64) error {
+	args := m.Called(ctx, eventID)
+	return args.Error(0)
+}
+
+func (m *MockRepository) RequeueOutbox(ctx context.Context, eventID uint64, cause error) error {
+	args := m.Called(ctx, eventID, cause)
+	return args.Error(0)
+}
+
+func (m *MockRepository) RequeueProcessingOlderThan(ctx context.Context, age time.Duration) error {
+	args := m.Called(ctx, age)
+	return args.Error(0)
+}
+
+func (m *MockRepository) DeadLetterOutbox(ctx context.Context, eventID uint64, cause error) error {
+	args := m.Called(ctx, eventID, cause)
 	return args.Error(0)
 }
 
@@ -166,11 +199,25 @@ func TestOrderService_UpdateOrderPaymentStatus(t *testing.T) {
 		orderID := uint64(1)
 		status := "paid"
 
-		mockRepo.On("UpdateOrderPaymentStatus", ctx, orderID, status).Return(nil).Once()
+		mockRepo.On("UpdateOrderPaymentStatus", ctx, orderID, status).Return(false, nil).Once()
 
-		err := service.UpdateOrderPaymentStatus(ctx, orderID, status)
+		alreadyApplied, err := service.UpdateOrderPaymentStatus(ctx, orderID, status)
 
 		assert.NoError(t, err)
+		assert.False(t, alreadyApplied)
+		mockRepo.AssertExpectations(t)
+	})
+
+	t.Run("Duplicate callback converges idempotently", func(t *testing.T) {
+		orderID := uint64(1)
+		status := "paid"
+
+		mockRepo.On("UpdateOrderPaymentStatus", ctx, orderID, status).Return(true, nil).Once()
+
+		alreadyApplied, err := service.UpdateOrderPaymentStatus(ctx, orderID, status)
+
+		assert.NoError(t, err)
+		assert.True(t, alreadyApplied)
 		mockRepo.AssertExpectations(t)
 	})
 
@@ -178,11 +225,12 @@ func TestOrderService_UpdateOrderPaymentStatus(t *testing.T) {
 		orderID := uint64(1)
 		status := "failed"
 
-		mockRepo.On("UpdateOrderPaymentStatus", ctx, orderID, status).Return(errors.New("update failed")).Once()
+		mockRepo.On("UpdateOrderPaymentStatus", ctx, orderID, status).Return(false, errors.New("update failed")).Once()
 
-		err := service.UpdateOrderPaymentStatus(ctx, orderID, status)
+		alreadyApplied, err := service.UpdateOrderPaymentStatus(ctx, orderID, status)
 
 		assert.Error(t, err)
+		assert.False(t, alreadyApplied)
 		assert.Equal(t, "update failed", err.Error())
 		mockRepo.AssertExpectations(t)
 	})
